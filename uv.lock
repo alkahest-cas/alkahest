@@ -177,6 +177,10 @@ version = "3.15.0"
 source = { editable = "." }
 
 [package.optional-dependencies]
+fex = [
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+]
 rl = [
     { name = "datasets" },
     { name = "verifiers" },
@@ -207,10 +211,11 @@ dev = [
 requires-dist = [
     { name = "datasets", marker = "extra == 'rl'", specifier = ">=2.0" },
     { name = "datasets", marker = "extra == 'rl-integration'", specifier = ">=2.0" },
+    { name = "numpy", marker = "extra == 'fex'", specifier = ">=1.23" },
     { name = "verifiers", marker = "extra == 'rl'", specifier = ">=0.1.5" },
     { name = "verifiers", marker = "extra == 'rl-integration'", specifier = ">=0.1.5" },
 ]
-provides-extras = ["rl", "rl-integration"]
+provides-extras = ["rl", "rl-integration", "fex"]
 
 [package.metadata.requires-dev]
 ci-extras = [

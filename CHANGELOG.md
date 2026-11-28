@@ -11,6 +11,17 @@
   - **The vector loop's tail no longer needs a second copy of the body.** A last odd point runs the vector body with the point in both lanes and keeps lane 0. Before, the column entry point held a vector body and a full scalar body for the tail.
   - **Wide sums are added up as their terms are computed.** A 2000-term sum was summed only after all 2000 terms had been computed, which kept them all live at once. Register allocation of that one-block function made up most of the compile time. Sums of 32 or more terms are now folded term by term, with the same additions in the same order. In a large call-heavy function (over 4096 nodes) `sqrt` also goes back to its library call, as in 3.14. The inline instruction made register allocation of the whole function 2.3× slower, for a 12% saving on evaluation.
   - **The Horner pass no longer spends quadratic time on sums of unrelated terms.** When no two remaining terms share an atom, the scheme builder recursed once per term and recounted every atom at each level: about 150 ms for the benchmark sum, whose scheme is then rejected. It now computes that order directly and makes the same pool calls in the same order, so the nodes it builds get the same ids.
+### Added
+
+- **`fex` extra: `pip install "alkahest[fex]"` installs NumPy (`>=1.23`) for `alkahest.fex`.** NumPy stays out of the core dependencies; 1.23 is the first release with the public `np.from_dlpack` that `fex` uses for DLPack input.
+
+### Changed
+
+- **`import alkahest.fex` without NumPy raises `ImportError: alkahest.fex requires NumPy: pip install 'alkahest[fex]'`** (chained from the original error) instead of a bare `ModuleNotFoundError: No module named 'numpy'`. `import alkahest` is unaffected.
+
+### Documentation
+
+- **The Finite Expression Method is credited to Senwei Liang and Haizhao Yang.** The FEX guide has an "Origin and credit" section citing the original paper (arXiv:2206.10121, 2022; JMLR 26(138), 2025) with BibTeX, the authors' reference implementation, and the committor (Song–Cameron–Yang, arXiv:2306.12268) and PIDE (Hardwick–Liang–Yang, arXiv:2410.00835) papers that `Problem.dirichlet` and `Problem.pide` implement. The `alkahest.fex` docstring, the README, the Python API table, the Sphinx install notes and the landing page carry a short credit line.
 
 ## 3.15.0 — 2026-11-27
 
