@@ -553,6 +553,7 @@ impl DagProfile {
             ops: 0,
             vectorisable: true,
         };
+        let inputs: IdSet = inputs.iter().copied().collect();
         let mut seen = IdSet::default();
         for &root in outputs {
             for node in topo_sort(root, pool) {
@@ -574,9 +575,13 @@ impl DagProfile {
                         ExprData::Pow { exp, .. } => {
                             let (calls, ops) = match pool.with(*exp, constant_f64) {
                                 Some(0.5) => (0, 1),
+                                // As `codegen_node` lowers it: without a
+                                // hardware FMA only `-1..=2` is inlined.
                                 Some(v) => match small_integer_exponent(v) {
-                                    Some(n) => (0, n.unsigned_abs().max(2).ilog2() as usize + 1),
-                                    None => (1, 0),
+                                    Some(n) if (-1..=2).contains(&n) || has_hw_fma() => {
+                                        (0, n.unsigned_abs().max(2).ilog2() as usize + 1)
+                                    }
+                                    _ => (1, 0),
                                 },
                                 None => (1, 0),
                             };
@@ -2097,10 +2102,8 @@ mod tests {
         assert!(!arith.call_heavy() && !arith.sqrt_call(), "{arith:?}");
         let lowering = Lowering::for_profile(&arith);
         assert!(lowering.sqrt_inline);
-        assert_eq!(
-            lowering.simd,
-            has_hw_fma() && cfg!(target_arch = "x86_64"),
-            "{arith:?}"
-        );
+        // `simd_eligible` also honours `ALKAHEST_JIT_SIMD` and the host.
+        assert!(arith.vectorisable, "{arith:?}");
+        assert_eq!(lowering.simd, simd_eligible(&arith));
     }
 }

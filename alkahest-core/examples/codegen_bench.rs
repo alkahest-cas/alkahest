@@ -221,12 +221,18 @@ fn main() {
     // inline `sqrt`, quadratic Horner bookkeeping); see the CHANGELOG.
     let zs3: Vec<f64> = (0..n).map(|_| 0.05 + 0.9 * unit()).collect();
     let big = damped_terms(&pool, [x, y, z], 2000);
-    let default_config = CompileConfig::for_batch(1_000_000);
+    // Cranelift explicitly: with `--features jit` a large batch hint would
+    // pick LLVM, which is not what this row guards.
+    let large_config = CompileConfig {
+        expected_evals: Some(1_000_000),
+        force_tier: Some(CompileTier::Cranelift),
+    };
     let mut tc = f64::INFINITY;
     let mut f = None;
     for _ in 0..5 {
         let t0 = Instant::now();
-        let g = alkahest_cas::jit::compile_with(big, &[x, y, z], &pool, default_config).unwrap();
+        let g = alkahest_cas::jit::compile_with(big, &[x, y, z], &pool, large_config).unwrap();
+        assert_eq!(g.compile_tier(), CompileTier::Cranelift);
         tc = tc.min(t0.elapsed().as_secs_f64());
         f = Some(g);
     }
@@ -237,7 +243,7 @@ fn main() {
     f.call_batch(&[&xs[..m], &ys[..m], &zs3[..m]], &mut out3);
     let te = t0.elapsed().as_secs_f64();
     println!(
-        "\njit_compile_large (2000 terms, default options): compile {:.1} ms, {:.0} ns/pt",
+        "\njit_compile_large (2000 terms, Cranelift, default options): compile {:.1} ms, {:.0} ns/pt",
         tc * 1e3,
         te / m as f64 * 1e9
     );

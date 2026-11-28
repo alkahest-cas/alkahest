@@ -826,7 +826,12 @@ mod tests {
                         b.prefer_last = prefer_last;
                         b.disjoint_shortcut = shortcut;
                         let (e, depth) = b.build(ts);
-                        (e, depth, b.chain_links, pool.len())
+                        // Every interned node, in order: the same pool calls
+                        // in the same order give the same list.
+                        let nodes: Vec<ExprData> = (0..pool.len() as u32)
+                            .map(|i| pool.get(ExprId(i)))
+                            .collect();
+                        (e, depth, b.chain_links, nodes)
                     };
                     assert_eq!(
                         run(true),

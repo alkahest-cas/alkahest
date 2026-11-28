@@ -576,7 +576,8 @@ fn root_of_is_a_constant_not_a_refusal() {
 /// expression compiled alone, over lengths with and without a tail (an odd
 /// last point runs the vector body with the point in both lanes), for every
 /// kind of node the vector body takes. Each expression has enough
-/// arithmetic per call to get the vector loop.
+/// arithmetic per call to get the vector loop (with `ALKAHEST_JIT_SIMD=0` the
+/// comparison is scalar against scalar).
 #[cfg(feature = "cranelift")]
 #[test]
 fn vector_column_loop_is_bitwise_the_scalar_loop() {
