@@ -7,6 +7,7 @@ use super::rules::{
 use super::rulesets::PatternRuleSet;
 use crate::deriv::log::{DerivationLog, DerivedExpr, RewriteStep};
 use crate::kernel::{ExprData, ExprId, ExprPool};
+use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -688,12 +689,88 @@ pub fn simplify_trig(expr: ExprId, pool: &ExprPool) -> DerivedExpr<ExprId> {
 
 /// Simplify `expr` with the default rule set.
 pub fn simplify(expr: ExprId, pool: &ExprPool) -> DerivedExpr<ExprId> {
+    let memo_on = SIMPLIFY_MEMO.with(|m| {
+        m.borrow()
+            .as_ref()
+            .is_some_and(|(p, _)| *p == pool_addr(pool))
+    }) && !super::assumptions::ambient_assumptions_active(pool);
+    if memo_on {
+        if let Some(hit) =
+            SIMPLIFY_MEMO.with(|m| m.borrow().as_ref().and_then(|(_, m)| m.get(&expr).cloned()))
+        {
+            return hit;
+        }
+    }
     // The default rule list is the same on every call; build it once.
     static DEFAULT_RULES: std::sync::OnceLock<Vec<Box<dyn RewriteRule>>> =
         std::sync::OnceLock::new();
     let config = SimplifyConfig::default();
     let rules = DEFAULT_RULES.get_or_init(|| rules_for_config(&SimplifyConfig::default()));
-    simplify_with(expr, pool, rules, config)
+    let result = simplify_with(expr, pool, rules, config);
+    // A pass cut short by the budget is not the fixed point: never remember it.
+    if memo_on && crate::budget::tripped().is_none() {
+        SIMPLIFY_MEMO.with(|m| {
+            if let Some((_, m)) = m.borrow_mut().as_mut() {
+                m.insert(expr, result.clone());
+            }
+        });
+    }
+    result
+}
+
+fn pool_addr(pool: &ExprPool) -> usize {
+    pool as *const ExprPool as usize
+}
+
+/// Memo of [`simplify`] for one pool: that pool's address and the results.
+type SimplifyMemo = Option<(usize, HashMap<ExprId, DerivedExpr<ExprId>>)>;
+
+thread_local! {
+    /// Results of [`simplify`] while a [`SimplifyMemoScope`] is alive.
+    static SIMPLIFY_MEMO: std::cell::RefCell<SimplifyMemo> = const { std::cell::RefCell::new(None) };
+    /// Results of [`simplify_expanded`], for the same pool and lifetime as
+    /// [`SIMPLIFY_MEMO`].
+    static SIMPLIFY_EXPANDED_MEMO: std::cell::RefCell<HashMap<ExprId, DerivedExpr<ExprId>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// While alive, [`simplify`] and [`simplify_expanded`] on `pool` (outside
+/// ambient assumptions) answer a repeated input from a memo instead of
+/// re-running the fixed point.
+///
+/// Both are pure functions of their input: a repeat reaches the same
+/// result and the same log, and interns no node the first run did not, so
+/// answering it from the memo changes nothing a caller can observe except the
+/// time taken.  A search that re-simplifies the same candidates many times
+/// over (the integrator's routes, which re-derive and re-verify the same
+/// sub-integrals) enters one for its duration.  Scopes do not nest: an inner
+/// one is a no-op, and the memo lives until the outermost is dropped.
+pub(crate) struct SimplifyMemoScope {
+    owner: bool,
+}
+
+impl SimplifyMemoScope {
+    pub(crate) fn enter(pool: &ExprPool) -> Self {
+        let owner = SIMPLIFY_MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.is_some() {
+                return false;
+            }
+            *m = Some((pool_addr(pool), HashMap::new()));
+            SIMPLIFY_EXPANDED_MEMO.with(|e| e.borrow_mut().clear());
+            true
+        });
+        SimplifyMemoScope { owner }
+    }
+}
+
+impl Drop for SimplifyMemoScope {
+    fn drop(&mut self) {
+        if self.owner {
+            SIMPLIFY_MEMO.with(|m| *m.borrow_mut() = None);
+            SIMPLIFY_EXPANDED_MEMO.with(|m| m.borrow_mut().clear());
+        }
+    }
 }
 
 /// Simplify several expressions, sharing the per-pass memo across all of them.
@@ -767,6 +844,26 @@ pub fn simplify_batch(exprs: &[ExprId], pool: &ExprPool) -> Vec<DerivedExpr<Expr
 /// it used to have the `expand_mul` / `expand_pow` / `collect_*` steps that
 /// built the same expansion.
 pub fn simplify_expanded(expr: ExprId, pool: &ExprPool) -> DerivedExpr<ExprId> {
+    let memo_on = SIMPLIFY_MEMO.with(|m| {
+        m.borrow()
+            .as_ref()
+            .is_some_and(|(p, _)| *p == pool_addr(pool))
+    }) && !super::assumptions::ambient_assumptions_active(pool);
+    if memo_on {
+        if let Some(hit) = SIMPLIFY_EXPANDED_MEMO.with(|m| m.borrow().get(&expr).cloned()) {
+            return hit;
+        }
+    }
+    let result = simplify_expanded_uncached(expr, pool);
+    if memo_on && crate::budget::tripped().is_none() {
+        SIMPLIFY_EXPANDED_MEMO.with(|m| {
+            m.borrow_mut().insert(expr, result.clone());
+        });
+    }
+    result
+}
+
+fn simplify_expanded_uncached(expr: ExprId, pool: &ExprPool) -> DerivedExpr<ExprId> {
     let (pre, pre_log) = super::poly_expand::expand_polynomials(expr, pool);
     let result = simplify_expanded_by_rules(pre, pool);
     let result = if pre_log.is_empty() {
@@ -934,6 +1031,40 @@ mod tests {
 
     fn p() -> ExprPool {
         ExprPool::new()
+    }
+
+    /// Inside a [`SimplifyMemoScope`], `simplify` answers exactly what it
+    /// answers outside one (value and log), for the scope's pool only, and the
+    /// memo is gone when the outermost scope drops.
+    #[test]
+    fn simplify_memo_scope_changes_no_result() {
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        let e = pool.add(vec![
+            pool.mul(vec![pool.integer(2_i32), x]),
+            pool.mul(vec![pool.integer(-2_i32), x]),
+            pool.pow(x, pool.integer(1_i32)),
+        ]);
+        let plain = simplify(e, &pool);
+        let other = p();
+        let y = other.symbol("y", Domain::Real);
+        let f = other.add(vec![y, other.integer(0_i32)]);
+        {
+            let _outer = SimplifyMemoScope::enter(&pool);
+            let _inner = SimplifyMemoScope::enter(&pool);
+            let first = simplify(e, &pool);
+            let again = simplify(e, &pool);
+            assert_eq!(first.value, plain.value);
+            assert_eq!(again.value, plain.value);
+            assert_eq!(first.log.steps().len(), plain.log.steps().len());
+            assert_eq!(again.log.steps().len(), plain.log.steps().len());
+            // Another pool is never answered from this memo.
+            assert_eq!(simplify(f, &other).value, y);
+            drop(_inner);
+            assert!(SIMPLIFY_MEMO.with(|m| m.borrow().is_some()));
+        }
+        assert!(SIMPLIFY_MEMO.with(|m| m.borrow().is_none()));
+        assert_eq!(simplify(e, &pool).value, plain.value);
     }
 
     #[test]

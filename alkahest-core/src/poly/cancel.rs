@@ -104,8 +104,78 @@ pub(crate) fn generator_count(expr: ExprId, vars: &[ExprId], pool: &ExprPool) ->
 /// differ only in intent (`cancel` emphasises factor removal). `together`
 /// is provided as a thin alias.
 pub fn cancel(expr: ExprId, vars: Vec<ExprId>, pool: &ExprPool) -> Result<ExprId, ConversionError> {
-    let (numer, denom) = together_parts(expr, vars, pool)?;
-    Ok(combine(numer, denom, pool))
+    let addr = pool as *const ExprPool as usize;
+    let memo_on = CANCEL_MEMO.with(|m| m.borrow().as_ref().is_some_and(|(p, _)| *p == addr))
+        && !crate::simplify::assumptions::ambient_assumptions_active(pool);
+    if memo_on {
+        let hit = CANCEL_MEMO.with(|m| {
+            m.borrow()
+                .as_ref()
+                .and_then(|(_, m)| m.get(&(expr, vars.clone())).cloned())
+        });
+        if let Some(hit) = hit {
+            return hit;
+        }
+    }
+    let key = memo_on.then(|| (expr, vars.clone()));
+    let result = together_parts(expr, vars, pool).map(|(numer, denom)| combine(numer, denom, pool));
+    // A trip is reported as an ordinary `ConversionError`: never remember it.
+    if let Some(key) = key {
+        if crate::budget::tripped().is_none() {
+            CANCEL_MEMO.with(|m| {
+                if let Some((_, m)) = m.borrow_mut().as_mut() {
+                    m.insert(key, result.clone());
+                }
+            });
+        }
+    }
+    result
+}
+
+/// Memo of [`cancel`] for one pool: that pool's address and the results.
+type CancelMemo = Option<(
+    usize,
+    std::collections::HashMap<(ExprId, Vec<ExprId>), Result<ExprId, ConversionError>>,
+)>;
+
+thread_local! {
+    /// Results of [`cancel`] while a [`CancelMemoScope`] is alive.
+    static CANCEL_MEMO: std::cell::RefCell<CancelMemo> = const { std::cell::RefCell::new(None) };
+}
+
+/// While alive, [`cancel`] on `pool` answers a repeated `(expr, vars)` from a
+/// memo instead of redoing the rational-function arithmetic.
+///
+/// `cancel` is a pure function of its arguments: a repeat reaches the same
+/// result and interns no node the first run did not, so the memo changes only
+/// the time taken.  The integrator's by-parts route cancels the same residual
+/// forms many times over in one call, and enters one for that call.  Scopes do
+/// not nest: an inner one is a no-op.
+pub(crate) struct CancelMemoScope {
+    owner: bool,
+}
+
+impl CancelMemoScope {
+    pub(crate) fn enter(pool: &ExprPool) -> Self {
+        let addr = pool as *const ExprPool as usize;
+        let owner = CANCEL_MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.is_some() {
+                return false;
+            }
+            *m = Some((addr, std::collections::HashMap::new()));
+            true
+        });
+        CancelMemoScope { owner }
+    }
+}
+
+impl Drop for CancelMemoScope {
+    fn drop(&mut self) {
+        if self.owner {
+            CANCEL_MEMO.with(|m| *m.borrow_mut() = None);
+        }
+    }
 }
 
 /// Alias of [`cancel`]: combine over a common denominator with GCD reduction.
@@ -431,6 +501,35 @@ mod tests {
     use super::*;
     use crate::kernel::{Domain, ExprPool};
     use crate::matrix::Matrix;
+
+    /// Inside a [`CancelMemoScope`] `cancel` answers what it answers outside
+    /// one, for the scope's pool only, and the memo goes with the scope.
+    #[test]
+    fn cancel_memo_scope_changes_no_result() {
+        let pool = ExprPool::new();
+        let x = pool.symbol("x", Domain::Real);
+        // (x² − 1)/(x − 1) = x + 1
+        let e = pool.mul(vec![
+            pool.add(vec![pool.pow(x, pool.integer(2_i32)), pool.integer(-1_i32)]),
+            pool.pow(
+                pool.add(vec![x, pool.integer(-1_i32)]),
+                pool.integer(-1_i32),
+            ),
+        ]);
+        let plain = cancel(e, vec![x], &pool).unwrap();
+        {
+            let _outer = CancelMemoScope::enter(&pool);
+            let _inner = CancelMemoScope::enter(&pool);
+            assert_eq!(cancel(e, vec![x], &pool).unwrap(), plain);
+            assert_eq!(cancel(e, vec![x], &pool).unwrap(), plain);
+            let other = ExprPool::new();
+            let y = other.symbol("y", Domain::Real);
+            assert_eq!(cancel(y, vec![y], &other).unwrap(), y);
+            drop(_inner);
+            assert!(CANCEL_MEMO.with(|m| m.borrow().is_some()));
+        }
+        assert!(CANCEL_MEMO.with(|m| m.borrow().is_none()));
+    }
 
     fn is_int(pool: &ExprPool, e: ExprId, val: i64) -> bool {
         pool.with(e, |d| matches!(d, ExprData::Integer(n) if n.0 == val))
