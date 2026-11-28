@@ -3297,7 +3297,7 @@ pub fn integrate(
     var: ExprId,
     pool: &ExprPool,
 ) -> Result<DerivedExpr<ExprId>, IntegrationError> {
-    let frame = IntegrateFrame::enter();
+    let frame = IntegrateFrame::enter(pool);
     let mut result = match integrate_dispatch(expr, var, pool) {
         Ok(r) => r,
         // A certificate is a claim about the *caller's* integrand, so it names
@@ -3381,15 +3381,30 @@ pub(crate) fn in_outermost_integrate() -> bool {
 
 struct IntegrateFrame {
     outermost: bool,
+    /// The outermost call's [`simplify`] and `cancel` memos (see
+    /// `SimplifyMemoScope`, `CancelMemoScope`).
+    _memos: Option<(
+        crate::simplify::engine::SimplifyMemoScope,
+        crate::poly::cancel::CancelMemoScope,
+    )>,
 }
 
 impl IntegrateFrame {
-    fn enter() -> Self {
+    fn enter(pool: &ExprPool) -> Self {
         INTEGRATE_DEPTH.with(|d| {
             let depth = d.get();
             d.set(depth + 1);
+            if depth == 0 {
+                GATE_MEMO.with(|m| *m.borrow_mut() = Some((pool_key(pool), HashMap::new())));
+            }
             IntegrateFrame {
                 outermost: depth == 0,
+                _memos: (depth == 0).then(|| {
+                    (
+                        crate::simplify::engine::SimplifyMemoScope::enter(pool),
+                        crate::poly::cancel::CancelMemoScope::enter(pool),
+                    )
+                }),
             }
         })
     }
@@ -3398,6 +3413,9 @@ impl IntegrateFrame {
 impl Drop for IntegrateFrame {
     fn drop(&mut self) {
         INTEGRATE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        if self.outermost {
+            GATE_MEMO.with(|m| *m.borrow_mut() = None);
+        }
     }
 }
 
@@ -6405,6 +6423,72 @@ pub fn verify_antiderivative_status(
     var: ExprId,
     pool: &ExprPool,
 ) -> Option<AntiderivativeVerification> {
+    let key = (candidate, integrand, var);
+    // Ambient assumptions change what `simplify` proves, and a route could
+    // enter a scope mid-call: under any, the gate is not memoised.
+    let memo_pool = |m: &GateMemo| {
+        m.as_ref().is_some_and(|(p, _)| *p == pool_key(pool))
+            && !crate::simplify::assumptions::ambient_assumptions_active(pool)
+    };
+    if let Some(hit) = GATE_MEMO.with(|m| {
+        let m = m.borrow();
+        if memo_pool(&m) {
+            m.as_ref().and_then(|(_, m)| m.get(&key).copied())
+        } else {
+            None
+        }
+    }) {
+        return hit;
+    }
+    let verdict = verify_antiderivative_status_uncached(candidate, integrand, var, pool);
+    // A verdict reached after the budget tripped may be a refusal for want of
+    // time rather than a fact about the pair: never remember it.
+    if crate::budget::tripped().is_none() {
+        GATE_MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            if memo_pool(&m) {
+                if let Some((_, m)) = m.as_mut() {
+                    m.insert(key, verdict);
+                }
+            }
+        });
+    }
+    verdict
+}
+
+/// The gate memo of one outermost [`integrate`] call: the address of that
+/// call's pool (which outlives the call, so the address cannot be reused while
+/// the memo exists; a route's scratch pool never matches it) and its verdicts.
+type GateMemo = Option<(
+    usize,
+    HashMap<(ExprId, ExprId, ExprId), Option<AntiderivativeVerification>>,
+)>;
+
+fn pool_key(pool: &ExprPool) -> usize {
+    pool as *const ExprPool as usize
+}
+
+thread_local! {
+    /// The gate's verdicts within one outermost [`integrate`] call, keyed by
+    /// `(candidate, integrand, var)` in that call's pool; `None` outside such
+    /// a call.
+    ///
+    /// The routes re-verify the same pair many times over — every by-parts
+    /// residual re-integrates `∫eˣ·sin x` through `try_exp_trig_ibp`, which
+    /// gates the same closed form again, at some 0.2 ms a time for the exact
+    /// `d/dx`-and-simplify — and the gate is a pure function of the pair: a
+    /// repeat computes the same verdict and interns no new node, so answering
+    /// it from here changes neither the verdict nor any later answer. Cleared
+    /// when the outermost call starts and ends.
+    static GATE_MEMO: std::cell::RefCell<GateMemo> = const { std::cell::RefCell::new(None) };
+}
+
+fn verify_antiderivative_status_uncached(
+    candidate: ExprId,
+    integrand: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Option<AntiderivativeVerification> {
     if verify_antiderivative_exact(candidate, integrand, var, pool) {
         return Some(AntiderivativeVerification::Exact);
     }
@@ -6746,6 +6830,36 @@ mod tests {
 
     fn p() -> ExprPool {
         ExprPool::new()
+    }
+
+    /// The gate and `simplify` memos live exactly as long as the outermost
+    /// `integrate` call, and a memoised run gives the answer an unmemoised
+    /// gate does: `∫x²·eˣ·sin x` re-verifies the same sub-antiderivatives many
+    /// times inside its nested by-parts search.
+    #[test]
+    fn gate_memo_is_scoped_to_the_outermost_call() {
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        let f = pool.mul(vec![
+            pool.pow(x, pool.integer(2_i32)),
+            pool.func("exp", vec![x]),
+            pool.func("sin", vec![x]),
+        ]);
+        let first = integrate(f, x, &pool)
+            .expect("x²·eˣ·sin x integrates")
+            .value;
+        assert!(GATE_MEMO.with(|m| m.borrow().is_none()));
+        let second = integrate(f, x, &pool).expect("and again").value;
+        assert_eq!(first, second);
+        assert_eq!(
+            verify_antiderivative_status(first, f, x, &pool),
+            verify_antiderivative_status_uncached(first, f, x, &pool)
+        );
+        assert!(verify_antiderivative_status(first, f, x, &pool).is_some());
+        // Outside a call nothing is remembered, so a wrong pair stays wrong.
+        let wrong = pool.func("exp", vec![x]);
+        assert!(verify_antiderivative_status(wrong, f, x, &pool).is_none());
+        assert!(GATE_MEMO.with(|m| m.borrow().is_none()));
     }
 
     /// `is_free_of` must see `var` inside every node kind.  It used to walk only
