@@ -402,6 +402,36 @@ struct Codegen<'a> {
     fma_adds: &'a IdSet,
     /// Emit two-lane vector code (see [`simd_eligible`]).
     vec: bool,
+    /// Emit `sqrt` as the instruction rather than a trampoline call (see
+    /// [`SQRT_CALL_MIN_NODES`]).
+    sqrt_inline: bool,
+    /// Sums with at least this many arguments are folded as their
+    /// arguments are emitted ([`WideSums`]).
+    wide_sum_min_args: usize,
+}
+
+/// How [`compile_cranelift_code_with`] lowers a DAG. None of the choices
+/// changes a result bit; they trade compile time against run time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Lowering {
+    /// Give the column entry point a two-lane vector loop
+    /// ([`simd_eligible`]).
+    simd: bool,
+    /// See [`Codegen::sqrt_inline`].
+    sqrt_inline: bool,
+    /// See [`Codegen::wide_sum_min_args`].
+    wide_sum_min_args: usize,
+}
+
+impl Lowering {
+    /// The choices [`compile_cranelift_code`] makes for a DAG.
+    fn for_profile(profile: &DagProfile) -> Self {
+        Lowering {
+            simd: simd_eligible(profile),
+            sqrt_inline: !profile.sqrt_call(),
+            wide_sum_min_args: WIDE_SUM_MIN_ARGS,
+        }
+    }
 }
 
 /// Call a math trampoline: directly, or once per lane in vector code (the
@@ -461,22 +491,152 @@ fn has_trampoline(name: &str) -> bool {
     )
 }
 
-/// Largest DAG (in nodes) given a vector loop: the loop body is emitted
-/// twice, so very large expressions keep the scalar loop alone.
+/// Largest DAG (in nodes) given a vector loop.
 const SIMD_MAX_NODES: usize = 20_000;
 
-/// Whether the column loop of `outputs` gets a two-lane vector body: every
-/// node must be a number, an input or constant symbol, `Add`, `Mul`, `Pow`
-/// or a one-argument math function with a trampoline (no generic primitive
-/// that can fail at a point, no `RootOf`), the host must have a hardware
-/// FMA (the fused sums and power kernels emit it), and the environment
-/// variable `ALKAHEST_JIT_SIMD` must not be `0`/`false`/`off`/`no`.
+/// The vector loop needs at least this many arithmetic operations per
+/// trampoline call (see [`DagProfile::call_heavy`]).
+///
+/// A call in the two-lane loop is two calls, with the lanes split out and
+/// put back and every live vector spilled around them, so it saves nothing
+/// and costs more; only the arithmetic between calls runs twice as fast.
+/// Measured on lambda-lab-machine (Zen 2), per point, vector vs scalar
+/// loop: 2000 damped oscillatory terms (9 operations per call)
+/// 24.5 vs 18.6 µs; `trig30` (3.6) 650 vs 600 ns; 200 such terms (9.3)
+/// break even; a rational sum with 32 `sin` calls (26 per call) 360 vs
+/// 400 ns, with 8 (95) 118 vs 193 ns. A vector body also takes longer to
+/// compile than a scalar one.
+pub(super) const SIMD_MIN_OPS_PER_CALL: usize = 16;
+
+/// A call-heavy function (see [`DagProfile::call_heavy`]) larger than this
+/// many nodes calls the `sqrt` trampoline instead of emitting the
+/// instruction.
+///
+/// In a large single-block function the calls are what keeps Cranelift's
+/// register allocator fast: everything live is spilled around a call, so
+/// live ranges are split there. Inlining `sqrt` leaves long call-free
+/// stretches, and allocating them is superlinear in the function size. For
+/// the 2000-term expression of the `jit_compile_large` benchmark (a third
+/// of its terms are `w·sqrt(…)·log(…)`, the `log` shared) the inline
+/// instruction cost 2.3 µs per point less to evaluate (18.5 vs 20.8 µs) and
+/// 230 ms more to compile (two functions, 2 × ~210 vs 2 × ~95 ms of
+/// register allocation). Below this size the allocator is cheap either way
+/// (200 terms: 22 ms both ways) and the instruction is kept. Both compute
+/// the correctly rounded square root, so the results are the same bits.
+pub(super) const SQRT_CALL_MIN_NODES: usize = 4096;
+
+/// What the code of a DAG will spend its time on, for the choices of
+/// [`compile_cranelift_code`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DagProfile {
+    /// Distinct nodes below the outputs (inputs included).
+    pub(super) nodes: usize,
+    /// Trampoline calls per point: one-argument math functions other than
+    /// `abs`, `sqrt` and `sign`, powers with an exponent that is not a small
+    /// integer or `1/2`, and generic primitives.
+    pub(super) calls: usize,
+    /// Arithmetic operations per point (an estimate: an `n`-ary sum `n`, an
+    /// `n`-ary product `n − 1`, an integer power about `log₂ n + 1`).
+    pub(super) ops: usize,
+    /// Every node has a two-lane lowering: a number, an input or constant
+    /// symbol, `Add`, `Mul`, `Pow` or a one-argument math function with a
+    /// trampoline (no generic primitive that can fail at a point, no
+    /// `RootOf`), and there are at most [`SIMD_MAX_NODES`] nodes.
+    pub(super) vectorisable: bool,
+}
+
+impl DagProfile {
+    pub(super) fn of(outputs: &[ExprId], inputs: &[ExprId], pool: &ExprPool) -> Self {
+        let mut p = DagProfile {
+            nodes: 0,
+            calls: 0,
+            ops: 0,
+            vectorisable: true,
+        };
+        let mut seen = IdSet::default();
+        for &root in outputs {
+            for node in topo_sort(root, pool) {
+                if !seen.insert(node) || inputs.contains(&node) {
+                    continue;
+                }
+                pool.with(node, |d| {
+                    let (vector, calls, ops) = match d {
+                        ExprData::Symbol { name, .. } => (
+                            crate::eval::symbols::constant_value_f64(name).is_some(),
+                            0,
+                            0,
+                        ),
+                        ExprData::Integer(_) | ExprData::Rational(_) | ExprData::Float(_) => {
+                            (true, 0, 0)
+                        }
+                        ExprData::Add(a) => (true, 0, a.len()),
+                        ExprData::Mul(a) => (true, 0, a.len().saturating_sub(1)),
+                        ExprData::Pow { exp, .. } => {
+                            let (calls, ops) = match pool.with(*exp, constant_f64) {
+                                Some(0.5) => (0, 1),
+                                Some(v) => match small_integer_exponent(v) {
+                                    Some(n) => (0, n.unsigned_abs().max(2).ilog2() as usize + 1),
+                                    None => (1, 0),
+                                },
+                                None => (1, 0),
+                            };
+                            (true, calls, ops)
+                        }
+                        ExprData::Func { name, args } => {
+                            let vector = name != crate::poly::root_of::ROOT_OF
+                                && args.len() == 1
+                                && has_trampoline(name);
+                            match name.as_str() {
+                                "abs" | "sqrt" | "sign" => (vector, 0, 1),
+                                _ => (vector, 1, 0),
+                            }
+                        }
+                        _ => (false, 0, 0),
+                    };
+                    p.vectorisable &= vector;
+                    p.calls += calls;
+                    p.ops += ops;
+                });
+            }
+        }
+        p.nodes = seen.len();
+        p.vectorisable &= p.nodes <= SIMD_MAX_NODES;
+        p
+    }
+
+    /// Fewer than [`SIMD_MIN_OPS_PER_CALL`] operations per trampoline call:
+    /// the time per point is mostly the calls'.
+    pub(super) fn call_heavy(&self) -> bool {
+        self.ops < SIMD_MIN_OPS_PER_CALL * self.calls
+    }
+
+    /// `sqrt` is called through its trampoline ([`SQRT_CALL_MIN_NODES`]).
+    pub(super) fn sqrt_call(&self) -> bool {
+        self.call_heavy() && self.nodes > SQRT_CALL_MIN_NODES
+    }
+}
+
+/// The value of a numeric literal.
+fn constant_f64(d: &ExprData) -> Option<f64> {
+    match d {
+        ExprData::Integer(n) => Some(integer_to_f64(&n.0)),
+        ExprData::Rational(r) => Some(rational_to_f64(&r.0)),
+        ExprData::Float(f) => Some(f.inner.to_f64()),
+        _ => None,
+    }
+}
+
+/// Whether the column loop of `outputs` gets a two-lane vector body: the DAG
+/// must be [vectorisable](DagProfile::vectorisable) and not
+/// [call-heavy](DagProfile::call_heavy), the host must have a hardware FMA
+/// (the fused sums and power kernels emit it), and the environment variable
+/// `ALKAHEST_JIT_SIMD` must not be `0`/`false`/`off`/`no`.
 ///
 /// Each lane executes exactly the scalar loop's operation sequence (IEEE
 /// lane-wise arithmetic, the same constants, the same fused multiply-adds,
 /// the same trampolines), so the vector loop's results are bitwise those
 /// of the scalar loop.
-fn simd_eligible(outputs: &[ExprId], inputs: &[ExprId], pool: &ExprPool) -> bool {
+fn simd_eligible(profile: &DagProfile) -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ENABLED.get_or_init(|| {
         !matches!(
@@ -486,42 +646,117 @@ fn simd_eligible(outputs: &[ExprId], inputs: &[ExprId], pool: &ExprPool) -> bool
             Ok("0" | "false" | "off" | "no")
         )
     });
-    if !on || !has_hw_fma() || !cfg!(target_arch = "x86_64") {
-        return false;
-    }
-    let mut seen = IdSet::default();
-    for &root in outputs {
-        for node in topo_sort(root, pool) {
-            if !seen.insert(node) {
-                continue;
-            }
-            if seen.len() > SIMD_MAX_NODES {
-                return false;
-            }
-            if inputs.contains(&node) {
-                continue;
-            }
-            let ok = pool.with(node, |d| match d {
-                ExprData::Symbol { name, .. } => {
-                    crate::eval::symbols::constant_value_f64(name).is_some()
-                }
-                ExprData::Integer(_)
-                | ExprData::Rational(_)
-                | ExprData::Float(_)
-                | ExprData::Add(_)
-                | ExprData::Mul(_)
-                | ExprData::Pow { .. } => true,
-                ExprData::Func { name, args } => {
-                    name != crate::poly::root_of::ROOT_OF && args.len() == 1 && has_trampoline(name)
-                }
-                _ => false,
-            });
-            if !ok {
-                return false;
-            }
+    on && has_hw_fma()
+        && cfg!(target_arch = "x86_64")
+        && profile.vectorisable
+        && !profile.call_heavy()
+}
+
+/// How an `Add` node is accumulated: the order its arguments are folded
+/// into the running sum, and whether its products are fused into it.
+///
+/// A plain sum is seeded with `+0.0` (like the interpreter, so an
+/// all-(-0.0) sum is `+0.0` in both) and adds its arguments in order. A sum
+/// in `fma_adds` — a Horner link, or a sum common-pair elimination rewrote —
+/// was reassociated by the optimiser, so fusing its products is as
+/// legitimate as the rewrite itself: it adds its non-product arguments
+/// first, then multiply-adds its products. The products' own `fmul` chains
+/// become dead and are removed. No `+0.0` seed either: a reassociated sum
+/// does not preserve the sign of a zero result anyway. Without a hardware
+/// FMA the products are multiplied and added separately.
+///
+/// [`codegen_node`] folds a sum in one go once every argument is emitted;
+/// [`emit_point`] folds a wide one argument by argument as the arguments
+/// are emitted. Both go through [`SumPlan::fold`], so they emit the same
+/// operations on the same operands in the same order.
+struct SumPlan {
+    fused: bool,
+    order: Vec<ExprId>,
+}
+
+impl SumPlan {
+    fn new(node: ExprId, args: &[ExprId], cg: &Codegen<'_>) -> Self {
+        if !cg.fma_adds.contains(&node) {
+            return SumPlan {
+                fused: false,
+                order: args.to_vec(),
+            };
         }
+        let is_product = |a: &ExprId| {
+            cg.pool
+                .with(*a, |d| matches!(d, ExprData::Mul(fs) if fs.len() >= 2))
+        };
+        let mut order: Vec<ExprId> = args.iter().copied().filter(|a| !is_product(a)).collect();
+        order.extend(args.iter().copied().filter(is_product));
+        SumPlan { fused: true, order }
     }
-    true
+
+    /// The running sum before the first argument.
+    fn seed(&self, builder: &mut FunctionBuilder<'_>, vec: bool) -> Option<Value> {
+        (!self.fused).then(|| konst_v(builder, 0.0, vec))
+    }
+
+    /// Add argument `a` (already emitted) to the running sum `acc`.
+    fn fold(
+        &self,
+        acc: Option<Value>,
+        a: ExprId,
+        cg: &Codegen<'_>,
+        values: &HashMap<ExprId, Value>,
+        builder: &mut FunctionBuilder<'_>,
+    ) -> Result<Value, JitError> {
+        let get = |id: &ExprId, what: &str| -> Result<Value, JitError> {
+            values
+                .get(id)
+                .copied()
+                .ok_or_else(|| JitError::CompilationFailed(format!("missing {what}")))
+        };
+        let factors = if self.fused {
+            cg.pool.with(a, |d| match d {
+                ExprData::Mul(fs) if fs.len() >= 2 => Some(fs.clone()),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let Some(fs) = factors else {
+            let v = get(&a, "Add child")?;
+            return Ok(match acc {
+                None => v,
+                Some(s) => builder.ins().fadd(s, v),
+            });
+        };
+        let fuse = has_hw_fma();
+        let (last, rest) = fs.split_last().unwrap_or_else(|| unreachable!());
+        let mut p = get(&rest[0], "Mul child")?;
+        for f in &rest[1..] {
+            let v = get(f, "Mul child")?;
+            p = builder.ins().fmul(p, v);
+        }
+        let l = get(last, "Mul child")?;
+        Ok(match acc {
+            None => builder.ins().fmul(p, l),
+            // x86's `vfmadd213` overwrites its first operand. In a
+            // two-factor link `v·acc` the canonical order puts the
+            // variable `v` (older, smaller id) first, and `v` stays
+            // live for the rest of the scheme, so every link paid a
+            // register copy. The running value `acc` dies here:
+            // passing it first lets the result take its register.
+            // The product is exact inside an FMA, so the order of the
+            // factors does not change the result.
+            Some(s) if fuse && rest.len() == 1 => builder.ins().fma(l, p, s),
+            Some(s) if fuse => builder.ins().fma(p, l, s),
+            Some(s) => {
+                let m = builder.ins().fmul(p, l);
+                builder.ins().fadd(s, m)
+            }
+        })
+    }
+
+    /// The value of the sum once every argument is folded in.
+    fn finish(&self, acc: Option<Value>, builder: &mut FunctionBuilder<'_>, vec: bool) -> Value {
+        acc.unwrap_or_else(|| konst_v(builder, 0.0, vec))
+    }
 }
 
 /// The emitted value of a node, and — for a generic call — its failure flag.
@@ -564,66 +799,13 @@ fn codegen_node(
                 "unbound symbol '{name}'"
             ))),
         },
-        ExprData::Add(args) if cg.fma_adds.contains(&node) => {
-            // A Horner link, or a sum common-pair elimination rewrote: the
-            // sum was reassociated by the optimiser, so fusing its products
-            // is as legitimate as the rewrite itself. The products' own
-            // `fmul` chains become dead and are removed. No `+0.0` seed
-            // either: a reassociated sum does not preserve the sign of a zero
-            // result anyway. Without a hardware FMA the products are
-            // multiplied and added separately.
-            let fuse = has_hw_fma();
-            let mut acc: Option<Value> = None;
-            let mut products: Vec<Vec<ExprId>> = Vec::new();
-            for a in &args {
-                match pool.get(*a) {
-                    ExprData::Mul(fs) if fs.len() >= 2 => products.push(fs),
-                    _ => {
-                        let v = get(a, "Add child")?;
-                        acc = Some(match acc {
-                            None => v,
-                            Some(s) => builder.ins().fadd(s, v),
-                        });
-                    }
-                }
-            }
-            for fs in products {
-                let (last, rest) = fs.split_last().unwrap_or_else(|| unreachable!());
-                let mut p = get(&rest[0], "Mul child")?;
-                for f in &rest[1..] {
-                    let v = get(f, "Mul child")?;
-                    p = builder.ins().fmul(p, v);
-                }
-                let l = get(last, "Mul child")?;
-                acc = Some(match acc {
-                    None => builder.ins().fmul(p, l),
-                    // x86's `vfmadd213` overwrites its first operand. In a
-                    // two-factor link `v·acc` the canonical order puts the
-                    // variable `v` (older, smaller id) first, and `v` stays
-                    // live for the rest of the scheme, so every link paid a
-                    // register copy. The running value `acc` dies here:
-                    // passing it first lets the result take its register.
-                    // The product is exact inside an FMA, so the order of the
-                    // factors does not change the result.
-                    Some(s) if fuse && rest.len() == 1 => builder.ins().fma(l, p, s),
-                    Some(s) if fuse => builder.ins().fma(p, l, s),
-                    Some(s) => {
-                        let m = builder.ins().fmul(p, l);
-                        builder.ins().fadd(s, m)
-                    }
-                });
-            }
-            plain(acc.unwrap_or_else(|| konst_v(builder, 0.0, vec)))
-        }
         ExprData::Add(args) => {
-            // Seeded with +0.0 like the interpreter, so an all-(-0.0) sum is
-            // +0.0 in both.
-            let mut acc = konst_v(builder, 0.0, vec);
-            for a in &args {
-                let v = get(a, "Add child")?;
-                acc = builder.ins().fadd(acc, v);
+            let plan = SumPlan::new(node, &args, cg);
+            let mut acc = plan.seed(builder, vec);
+            for &a in &plan.order {
+                acc = Some(plan.fold(acc, a, cg, values, builder)?);
             }
-            plain(acc)
+            plain(plan.finish(acc, builder, vec))
         }
         ExprData::Mul(args) => {
             // The interpreter's `1.0 · a · …` seed is the identity on every
@@ -690,7 +872,7 @@ fn codegen_node(
                     // `tramp_sign` branches): no call, and vectorisable.
                     return plain(match name.as_str() {
                         "abs" => builder.ins().fabs(a),
-                        "sqrt" => builder.ins().sqrt(a),
+                        "sqrt" if cg.sqrt_inline => builder.ins().sqrt(a),
                         "sign" => {
                             let zero = konst_v(builder, 0.0, vec);
                             let one = konst_v(builder, 1.0, vec);
@@ -758,6 +940,143 @@ struct EvalTarget<'a> {
     pool: &'a ExprPool,
 }
 
+/// A sum with at least this many arguments is folded as its arguments are
+/// emitted ([`WideSums`]).
+const WIDE_SUM_MIN_ARGS: usize = 32;
+
+/// Every this many arguments folded, a wide sum's running value is stored
+/// to a scratch stack slot ([`WideSums`]).
+const WIDE_SUM_PIN_EVERY: usize = 8;
+
+/// A wide sum being folded: its plan, the running value and how far it got.
+/// (See [`WideSums`].)
+struct WideSum {
+    plan: SumPlan,
+    acc: Option<Value>,
+    next: usize,
+    folds: usize,
+}
+
+/// Wide sums being folded while their arguments are emitted.
+///
+/// Emitted in DAG order, a sum of `n` terms is added up only once all `n`
+/// are computed, so all `n` are live at once; for the 2000 terms of the
+/// `jit_compile_large` benchmark that makes Cranelift's register allocation
+/// of the one-block function the bulk of the compile time. A sum with at
+/// least [`Codegen::wide_sum_min_args`] arguments is instead folded into its
+/// running value as soon as its next argument (in [`SumPlan`] order) has
+/// been emitted. Cranelift's mid-end would still sink the pure additions to
+/// the end, next to their only use, so every [`WIDE_SUM_PIN_EVERY`] folds
+/// the running value is also stored to a scratch stack slot nothing reads:
+/// the store is a side effect, which fixes where the additions before it
+/// are computed. The additions are the ones [`codegen_node`] would emit, on
+/// the same operands in the same order, so the result is the same bits.
+#[derive(Default)]
+struct WideSums {
+    sums: Vec<WideSum>,
+    by_node: HashMap<ExprId, usize>,
+    /// Sums waiting for a node: their next argument.
+    waiting: HashMap<ExprId, Vec<usize>>,
+    pin: Option<StackSlot>,
+}
+
+impl WideSums {
+    fn open(
+        &mut self,
+        node: ExprId,
+        cg: &Codegen<'_>,
+        values: &HashMap<ExprId, Value>,
+        builder: &mut FunctionBuilder<'_>,
+    ) -> Result<(), JitError> {
+        if self.by_node.contains_key(&node) {
+            return Ok(());
+        }
+        let Some(args) = cg.pool.with(node, |d| match d {
+            ExprData::Add(a) if a.len() >= cg.wide_sum_min_args => Some(a.clone()),
+            _ => None,
+        }) else {
+            return Ok(());
+        };
+        let plan = SumPlan::new(node, &args, cg);
+        let acc = plan.seed(builder, cg.vec);
+        let i = self.sums.len();
+        self.sums.push(WideSum {
+            plan,
+            acc,
+            next: 0,
+            folds: 0,
+        });
+        self.by_node.insert(node, i);
+        self.advance(i, cg, values, builder)
+    }
+
+    fn advance(
+        &mut self,
+        i: usize,
+        cg: &Codegen<'_>,
+        values: &HashMap<ExprId, Value>,
+        builder: &mut FunctionBuilder<'_>,
+    ) -> Result<(), JitError> {
+        loop {
+            let s = &mut self.sums[i];
+            let Some(&a) = s.plan.order.get(s.next) else {
+                return Ok(());
+            };
+            if !values.contains_key(&a) {
+                self.waiting.entry(a).or_default().push(i);
+                return Ok(());
+            }
+            let v = s.plan.fold(s.acc, a, cg, values, builder)?;
+            s.acc = Some(v);
+            s.next += 1;
+            s.folds += 1;
+            if s.folds % WIDE_SUM_PIN_EVERY == 0 && s.next < s.plan.order.len() {
+                let slot = *self.pin.get_or_insert_with(|| {
+                    builder.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        16,
+                        4,
+                    ))
+                });
+                builder.ins().stack_store(v, slot, 0);
+            }
+        }
+    }
+
+    fn ready(
+        &mut self,
+        node: ExprId,
+        cg: &Codegen<'_>,
+        values: &HashMap<ExprId, Value>,
+        builder: &mut FunctionBuilder<'_>,
+    ) -> Result<(), JitError> {
+        if let Some(ws) = self.waiting.remove(&node) {
+            for i in ws {
+                self.advance(i, cg, values, builder)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn close(
+        &mut self,
+        node: ExprId,
+        cg: &Codegen<'_>,
+        values: &HashMap<ExprId, Value>,
+        builder: &mut FunctionBuilder<'_>,
+    ) -> Result<Option<Value>, JitError> {
+        let Some(&i) = self.by_node.get(&node) else {
+            return Ok(None);
+        };
+        self.advance(i, cg, values, builder)?;
+        let s = &self.sums[i];
+        if s.next < s.plan.order.len() {
+            return Err(JitError::CompilationFailed("wide sum not folded".into()));
+        }
+        Ok(Some(s.plan.finish(s.acc, builder, cg.vec)))
+    }
+}
+
 /// Emit every output of one point, given the input values. Shared nodes are
 /// emitted once and reused by every output that reaches them. An output that
 /// reaches a generic call whose kernel failed is `NaN`, as the interpreter's
@@ -781,16 +1100,30 @@ fn emit_point(
         values.insert(var, v);
     }
     let mut fails: HashMap<ExprId, Value> = HashMap::new();
+    let mut sums = WideSums::default();
     for &root in outputs {
-        for node in topo_sort(root, pool) {
+        let order = topo_sort(root, pool);
+        for &node in &order {
+            if !values.contains_key(&node) {
+                sums.open(node, cg, &values, builder)?;
+            }
+        }
+        for node in order {
             if values.contains_key(&node) {
                 continue;
             }
-            let e = codegen_node(node, cg, &values, builder, module)?;
-            values.insert(node, e.value);
-            if let Some(f) = e.fail {
-                fails.insert(node, f);
-            }
+            let value = match sums.close(node, cg, &values, builder)? {
+                Some(v) => v,
+                None => {
+                    let e = codegen_node(node, cg, &values, builder, module)?;
+                    if let Some(f) = e.fail {
+                        fails.insert(node, f);
+                    }
+                    e.value
+                }
+            };
+            values.insert(node, value);
+            sums.ready(node, cg, &values, builder)?;
         }
     }
     let mut results = Vec::with_capacity(outputs.len());
@@ -899,14 +1232,19 @@ fn compile_cranelift_code(
     want_scalar: bool,
     fma_adds: &IdSet,
 ) -> Result<CraneliftCode, JitError> {
-    if simd_eligible(outputs, inputs, pool) {
+    let lowering = Lowering::for_profile(&DagProfile::of(outputs, inputs, pool));
+    if lowering.simd {
         if let Ok(code) =
-            compile_cranelift_code_with(outputs, inputs, pool, want_scalar, fma_adds, true)
+            compile_cranelift_code_with(outputs, inputs, pool, want_scalar, fma_adds, lowering)
         {
             return Ok(code);
         }
     }
-    compile_cranelift_code_with(outputs, inputs, pool, want_scalar, fma_adds, false)
+    let scalar = Lowering {
+        simd: false,
+        ..lowering
+    };
+    compile_cranelift_code_with(outputs, inputs, pool, want_scalar, fma_adds, scalar)
 }
 
 fn compile_cranelift_code_with(
@@ -915,8 +1253,13 @@ fn compile_cranelift_code_with(
     pool: &ExprPool,
     want_scalar: bool,
     fma_adds: &IdSet,
-    simd: bool,
+    lowering: Lowering,
 ) -> Result<CraneliftCode, JitError> {
+    let Lowering {
+        simd,
+        sqrt_inline,
+        wide_sum_min_args,
+    } = lowering;
     let target = EvalTarget {
         outputs,
         inputs,
@@ -1127,6 +1470,8 @@ fn compile_cranelift_code_with(
                 args_slot,
                 fma_adds,
                 vec: false,
+                sqrt_inline,
+                wide_sum_min_args,
             };
             let result = emit_point(
                 EvalTarget {
@@ -1167,17 +1512,8 @@ fn compile_cranelift_code_with(
         let mut func_ctx = FunctionBuilderContext::new();
         let mut builder = FunctionBuilder::new(&mut cols_ctx.func, &mut func_ctx);
         let entry = builder.create_block();
-        let vec_blocks = simd.then(|| (builder.create_block(), builder.create_block()));
-        let loop_hdr = builder.create_block();
-        let loop_body = builder.create_block();
-        let exit = builder.create_block();
         builder.append_block_params_for_function_params(entry);
-        if let Some((vec_hdr, _)) = vec_blocks {
-            builder.append_block_param(vec_hdr, types::I64);
-        }
-        builder.append_block_param(loop_hdr, types::I64);
         builder.switch_to_block(entry);
-        builder.seal_block(entry);
         let cols_ptr = builder.block_params(entry)[0];
         let outs_ptr = builder.block_params(entry)[1];
         let start = builder.block_params(entry)[2];
@@ -1205,86 +1541,127 @@ fn compile_cranelift_code_with(
             fail_slot,
             args_slot,
             fma_adds,
-            vec: false,
+            vec: simd,
+            sqrt_inline,
+            wide_sum_min_args,
         };
+        let loop_hdr = builder.create_block();
+        builder.append_block_param(loop_hdr, types::I64);
+        let exit = builder.create_block();
         let start_arg = BlockArg::from(start);
-        builder.ins().jump(
-            vec_blocks.map_or(loop_hdr, |b| b.0),
-            std::slice::from_ref(&start_arg),
-        );
+        builder
+            .ins()
+            .jump(loop_hdr, std::slice::from_ref(&start_arg));
+        builder.switch_to_block(loop_hdr);
+        let idx = builder.block_params(loop_hdr)[0];
 
-        if let Some((vec_hdr, vec_body)) = vec_blocks {
-            // Two points per iteration while two remain, then the scalar
-            // loop for the tail. Lane `l` of every value is point `idx + l`.
-            builder.switch_to_block(vec_hdr);
-            let idx = builder.block_params(vec_hdr)[0];
+        if simd {
+            // Two points per iteration (lane `l` of every value is point
+            // `idx + l`) while two remain; a last odd point runs the same
+            // body with the point in both lanes and keeps lane 0. One copy
+            // of the code, not a vector body plus a scalar tail: compile time
+            // grows faster than the code does.
+            let full = builder.create_block();
+            let tail_check = builder.create_block();
+            let tail = builder.create_block();
+            let body = builder.create_block();
+            let store_both = builder.create_block();
+            let store_first = builder.create_block();
+            builder.append_block_param(body, types::I64);
+            builder.append_block_param(body, types::I8);
+            for _ in 0..inputs.len() {
+                builder.append_block_param(body, VEC);
+            }
+
             let next2 = builder.ins().iadd_imm(idx, 2);
             let fits = builder
                 .ins()
                 .icmp(IntCC::UnsignedLessThanOrEqual, next2, end);
-            let idx_arg = BlockArg::from(idx);
-            builder.ins().brif(
-                fits,
-                vec_body,
-                &[],
-                loop_hdr,
-                std::slice::from_ref(&idx_arg),
-            );
+            builder.ins().brif(fits, full, &[], tail_check, &[]);
 
-            builder.switch_to_block(vec_body);
-            let byte_off = builder.ins().ishl_imm(idx, 3);
             // Columns are 8-byte aligned only: unaligned vector accesses.
             let flags = MemFlags::new().with_notrap();
-            let input_values: Vec<Value> = col_bases
-                .iter()
-                .map(|&base| {
-                    let addr = builder.ins().iadd(base, byte_off);
-                    builder.ins().load(VEC, flags, addr, 0)
-                })
-                .collect();
-            let cgv = Codegen { vec: true, ..cg };
-            let results = emit_point(target, &cgv, &input_values, &mut builder, &mut module)?;
+            builder.switch_to_block(full);
+            let byte_off = builder.ins().ishl_imm(idx, 3);
+            let mut args = vec![BlockArg::from(idx)];
+            args.push(BlockArg::from(builder.ins().iconst(types::I8, 1)));
+            for &base in &col_bases {
+                let addr = builder.ins().iadd(base, byte_off);
+                args.push(BlockArg::from(builder.ins().load(VEC, flags, addr, 0)));
+            }
+            builder.ins().jump(body, &args);
+
+            builder.switch_to_block(tail_check);
+            let more = builder.ins().icmp(IntCC::UnsignedLessThan, idx, end);
+            builder.ins().brif(more, tail, &[], exit, &[]);
+
+            builder.switch_to_block(tail);
+            let byte_off = builder.ins().ishl_imm(idx, 3);
+            let mut args = vec![BlockArg::from(idx)];
+            args.push(BlockArg::from(builder.ins().iconst(types::I8, 0)));
+            for &base in &col_bases {
+                let addr = builder.ins().iadd(base, byte_off);
+                let v = builder.ins().load(types::F64, MemFlags::trusted(), addr, 0);
+                args.push(BlockArg::from(builder.ins().splat(VEC, v)));
+            }
+            builder.ins().jump(body, &args);
+
+            builder.switch_to_block(body);
+            let params = builder.block_params(body).to_vec();
+            let (at, both, input_values) = (params[0], params[1], &params[2..]);
+            let results = emit_point(target, &cg, input_values, &mut builder, &mut module)?;
+            builder.ins().brif(both, store_both, &[], store_first, &[]);
+
+            builder.switch_to_block(store_both);
+            let byte_off = builder.ins().ishl_imm(at, 3);
             for (&base, &r) in out_bases.iter().zip(&results) {
                 let addr = builder.ins().iadd(base, byte_off);
                 builder.ins().store(flags, r, addr, 0);
             }
-            let next_arg = BlockArg::from(next2);
-            builder.ins().jump(vec_hdr, std::slice::from_ref(&next_arg));
-            builder.seal_block(vec_body);
-            builder.seal_block(vec_hdr);
-        }
+            let next = builder.ins().iadd_imm(at, 2);
+            let next_arg = BlockArg::from(next);
+            builder
+                .ins()
+                .jump(loop_hdr, std::slice::from_ref(&next_arg));
 
-        builder.switch_to_block(loop_hdr);
-        let idx = builder.block_params(loop_hdr)[0];
-        let done = builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, end);
-        builder.ins().brif(done, exit, &[], loop_body, &[]);
-
-        builder.switch_to_block(loop_body);
-        let byte_off = builder.ins().ishl_imm(idx, 3);
-        let input_values: Vec<Value> = col_bases
-            .iter()
-            .map(|&base| {
+            builder.switch_to_block(store_first);
+            let byte_off = builder.ins().ishl_imm(at, 3);
+            for (&base, &r) in out_bases.iter().zip(&results) {
                 let addr = builder.ins().iadd(base, byte_off);
-                builder.ins().load(types::F64, MemFlags::trusted(), addr, 0)
-            })
-            .collect();
-        let results = emit_point(target, &cg, &input_values, &mut builder, &mut module)?;
-        for (&base, &r) in out_bases.iter().zip(&results) {
-            let addr = builder.ins().iadd(base, byte_off);
-            builder.ins().store(MemFlags::trusted(), r, addr, 0);
+                let lane0 = builder.ins().extractlane(r, 0);
+                builder.ins().store(MemFlags::trusted(), lane0, addr, 0);
+            }
+            builder.ins().jump(exit, &[]);
+        } else {
+            let loop_body = builder.create_block();
+            let done = builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, end);
+            builder.ins().brif(done, exit, &[], loop_body, &[]);
+
+            builder.switch_to_block(loop_body);
+            let byte_off = builder.ins().ishl_imm(idx, 3);
+            let input_values: Vec<Value> = col_bases
+                .iter()
+                .map(|&base| {
+                    let addr = builder.ins().iadd(base, byte_off);
+                    builder.ins().load(types::F64, MemFlags::trusted(), addr, 0)
+                })
+                .collect();
+            let results = emit_point(target, &cg, &input_values, &mut builder, &mut module)?;
+            for (&base, &r) in out_bases.iter().zip(&results) {
+                let addr = builder.ins().iadd(base, byte_off);
+                builder.ins().store(MemFlags::trusted(), r, addr, 0);
+            }
+            let next = builder.ins().iadd_imm(idx, 1);
+            let next_arg = BlockArg::from(next);
+            builder
+                .ins()
+                .jump(loop_hdr, std::slice::from_ref(&next_arg));
         }
-        let next = builder.ins().iadd_imm(idx, 1);
-        let next_arg = BlockArg::from(next);
-        builder
-            .ins()
-            .jump(loop_hdr, std::slice::from_ref(&next_arg));
-        builder.seal_block(loop_body);
 
         builder.switch_to_block(exit);
-        builder.seal_block(loop_hdr);
-        builder.seal_block(exit);
+        builder.seal_all_blocks();
         builder.ins().return_(&[]);
         builder.finalize();
     }
@@ -1489,5 +1866,241 @@ mod tests {
                 "{name}({input}): got {got}, expected {expected}"
             );
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Lowering choices (compile time only: none may change a result bit)
+    // -----------------------------------------------------------------
+
+    /// The `jit_compile_large` benchmark's shape: `n` damped oscillatory
+    /// terms in `x, y, z` (seeded), a third of them `w·sqrt(…)·log(2 + z²)`
+    /// with the `log` shared.
+    fn damped_terms(pool: &ExprPool, xs: [ExprId; 3], n: usize) -> ExprId {
+        let [x, y, z] = xs;
+        let mut s = 0x2545_f491_4f6c_dd1d_u64;
+        let mut r = |lo: i64, hi: i64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            pool.rational(lo + (s % (hi - lo) as u64) as i64, 1000)
+        };
+        let sq = |e: ExprId| pool.pow(e, pool.integer(2_i32));
+        let one = pool.integer(1_i32);
+        let terms = (0..n)
+            .map(|k| {
+                let (w, a, b) = (r(100, 1500), r(-2000, 2000), r(1, 2000));
+                match k % 3 {
+                    0 => {
+                        let arg = pool.add(vec![pool.mul(vec![a, x]), pool.mul(vec![b, y])]);
+                        let damp = pool.mul(vec![pool.integer(-1_i32), b, sq(z)]);
+                        pool.mul(vec![
+                            w,
+                            pool.func("sin", vec![arg]),
+                            pool.func("exp", vec![damp]),
+                        ])
+                    }
+                    1 => {
+                        let arg = pool.add(vec![pool.mul(vec![a, x, y]), b]);
+                        let den = pool.add(vec![one, pool.mul(vec![b, sq(z)])]);
+                        pool.mul(vec![
+                            w,
+                            pool.func("cos", vec![arg]),
+                            pool.pow(den, pool.integer(-1_i32)),
+                        ])
+                    }
+                    _ => {
+                        let rad = pool.add(vec![one, pool.mul(vec![sq(a), sq(x)]), sq(y)]);
+                        let log = pool.add(vec![pool.integer(2_i32), sq(z)]);
+                        pool.mul(vec![
+                            w,
+                            pool.func("sqrt", vec![rad]),
+                            pool.func("log", vec![log]),
+                        ])
+                    }
+                }
+            })
+            .collect();
+        pool.add(terms)
+    }
+
+    /// `(scalar results, column results)` of `outputs` compiled with
+    /// `lowering`, on `n` points spread over `[-2.5, 2.5]` per input (the
+    /// column call covers all `n`, so an odd `n` runs a vector loop's tail).
+    fn run_lowered(
+        outputs: &[ExprId],
+        inputs: &[ExprId],
+        pool: &ExprPool,
+        fma_adds: &IdSet,
+        lowering: Lowering,
+        n: usize,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let code = compile_cranelift_code_with(outputs, inputs, pool, true, fma_adds, lowering)
+            .expect("compile");
+        let cols: Vec<Vec<f64>> = (0..inputs.len())
+            .map(|j| {
+                (0..n)
+                    .map(|i| -2.5 + 5.0 * ((i * (2 * j + 3)) % n) as f64 / n as f64)
+                    .collect()
+            })
+            .collect();
+        let mut out = vec![0.0; n];
+        let col_ptrs: Vec<*const f64> = cols.iter().map(|c| c.as_ptr()).collect();
+        let out_ptrs = [out.as_mut_ptr()];
+        let scalar = code.scalar.expect("scalar entry");
+        // SAFETY: the column entry was compiled for `inputs.len()` input
+        // columns and one output column, each holding `n` points.
+        unsafe { (code.cols)(col_ptrs.as_ptr(), out_ptrs.as_ptr(), 0, n as u64) };
+        let one = (0..n)
+            .map(|i| {
+                let pt: Vec<f64> = cols.iter().map(|c| c[i]).collect();
+                // SAFETY: one point of `inputs.len()` values.
+                unsafe { scalar(pt.as_ptr(), pt.len() as u64) }
+            })
+            .collect();
+        (one, out)
+    }
+
+    fn assert_same_bits(a: &[f64], b: &[f64], what: &str) {
+        assert_eq!(a.len(), b.len(), "{what}");
+        for (i, (u, v)) in a.iter().zip(b).enumerate() {
+            assert!(
+                u.to_bits() == v.to_bits() || (u.is_nan() && v.is_nan()),
+                "{what}: point {i}: {u:?} vs {v:?}"
+            );
+        }
+    }
+
+    /// Folding wide sums as their arguments are emitted (with the pinning
+    /// stores), calling the `sqrt` trampoline instead of emitting the
+    /// instruction, and the vector loop with its one-body tail all compute
+    /// exactly the bits the plain lowering computes: for plain sums, and for
+    /// the fused sums the Horner and pair-elimination passes produce.
+    #[test]
+    fn lowering_choices_do_not_change_a_bit() {
+        let pool = p();
+        let xs = [
+            pool.symbol("x", Domain::Real),
+            pool.symbol("y", Domain::Real),
+            pool.symbol("z", Domain::Real),
+        ];
+        let [x, y, _] = xs;
+        // 36 terms (i + j ≤ 7): a wide sum the Horner pass rewrites.
+        let mut terms = Vec::new();
+        for i in 0..=7i64 {
+            for j in 0..=(7 - i) {
+                terms.push(pool.mul(vec![
+                    pool.integer((i + 1) * (j + 2) - 5),
+                    pool.pow(x, pool.integer(i)),
+                    pool.pow(y, pool.integer(j)),
+                ]));
+            }
+        }
+        let dense = pool.add(terms);
+        let damped = damped_terms(&pool, xs, 120);
+        let base = Lowering {
+            simd: false,
+            sqrt_inline: true,
+            wide_sum_min_args: usize::MAX,
+        };
+        // As written; through the Horner and pair-elimination passes; and as
+        // written with the top-level sum marked reassociated, which makes the
+        // backend fuse its products (as it does a sum the passes rewrote).
+        for (name, e, mode) in [
+            ("damped", damped, 0),
+            ("dense", dense, 0),
+            ("dense_optimised", dense, 1),
+            ("damped_optimised", damped, 1),
+            ("damped_fused", damped, 2),
+            ("dense_fused", dense, 2),
+        ] {
+            let mut lowered = if mode == 1 {
+                super::super::optimize::lower(&[e], &xs, &pool, true, true)
+            } else {
+                super::super::optimize::Lowered::identity(&[e])
+            };
+            if mode == 2 {
+                lowered.fma_adds.insert(e);
+            }
+            let (outs, fma) = (&lowered.outputs, &lowered.fma_adds);
+            for n in [1usize, 2, 7, 64, 257] {
+                let (want_one, want_cols) = run_lowered(outs, &xs, &pool, fma, base, n);
+                assert_same_bits(&want_one, &want_cols, &format!("{name} n={n} plain"));
+                for lowering in [
+                    Lowering {
+                        wide_sum_min_args: 2,
+                        ..base
+                    },
+                    Lowering {
+                        wide_sum_min_args: WIDE_SUM_MIN_ARGS,
+                        ..base
+                    },
+                    Lowering {
+                        sqrt_inline: false,
+                        ..base
+                    },
+                    Lowering { simd: true, ..base },
+                    Lowering {
+                        simd: true,
+                        sqrt_inline: false,
+                        wide_sum_min_args: 2,
+                    },
+                ] {
+                    if lowering.simd && !(has_hw_fma() && cfg!(target_arch = "x86_64")) {
+                        continue;
+                    }
+                    let what = format!("{name} n={n} {lowering:?}");
+                    let (one, cols) = run_lowered(outs, &xs, &pool, fma, lowering, n);
+                    assert_same_bits(&want_one, &one, &format!("{what} scalar"));
+                    assert_same_bits(&want_cols, &cols, &format!("{what} columns"));
+                }
+            }
+        }
+    }
+
+    /// The benchmark-shaped expression is call-heavy: no vector loop (it
+    /// would be slower) and, being large, `sqrt` through the trampoline.
+    /// Arithmetic with the odd call keeps both.
+    #[test]
+    fn call_density_picks_the_lowering() {
+        let pool = p();
+        let xs = [
+            pool.symbol("x", Domain::Real),
+            pool.symbol("y", Domain::Real),
+            pool.symbol("z", Domain::Real),
+        ];
+        let large = DagProfile::of(&[damped_terms(&pool, xs, 900)], &xs, &pool);
+        assert!(large.nodes > SQRT_CALL_MIN_NODES, "{large:?}");
+        assert!(
+            large.vectorisable && large.call_heavy() && large.sqrt_call(),
+            "{large:?}"
+        );
+        let lowering = Lowering::for_profile(&large);
+        assert!(!lowering.simd && !lowering.sqrt_inline, "{lowering:?}");
+
+        let small = DagProfile::of(&[damped_terms(&pool, xs, 30)], &xs, &pool);
+        assert!(small.call_heavy() && !small.sqrt_call(), "{small:?}");
+
+        let [x, y, _] = xs;
+        let poly = pool.add(
+            (0..40)
+                .map(|k| {
+                    pool.mul(vec![
+                        pool.integer(k + 1),
+                        pool.pow(x, pool.integer(k % 7)),
+                        pool.pow(y, pool.integer(k / 7)),
+                    ])
+                })
+                .chain([pool.func("sin", vec![x]), pool.func("sqrt", vec![y])])
+                .collect(),
+        );
+        let arith = DagProfile::of(&[poly], &xs, &pool);
+        assert!(!arith.call_heavy() && !arith.sqrt_call(), "{arith:?}");
+        let lowering = Lowering::for_profile(&arith);
+        assert!(lowering.sqrt_inline);
+        assert_eq!(
+            lowering.simd,
+            has_hw_fma() && cfg!(target_arch = "x86_64"),
+            "{arith:?}"
+        );
     }
 }
