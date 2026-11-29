@@ -27,6 +27,9 @@ classifiers = [
 [project.optional-dependencies]
 rl = ["verifiers>=0.1.5", "datasets>=2.0"]
 rl-integration = ["verifiers>=0.1.5", "datasets>=2.0"]
+# alkahest.fex (Finite Expression Method) works on NumPy arrays. 1.23 is the
+# first release with the public `np.from_dlpack` that fex uses for DLPack input.
+fex = ["numpy>=1.23"]
 
 [project.urls]
 Homepage = "https://github.com/alkahest-cas/alkahest"

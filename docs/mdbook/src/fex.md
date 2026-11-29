@@ -3,16 +3,68 @@
 > **Experimental.** `alkahest.fex` may change between minor releases.
 
 > **Requires NumPy.** `alkahest.fex` imports NumPy when it is imported, and
-> NumPy is not installed with `alkahest`. Run `pip install numpy` first;
-> otherwise `import alkahest.fex` fails with `ModuleNotFoundError: No module
-> named 'numpy'`. `fex.TorchEvaluator` additionally needs PyTorch.
+> plain `pip install alkahest` does not install it. Install the `fex` extra:
+> `pip install "alkahest[fex]"`. Without NumPy, `import alkahest.fex` raises
+> `ImportError: alkahest.fex requires NumPy: pip install 'alkahest[fex]'`.
+> `fex.TorchEvaluator` additionally needs PyTorch.
 
-The Finite Expression Method (FEX; Liang & Yang, arXiv 2206.10121) looks for a
-closed-form solution of a PDE inside a fixed binary tree of operator slots.
+The Finite Expression Method (FEX) looks for a closed-form solution of a PDE
+inside a fixed binary tree of operator slots.
 A candidate is an opcode vector `e` (one operator per slot) plus parameters
 `θ`. Leaves are `Σᵢ αᵢ φ(xᵢ) + β` over all `d` coordinates. Search and fitting
 run at a concrete dimension, and `finalize` turns a fitted candidate into an
 exact closed form, lifts it to a symbolic dimension `d`, and proves it.
+
+## Origin and credit
+
+The Finite Expression Method was created by **Senwei Liang and Haizhao Yang**:
+
+- S. Liang and H. Yang, *Finite Expression Method for Solving High-Dimensional
+  Partial Differential Equations*.
+  [arXiv:2206.10121](https://arxiv.org/abs/2206.10121) (first version June
+  2022); published in the *Journal of Machine Learning Research* 26(138):1–31,
+  2025 ([JMLR page](https://www.jmlr.org/papers/v26/23-1290.html)). This is
+  the method itself: the operator tree, the risk-seeking policy-gradient
+  search, the coarse-then-fine parameter fit and the paper's benchmark
+  problems, which `alkahest.fex` reproduces.
+- The authors' reference implementation is
+  [github.com/LeungSamWai/Finite-expression-method](https://github.com/LeungSamWai/Finite-expression-method).
+
+Two later papers from the same line of work are also implemented here:
+
+- Z. Song, M. K. Cameron and H. Yang, *A Finite Expression Method for Solving
+  High-Dimensional Committor Problems*,
+  [arXiv:2306.12268](https://arxiv.org/abs/2306.12268) (2023): the committor
+  formulation with the variational (Ritz) loss, `Problem.dirichlet`, and the
+  variable-dependence test in `analyze`.
+- G. Hardwick, S. Liang and H. Yang, *Solving High-Dimensional Partial Integral
+  Differential Equations: The Finite Expression Method*,
+  [arXiv:2410.00835](https://arxiv.org/abs/2410.00835) (2024): FEX-PG and its
+  Taylor-moment treatment of the jump integral, `Problem.pide`.
+
+Alkahest provides an independent implementation of FEX and a symbolic backend
+for it: the compiled exact evaluator, symbolic pruning, and `finalize`'s exact
+closed forms and proofs for symbolic `d`. The method and its benchmark problems
+are the authors' work; nothing here implies that they endorse Alkahest. If you use `alkahest.fex` in published work,
+please cite the original paper:
+
+```bibtex
+@article{liang2025fex,
+  author  = {Senwei Liang and Haizhao Yang},
+  title   = {Finite Expression Method for Solving High-Dimensional Partial
+             Differential Equations},
+  journal = {Journal of Machine Learning Research},
+  year    = {2025},
+  volume  = {26},
+  number  = {138},
+  pages   = {1--31},
+  url     = {http://jmlr.org/papers/v26/23-1290.html},
+  note    = {arXiv:2206.10121}
+}
+```
+
+and the committor or PIDE paper when you use `Problem.dirichlet` or
+`Problem.pide`.
 
 ## The pieces
 

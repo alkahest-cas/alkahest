@@ -134,12 +134,15 @@ was unfalsifiable from Python and was removed in contract v3. Read
 
 `pip install alkahest` does not install NumPy. The experimental
 [Finite Expression Method](./fex.md) module imports it at import time, so
-`import alkahest.fex` fails with `ModuleNotFoundError: No module named 'numpy'`
-until you install it:
+install the `fex` extra, which pulls in NumPy:
 
 ```bash
-pip install numpy
+pip install "alkahest[fex]"
 ```
+
+Without NumPy, `import alkahest.fex` fails with
+`ImportError: alkahest.fex requires NumPy: pip install 'alkahest[fex]'`.
+`import alkahest` itself never needs NumPy.
 
 The array entry points (`numpy_eval`, compiled functions called on arrays) also
 expect NumPy arrays.

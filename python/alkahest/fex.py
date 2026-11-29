@@ -2,8 +2,26 @@
 
 **Experimental**: names and signatures may change between minor versions.
 
-The Finite Expression Method (FEX; Liang & Yang, arXiv 2206.10121, JMLR 26,
-2025) looks for a closed-form solution of a PDE inside a fixed binary tree of
+Origin and credit
+-----------------
+The Finite Expression Method was introduced by Senwei Liang and Haizhao Yang,
+"Finite Expression Method for Solving High-Dimensional Partial Differential
+Equations" (arXiv:2206.10121, 2022; J. Mach. Learn. Res. 26(138):1-31, 2025).
+The reference implementation is
+https://github.com/LeungSamWai/Finite-expression-method. The committor /
+Ritz loss (:meth:`Problem.dirichlet`) follows Song, Cameron & Yang
+(arXiv:2306.12268), and :meth:`Problem.pide` follows the FEX-PG method of
+Hardwick, Liang & Yang (arXiv:2410.00835). Alkahest provides an
+independent implementation and a symbolic backend for FEX; nothing here
+implies that the method's authors endorse Alkahest. Please cite the
+original paper when you use this module (BibTeX in the FEX guide,
+``docs/mdbook/src/fex.md``).
+
+Requires NumPy (``pip install "alkahest[fex]"``).
+
+Overview
+--------
+FEX looks for a closed-form solution of a PDE inside a fixed binary tree of
 operator *slots*. A candidate is an opcode vector ``e`` (one operator per
 slot) plus parameters ``theta``; leaves are ``sum_i alpha_i * phi(x_i) + beta``
 over all ``d`` coordinates and inner unary slots are ``alpha * op(s) + beta``.
@@ -72,7 +90,10 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError as _exc:
+    raise ImportError("alkahest.fex requires NumPy: pip install 'alkahest[fex]'") from _exc
 
 from .alkahest import ExprPool, FexError, _FexEvaluator, _FexProblem, _FexTemplate
 

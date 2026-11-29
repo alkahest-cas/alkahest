@@ -17,8 +17,9 @@ box. It omits the LLVM JIT and ``cuda``. There is **no** pip extra
 that swaps in a different native binary.
 
 NumPy is not installed with ``alkahest``. The experimental ``alkahest.fex`` module
-imports it at import time, so install it first (``pip install numpy``) or
-``import alkahest.fex`` fails with ``ModuleNotFoundError``.
+(the Finite Expression Method of Liang & Yang, arXiv:2206.10121) imports it at
+import time, so install the ``fex`` extra (``pip install "alkahest[fex]"``);
+otherwise ``import alkahest.fex`` raises an ``ImportError`` that says so.
 
 For **Linux x86_64** opt-in wheels with local versions ``+jit`` or ``+full``, use assets attached to
 `GitHub Releases <https://github.com/alkahest-cas/alkahest/releases>`_. Other platforms: build from
