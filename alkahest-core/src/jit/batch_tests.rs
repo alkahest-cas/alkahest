@@ -571,10 +571,13 @@ fn root_of_is_a_constant_not_a_refusal() {
 // ---------------------------------------------------------------------------
 
 /// The vector body of the Cranelift column loop must give every point
-/// bitwise what the scalar loop gives (each lane runs the scalar operation
-/// sequence): compare a batch against one-point calls (which run the scalar
-/// tail), over lengths with and without a tail, for every kind of node the
-/// vector body takes.
+/// bitwise what the scalar code gives (each lane runs the scalar operation
+/// sequence): compare a batch against the scalar entry point of the same
+/// expression compiled alone, over lengths with and without a tail (an odd
+/// last point runs the vector body with the point in both lanes), for every
+/// kind of node the vector body takes. Each expression has enough
+/// arithmetic per call to get the vector loop (with `ALKAHEST_JIT_SIMD=0` the
+/// comparison is scalar against scalar).
 #[cfg(feature = "cranelift")]
 #[test]
 fn vector_column_loop_is_bitwise_the_scalar_loop() {
@@ -603,8 +606,20 @@ fn vector_column_loop_is_bitwise_the_scalar_loop() {
                 .map(|k| pool.mul(vec![pool.integer(k + 1), pool.pow(x, pool.integer(k))]))
                 .collect(),
         ),
-        // Trampolines, a variable power, sqrt, abs and a high power.
+        // Trampolines, a variable power, sqrt, abs and a high power, with
+        // a polynomial around them so that the calls do not dominate.
         pool.add(vec![
+            pool.add(
+                (0..24)
+                    .map(|k| {
+                        pool.mul(vec![
+                            pool.integer(k - 11),
+                            pool.pow(x, pool.integer(k % 5)),
+                            pool.pow(y, pool.integer(k / 5)),
+                        ])
+                    })
+                    .collect(),
+            ),
             pool.func("sin", vec![x]),
             pool.func("exp", vec![pool.mul(vec![pool.rational(-1, 3), y])]),
             pool.pow(pool.func("abs", vec![x]), y),
@@ -621,6 +636,24 @@ fn vector_column_loop_is_bitwise_the_scalar_loop() {
     ];
     for &e in &exprs {
         let f = compile_many(&[e], &[x, y], &pool).unwrap();
+        let scalar = compile_with(
+            e,
+            &[x, y],
+            &pool,
+            CompileConfig {
+                expected_evals: None,
+                force_tier: Some(CompileTier::Cranelift),
+            },
+        )
+        .unwrap();
+        assert_eq!(scalar.compile_tier(), CompileTier::Cranelift);
+        let options = CodegenOptions::default();
+        let lowered = optimize::lower(&[e], &[x, y], &pool, options.horner, options.cpe);
+        let profile = cranelift_backend::DagProfile::of(&lowered.outputs, &[x, y], &pool);
+        assert!(
+            profile.vectorisable && !profile.call_heavy(),
+            "{profile:?} would not get the vector loop"
+        );
         for n in [1usize, 2, 3, 7, 64, 101] {
             let xs = grid(n, -2.0, 2.5);
             let ys = grid(n, 0.1, 3.0);
@@ -629,9 +662,10 @@ fn vector_column_loop_is_bitwise_the_scalar_loop() {
             for i in 0..n {
                 let mut one = [0.0];
                 f.call(&[xs[i], ys[i]], &mut one);
+                let want = scalar.call(&[xs[i], ys[i]]);
                 assert!(
-                    same(out[i], one[0]),
-                    "point {i} of {n}: batch {} vs one-point {}",
+                    same(out[i], want) && same(one[0], want),
+                    "point {i} of {n}: batch {} / one-point {} vs scalar {want}",
                     out[i],
                     one[0]
                 );

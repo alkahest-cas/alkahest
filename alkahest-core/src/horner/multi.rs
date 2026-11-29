@@ -94,6 +94,9 @@ pub(crate) struct SchemeBuilder<'p> {
     /// second Horner chain in `v^k` (see [`Self::with_blocks`]); `None`
     /// builds one chain per variable, as [`horner_multivariate`] does.
     block: Option<usize>,
+    /// Build disjoint levels with [`Self::build_disjoint`] (off only to
+    /// test it against the recursion).
+    disjoint_shortcut: bool,
     zero: ExprId,
     one: ExprId,
 }
@@ -106,6 +109,7 @@ impl<'p> SchemeBuilder<'p> {
             chain_links: Vec::new(),
             prefer_last: false,
             block: None,
+            disjoint_shortcut: true,
             zero: pool.integer(0_i32),
             one: pool.integer(1_i32),
         }
@@ -213,13 +217,18 @@ impl<'p> SchemeBuilder<'p> {
             return (self.zero, 0);
         }
         // Occurrence counts of each atom.
-        let mut counts: IdxCounts = IdxCounts::default();
+        let lo = terms
+            .iter()
+            .filter_map(|t| t.exps.first().map(|&(a, _)| a))
+            .min()
+            .unwrap_or(0);
+        let mut counts = IdxCounts::new(lo);
         for t in &terms {
             for &(a, _) in &t.exps {
                 counts.bump(a);
             }
         }
-        let Some(v) = counts.best(self.prefer_last) else {
+        let Some((v, occurrences)) = counts.best(self.prefer_last) else {
             // Constants only.
             let parts = terms
                 .iter()
@@ -227,6 +236,9 @@ impl<'p> SchemeBuilder<'p> {
                 .collect();
             return self.sum(parts);
         };
+        if occurrences == 1 && self.disjoint_shortcut {
+            return self.build_disjoint(terms);
+        }
 
         let mut keyed: Vec<(u32, Term)> = terms
             .into_iter()
@@ -244,8 +256,72 @@ impl<'p> SchemeBuilder<'p> {
             let (c, d) = self.build(g);
             groups.push((e, c, d));
         }
+        self.nest(self.atoms[v as usize], &groups)
+    }
 
-        let var = self.atoms[v as usize];
+    /// [`Self::build`] for terms no two of which share an atom (every atom
+    /// occurs once), without its recursion.
+    ///
+    /// The greedy choice then has nothing to weigh: each level factors out
+    /// the lowest-indexed atom left (the highest with `prefer_last`), which
+    /// splits off the one term holding it and leaves the others, in their
+    /// order, for the next level. Recursing on those costs a level per term,
+    /// each recounting and re-sorting what is left: quadratic in the number
+    /// of terms, a fifth of a second for a sum of 2000 unrelated transcendental
+    /// terms. This computes the same split order up front and then builds
+    /// the levels innermost first, making exactly the pool calls the
+    /// recursion makes and in the same order, so the scheme — down to the ids
+    /// of the nodes it interns — is the one the recursion builds.
+    fn build_disjoint(&mut self, mut terms: Vec<Term>) -> (ExprId, u32) {
+        let mut holders: Vec<(u32, usize)> = terms
+            .iter()
+            .enumerate()
+            .flat_map(|(i, t)| t.exps.iter().map(move |&(a, _)| (a, i)))
+            .collect();
+        holders.sort_unstable();
+        if self.prefer_last {
+            holders.reverse();
+        }
+        // (atom factored out, the term it splits off), outermost level first.
+        let mut split = vec![false; terms.len()];
+        let mut levels: Vec<(u32, usize)> = Vec::new();
+        for (a, i) in holders {
+            if !split[i] {
+                split[i] = true;
+                levels.push((a, i));
+            }
+        }
+        // The innermost level's remainder: the terms with no atom, in order.
+        let rest: Vec<Term> = terms
+            .iter()
+            .zip(&split)
+            .filter(|(_, &s)| !s)
+            .map(|(t, _)| t.clone())
+            .collect();
+        let mut inner = (!rest.is_empty()).then(|| self.build(rest));
+        for &(a, i) in levels.iter().rev() {
+            let mut t = std::mem::replace(
+                &mut terms[i],
+                Term {
+                    coef: Vec::new(),
+                    exps: Vec::new(),
+                },
+            );
+            let e = t.take_exponent(a);
+            let (c, d) = self.build(vec![t]);
+            let mut groups = Vec::with_capacity(2);
+            if let Some((rc, rd)) = inner {
+                groups.push((0, rc, rd));
+            }
+            groups.push((e, c, d));
+            inner = Some(self.nest(self.atoms[a as usize], &groups));
+        }
+        inner.unwrap_or_else(|| unreachable!("a disjoint sum has an atom"))
+    }
+
+    /// One level of the scheme: the `groups` (exponent of `var`, coefficient
+    /// scheme, depth), sorted by exponent, combined by Horner chains in `var`.
+    fn nest(&mut self, var: ExprId, groups: &[(u32, ExprId, u32)]) -> (ExprId, u32) {
         if let Some(block) = self.block {
             if groups.len() > block.max(BLOCK_MIN_CHAIN) && groups.len() <= block * CHAIN_CHUNK {
                 // (base exponent, block chain, depth), folded from the last
@@ -294,21 +370,35 @@ impl<'p> SchemeBuilder<'p> {
 
 /// Occurrence counts keyed by atom index, with the deterministic greedy
 /// choice: most occurrences, then lowest index (highest with `prefer_last`).
-#[derive(Default)]
-struct IdxCounts(Vec<usize>);
+///
+/// Indexed from the lowest atom the terms hold, not from 0: a level deep in
+/// a scheme over thousands of atoms holds a few of them, and scanning every
+/// index below those made each such level cost the whole atom count.
+struct IdxCounts {
+    lo: u32,
+    counts: Vec<usize>,
+}
 
 impl IdxCounts {
-    fn bump(&mut self, a: u32) {
-        let a = a as usize;
-        if self.0.len() <= a {
-            self.0.resize(a + 1, 0);
+    fn new(lo: u32) -> Self {
+        IdxCounts {
+            lo,
+            counts: Vec::new(),
         }
-        self.0[a] += 1;
     }
 
-    fn best(&self, prefer_last: bool) -> Option<u32> {
+    fn bump(&mut self, a: u32) {
+        let a = (a - self.lo) as usize;
+        if self.counts.len() <= a {
+            self.counts.resize(a + 1, 0);
+        }
+        self.counts[a] += 1;
+    }
+
+    /// The atom to factor out next, and its number of occurrences.
+    fn best(&self, prefer_last: bool) -> Option<(u32, usize)> {
         let mut best: Option<(usize, usize)> = None;
-        for (i, &c) in self.0.iter().enumerate() {
+        for (i, &c) in self.counts.iter().enumerate() {
             let better = match best {
                 None => true,
                 Some((_, bc)) => c > bc || (prefer_last && c == bc),
@@ -317,7 +407,7 @@ impl IdxCounts {
                 best = Some((i, c));
             }
         }
-        best.map(|(i, _)| i as u32)
+        best.map(|(i, c)| (i as u32 + self.lo, c))
     }
 }
 
@@ -669,5 +759,87 @@ mod tests {
         );
         let v = eval(h, &[(x, 0.5)], &pool);
         assert!((v - 2.0).abs() < 1e-12, "{v}");
+    }
+
+    /// [`SchemeBuilder::build_disjoint`] makes exactly the pool calls the
+    /// recursion makes, in the same order: built in two fresh pools, the
+    /// schemes, their depths, their chain links and every node interned on
+    /// the way get the same ids. Covered: sums whose atoms are all distinct
+    /// (with and without atom-free terms), sums that share some atoms (the
+    /// shortcut then applies below the first level), both tie-breaks, and
+    /// blocked and unblocked chains.
+    #[test]
+    fn disjoint_levels_build_what_the_recursion_builds() {
+        let mut s = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |m: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % m
+        };
+        for case in 0..60 {
+            let n_atoms = 1 + next(40) as usize;
+            let n_terms = 1 + next(60) as usize;
+            let shared = case % 3 == 0;
+            let mut terms: Vec<Term> = Vec::new();
+            let mut free: Vec<u32> = (0..n_atoms as u32).collect();
+            for _ in 0..n_terms {
+                let mut t = Term {
+                    coef: Vec::new(),
+                    exps: Vec::new(),
+                };
+                for _ in 0..next(3) {
+                    let atom = if shared {
+                        next(n_atoms as u64) as u32
+                    } else if free.is_empty() {
+                        break;
+                    } else {
+                        free.swap_remove(next(free.len() as u64) as usize)
+                    };
+                    t.push_power(atom, 1 + next(4) as u32);
+                }
+                terms.push(t);
+            }
+            let coefs: Vec<Vec<usize>> = terms.iter().map(|_| vec![next(5) as usize]).collect();
+            for prefer_last in [false, true] {
+                for block in [None, Some(JIT_BLOCK)] {
+                    let run = |shortcut: bool| {
+                        let pool = ExprPool::new();
+                        let atoms: Vec<ExprId> = (0..n_atoms)
+                            .map(|i| pool.symbol(format!("a{i}"), Domain::Real))
+                            .collect();
+                        let consts: Vec<ExprId> = (0..5)
+                            .map(|i| pool.symbol(format!("c{i}"), Domain::Real))
+                            .collect();
+                        let ts: Vec<Term> = terms
+                            .iter()
+                            .zip(&coefs)
+                            .map(|(t, c)| Term {
+                                coef: c.iter().map(|&i| consts[i]).collect(),
+                                exps: t.exps.clone(),
+                            })
+                            .collect();
+                        let mut b = SchemeBuilder::new(&pool, atoms);
+                        if let Some(k) = block {
+                            b = b.with_blocks(k);
+                        }
+                        b.prefer_last = prefer_last;
+                        b.disjoint_shortcut = shortcut;
+                        let (e, depth) = b.build(ts);
+                        // Every interned node, in order: the same pool calls
+                        // in the same order give the same list.
+                        let nodes: Vec<ExprData> = (0..pool.len() as u32)
+                            .map(|i| pool.get(ExprId(i)))
+                            .collect();
+                        (e, depth, b.chain_links, nodes)
+                    };
+                    assert_eq!(
+                        run(true),
+                        run(false),
+                        "case {case} prefer_last {prefer_last} block {block:?}"
+                    );
+                }
+            }
+        }
     }
 }

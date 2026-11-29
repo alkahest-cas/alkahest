@@ -1,7 +1,9 @@
 //! Codegen timing for the compile optimiser: `poly20` (expanded
 //! `(1+x+y)^20`) and `trig30` (`Σ sin(kx)cos(ky)/k + exp(-(x²+y²))·log(1+xy)`)
 //! compiled exactly as written, with the Horner pass, and with Horner plus
-//! common-pair elimination; then compile times of large random polynomials.
+//! common-pair elimination; the compile time of a 2000-term transcendental
+//! sum (the website's `jit_compile_large` shape); then compile times of
+//! large random polynomials.
 //!
 //! ```text
 //! RAYON_NUM_THREADS=1 cargo run --release --example codegen_bench --features cranelift [N_POINTS]
@@ -80,6 +82,51 @@ fn random_poly(pool: &ExprPool, vars: &[ExprId], n: usize, seed: u64) -> ExprId 
         }
         terms.push(pool.mul(f));
     }
+    pool.add(terms)
+}
+
+/// `n` damped oscillatory terms in `x, y, z` (seeded):
+/// `w·sin(ax + by)·exp(−b z²)`, `w·cos(axy + b)/(1 + b z²)` and
+/// `w·sqrt(1 + a²x² + y²)·log(2 + z²)` in turn.
+fn damped_terms(pool: &ExprPool, [x, y, z]: [ExprId; 3], n: usize) -> ExprId {
+    let mut s = 0x2545_f491_4f6c_dd1d_u64;
+    let mut r = |lo: i64, hi: i64| {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        pool.rational(lo + (s % (hi - lo) as u64) as i64, 1000)
+    };
+    let sq = |e: ExprId| pool.pow(e, pool.integer(2));
+    let one = pool.integer(1);
+    let terms = (0..n)
+        .map(|k| {
+            let (w, a, b) = (r(100, 1500), r(-2000, 2000), r(1, 2000));
+            let (f, g) = match k % 3 {
+                0 => (
+                    pool.func(
+                        "sin",
+                        vec![pool.add(vec![pool.mul(vec![a, x]), pool.mul(vec![b, y])])],
+                    ),
+                    pool.func("exp", vec![pool.mul(vec![pool.integer(-1), b, sq(z)])]),
+                ),
+                1 => (
+                    pool.func("cos", vec![pool.add(vec![pool.mul(vec![a, x, y]), b])]),
+                    pool.pow(
+                        pool.add(vec![one, pool.mul(vec![b, sq(z)])]),
+                        pool.integer(-1),
+                    ),
+                ),
+                _ => (
+                    pool.func(
+                        "sqrt",
+                        vec![pool.add(vec![one, pool.mul(vec![sq(a), sq(x)]), sq(y)])],
+                    ),
+                    pool.func("log", vec![pool.add(vec![pool.integer(2), sq(z)])]),
+                ),
+            };
+            pool.mul(vec![w, f, g])
+        })
+        .collect();
     pool.add(terms)
 }
 
@@ -167,6 +214,39 @@ fn main() {
             );
         }
     }
+
+    // Compile time of a large, call-heavy expression: the shape of the
+    // website's `jit_compile_large` case (2000 damped oscillatory terms in
+    // x, y, z). 3.15.0 took ~3.7x as long as 3.14 on it (vector loop,
+    // inline `sqrt`, quadratic Horner bookkeeping); see the CHANGELOG.
+    let zs3: Vec<f64> = (0..n).map(|_| 0.05 + 0.9 * unit()).collect();
+    let big = damped_terms(&pool, [x, y, z], 2000);
+    // Cranelift explicitly: with `--features jit` a large batch hint would
+    // pick LLVM, which is not what this row guards.
+    let large_config = CompileConfig {
+        expected_evals: Some(1_000_000),
+        force_tier: Some(CompileTier::Cranelift),
+    };
+    let mut tc = f64::INFINITY;
+    let mut f = None;
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let g = alkahest_cas::jit::compile_with(big, &[x, y, z], &pool, large_config).unwrap();
+        assert_eq!(g.compile_tier(), CompileTier::Cranelift);
+        tc = tc.min(t0.elapsed().as_secs_f64());
+        f = Some(g);
+    }
+    let f = f.unwrap();
+    let m = n.min(100_000);
+    let mut out3 = vec![0.0; m];
+    let t0 = Instant::now();
+    f.call_batch(&[&xs[..m], &ys[..m], &zs3[..m]], &mut out3);
+    let te = t0.elapsed().as_secs_f64();
+    println!(
+        "\njit_compile_large (2000 terms, Cranelift, default options): compile {:.1} ms, {:.0} ns/pt",
+        tc * 1e3,
+        te / m as f64 * 1e9
+    );
 
     if std::env::args().nth(2).as_deref() == Some("quick") {
         return;
