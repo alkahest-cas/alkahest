@@ -979,7 +979,6 @@ from alkahest.experimental._pde_second_order import (
 
 # PDE solver (milestone M1): `pdsolve` over method tiers, first order.
 from alkahest.experimental._pdsolve import PdeSolution, pdsolve, pdsolve_hints
-from alkahest.lean_oracle import lean_witness
 from alkahest.experimental.novelty import (
     NoveltyMatch,
     NoveltyVerdict,
@@ -1007,6 +1006,7 @@ from alkahest.experimental.numeric_pde import (
     truncation_error,
     von_neumann,
 )
+from alkahest.lean_oracle import lean_witness
 
 with contextlib.suppress(ImportError):
     from alkahest import to_lean

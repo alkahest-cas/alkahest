@@ -14,7 +14,6 @@ import subprocess
 import sys
 
 import pytest
-
 from alkahest.experimental import lean_witness
 
 PYTH = {
@@ -50,10 +49,13 @@ TAN_DERIV = {
 
 def test_pythagoras_witness_uses_the_pyth_relation():
     r = lean_witness(PYTH)
-    assert r["ok"] and r["detail"] is None and r["missing"] == []
+    assert r["ok"]
+    assert r["detail"] is None
+    assert r["missing"] == []
     assert "(.pyth " in r["witness"]
     assert r["tactic"] == "alkahest_check using " + r["witness"]
-    assert r["witness"].startswith("⟨[") and r["witness"].endswith("]⟩")
+    assert r["witness"].startswith("⟨[")
+    assert r["witness"].endswith("]⟩")
 
 
 def test_string_and_dict_queries_agree():
@@ -78,9 +80,16 @@ def test_derivative_query_differentiates_with_the_kernels_D():
     assert r["ok"], r
     # log needs x ≠ 0 whatever the witness: reported, not assumed
     r = lean_witness(
-        {"kind": "deriv", "vars": ["x"], "hyps": [], "lhs": "(.app .log (.var 0))", "rhs": "(.inv (.var 0))"}
+        {
+            "kind": "deriv",
+            "vars": ["x"],
+            "hyps": [],
+            "lhs": "(.app .log (.var 0))",
+            "rhs": "(.inv (.var 0))",
+        }
     )
-    assert not r["ok"] and r["missing"] == ["(x : ℝ) ≠ 0"]
+    assert not r["ok"]
+    assert r["missing"] == ["(x : ℝ) ≠ 0"]
 
 
 def test_false_claims_get_no_witness():
@@ -93,7 +102,8 @@ def test_false_claims_get_no_witness():
         "detail": "withheld_identity_not_reduced",
     }
     r = lean_witness({**TAN_DERIV, "rhs": "(.app .tan (.var 0))"})
-    assert not r["ok"] and r["witness"] is None
+    assert not r["ok"]
+    assert r["witness"] is None
 
 
 @pytest.mark.parametrize(
@@ -114,7 +124,8 @@ def test_malformed_queries_raise(bad):
 
 def test_unparsable_kernel_data_is_a_detail_not_a_crash():
     r = lean_witness({"kind": "eq", "lhs": "(.app .gamma (.var 0))", "rhs": ".one"})
-    assert not r["ok"] and r["detail"] == "withheld_query_unparsable"
+    assert not r["ok"]
+    assert r["detail"] == "withheld_query_unparsable"
 
 
 def test_command_line_round_trip():
@@ -130,7 +141,11 @@ def test_command_line_round_trip():
         ans = json.loads(out.stdout)
         assert ans == lean_witness(PYTH)
     out = subprocess.run(
-        [sys.executable, "-m", "alkahest.lean_oracle", "{"], capture_output=True, text=True, check=True
+        [sys.executable, "-m", "alkahest.lean_oracle", "{"],
+        capture_output=True,
+        text=True,
+        check=True,
     )
     ans = json.loads(out.stdout)
-    assert ans["ok"] is False and "not JSON" in ans["detail"]
+    assert ans["ok"] is False
+    assert "not JSON" in ans["detail"]
