@@ -556,3 +556,29 @@ fn per_point_hooks_match_the_jet_jacobian() {
     }
     assert!(ev.jet_vjp_at(&e, &th, &pts, &seeds[1..]).is_err());
 }
+
+#[test]
+fn parallel_jets_at_matches_one_point_at_a_time() {
+    // jets_at evaluates its points in parallel chunks (of 128) and tabulates
+    // only the candidate's own many-body leaves: the batch must equal the
+    // points evaluated one by one, in order, across several chunks.
+    const CH: usize = 128;
+    let (np, pd) = (4usize, 3usize);
+    let t = Template::many_body("U(B(P,R2))", &SMOOTH_MB, &PAPER_BINARY, np, pd).unwrap();
+    let mut rng = Rng(33);
+    let n = 3 * CH + 17;
+    let pts = separated(&mut rng, n, np, pd);
+    let ev = Evaluator::new(&t, &blank(np * pd), &pts[..np * pd], &[]).unwrap();
+    let e = [4, 0, 2, 5];
+    let th = [0.2, 0.1, -0.3, 0.05, 0.7, 0.1];
+    let d = np * pd;
+    let all = ev.jets_at(&e, &th, &pts).unwrap();
+    assert_eq!(all.u.len(), n);
+    assert_eq!(all.grad.len(), n * d);
+    for p in [0, 1, CH - 1, CH, 2 * CH + 5, n - 1] {
+        let one = ev.jets_at(&e, &th, &pts[p * d..(p + 1) * d]).unwrap();
+        assert_eq!(all.u[p], one.u[0]);
+        assert_eq!(all.lap[p], one.lap[0]);
+        assert_eq!(&all.grad[p * d..(p + 1) * d], &one.grad[..]);
+    }
+}
