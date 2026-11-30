@@ -28,6 +28,8 @@ Canonical code ranges — authoritative source is ``alkahest_core::errors::codes
     E-DAE-001  … E-DAE-005     DaeError (004/005 from the checked Σ-method path)
     E-PDE-001  … E-PDE-049     PdeError (alkahest.experimental PDE layer, milestone
                                  M0; later PDE milestones own 050-099, 100-149, …)
+    E-MB-001   … E-MB-010      PairSumError (alkahest.experimental many-body pair
+                                 sums over a symbolic particle number N)
     E-HOMOTOPY-002 … E-HOMOTOPY-004 HomotopyError (numerical continuation — V2-14)
     E-SOLVE-010 … E-SOLVE-011  SolverError  (GPU Gröbner)
     E-JIT-001   … E-JIT-006    JitError  (005 = the expression has a free symbol
@@ -1415,6 +1417,30 @@ class FpGroupError(AlkahestError):
         self,
         message: str,
         code: str = "E-FPGRP-001",
+        remediation: str | None = None,
+        span: tuple[int, int] | None = None,
+    ):
+        super().__init__(message, code=code, remediation=remediation, span=span)
+
+
+class PairSumError(AlkahestError):
+    """The many-body pair-sum layer refused (``E-MB-001`` … ``E-MB-049``).
+
+    Raised by :mod:`alkahest.experimental`'s symbolic-``N`` surface —
+    ``pair_sum`` / ``pair_product`` / ``Prod``, ``many_body_*``,
+    ``local_laplacian`` and ``verify_many_body`` — for an expression outside
+    the fragment it decides (``E-MB-003``), an ordered pair sum whose summand
+    is not exchange-symmetric (``E-MB-004``), a singular diagonal
+    (``E-MB-005``) or a wavefunction that is not a product form
+    (``E-MB-006``).  A refusal, never an approximation.  The extension raises
+    its native ``alkahest.experimental.PairSumError``; this class is for
+    ``isinstance`` checks and pure-Python code.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        code: str = "E-MB-001",
         remediation: str | None = None,
         span: tuple[int, int] | None = None,
     ):

@@ -961,6 +961,17 @@ pub const REGISTRY: &[ErrorSpec] = &[
     ErrorSpec { code: "E-PDE-304", class: "PdeError", cause: Cause::UserInput, remediation: Some("the transformation needs a specific form (Burgers u_t + a u u_x = nu u_xx for Cole-Hopf, KdV/mKdV for Miura, a 2x2 quasilinear first-order system for the hodograph); rescale or rewrite the equation") },
     ErrorSpec { code: "E-PDE-305", class: "PdeError", cause: Cause::Unsupported, remediation: Some("write the equation in solved form (u_t = G(x, u, u_x, ...) for evolution equations) and choose a multiplier order") },
     ErrorSpec { code: "E-PDE-306", class: "PdeError", cause: Cause::Unsupported, remediation: Some("the multiplier is still returned; recover the density and flux by hand, or try a multiplier of another order") },
+    // E-MB-001 … E-MB-049 — many-body pair sums and symbolic-N verification (alkahest_core::pde::many_body)
+    ErrorSpec { code: "E-MB-001", class: "PairSumError", cause: Cause::UserInput,   remediation: Some("give the coordinate base and the particle number as distinct symbols (x, N) and a dimension of at least 1") },
+    ErrorSpec { code: "E-MB-002", class: "PairSumError", cause: Cause::UserInput,   remediation: Some("the bound variable of Product(body, k, lo, hi) must be a symbol that does not occur in lo or hi; a particle coordinate is Indexed(x, i) or Indexed(x, i, c) with x a symbol") },
+    ErrorSpec { code: "E-MB-003", class: "PairSumError", cause: Cause::Unsupported, remediation: Some("write sums over particles from 1 to N (or as an ordered chain i < j), keep functions other than +, * and positive integer powers away from symbolic-N sums, use particle labels only through coordinates Indexed(x, i[, c]), and bind every particle index") },
+    ErrorSpec { code: "E-MB-004", class: "PairSumError", cause: Cause::UserInput,   remediation: Some("an ordered sum over i < j must have a summand symmetric under i <-> j to be a sum over unordered pairs; symmetrise it, e.g. write |x_i - x_j| instead of x_j - x_i") },
+    ErrorSpec { code: "E-MB-005", class: "PairSumError", cause: Cause::UserInput,   remediation: Some("the diagonal i = j of a full double sum is undefined; sum over i < j (pair_sum) or over j != i instead") },
+    ErrorSpec { code: "E-MB-006", class: "PairSumError", cause: Cause::Unsupported, remediation: Some("give the wavefunction as a product of powers, exponentials, Products and absolute values (a Jastrow form), so that log(psi) expands into body sums") },
+    ErrorSpec { code: "E-MB-007", class: "PairSumError", cause: Cause::Unsupported, remediation: Some("a term with more than six distinct particle slots is outside the supported body order; reduce the order of the products of sums") },
+    ErrorSpec { code: "E-MB-008", class: "PairSumError", cause: Cause::Unsupported, remediation: Some("a summand contains a function alkahest cannot differentiate; replace it by an explicit expression") },
+    ErrorSpec { code: "E-MB-009", class: "PairSumError", cause: Cause::UserInput,   remediation: Some("choose a concrete particle number between 1 and 12") },
+    ErrorSpec { code: "E-MB-010", class: "PairSumError", cause: Cause::Unsupported, remediation: Some("a sum avoiding several free particle labels has no single nested-Sum rendering; bind all but one free label, or use many_body_zero_test, which needs no rendering") },
 ];
 
 #[cfg(test)]

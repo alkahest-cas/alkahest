@@ -581,7 +581,7 @@ fn is_func_binder(name: &str, args: &[ExprId], pool: &ExprPool) -> bool {
 }
 
 fn is_func_binder_data(name: &str, args: &[ExprId], pool: &ExprPool) -> bool {
-    (name == "Sum" || name == "RootOfFamily" || name == "Integral")
+    (name == "Sum" || name == "Product" || name == "RootOfFamily" || name == "Integral")
         && args.len() == 4
         && pool.with(args[1], |d| matches!(d, ExprData::Symbol { .. }))
 }
@@ -589,7 +589,11 @@ fn is_func_binder_data(name: &str, args: &[ExprId], pool: &ExprPool) -> bool {
 /// The base symbol of an `Indexed(x, i)` node.
 fn indexed_base_of(e: ExprId, pool: &ExprPool) -> Option<ExprId> {
     pool.with(e, |d| match d {
-        ExprData::Func { name, args } if name == "Indexed" && args.len() == 2 => Some(args[0]),
+        ExprData::Func { name, args }
+            if name == "Indexed" && (args.len() == 2 || args.len() == 3) =>
+        {
+            Some(args[0])
+        }
         _ => None,
     })
 }

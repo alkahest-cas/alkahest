@@ -121,6 +121,20 @@ Nonlinear PDEs (milestone M6; see ``alkahest.experimental._pde_nonlinear``):
   ``pdsolve`` tiers ``cole_hopf``, ``traveling_wave``, ``similarity``;
   refusals ``E-PDE-300…349``
 
+Many-body sums over a symbolic particle number ``N`` (see
+``alkahest.experimental._many_body``):
+- :func:`pair_sum` / :func:`pair_product` (``Σ_{i<j}``, Jastrow ``∏_{i<j}``),
+  the reserved head :func:`Prod`, multi-component coordinates
+  :func:`particle` (``Indexed(x, i, c)``), :func:`expand_finite`
+- :func:`many_body_diff` (Kronecker-delta collapse for a symbolic label),
+  :func:`many_body_laplacian`, :func:`local_laplacian` (``ΣΔψ/ψ`` of a
+  Jastrow form), :func:`many_body_simplify` / :func:`many_body_is_zero`
+  (1-, 2-, 3-body normal forms, decided for every ``N``)
+- :func:`verify_many_body` (``Hψ = Eψ`` proved for all ``N``; exact
+  concrete-``N`` cross-checks, the only source of refutations) and
+  :func:`verify_many_body_concrete`; :class:`ParticleSystem`;
+  :class:`PairSumError` ``E-MB-001…049``
+
 Probability and statistics:
 - :class:`Distribution` and its constructors :func:`Normal`, :func:`LogNormal`,
   :func:`Uniform`, :func:`Exponential`, :func:`Gamma`, :func:`Beta`,
@@ -808,6 +822,24 @@ from alkahest.alkahest import (
 # (pure Python, exact): Fornberg weights, stencils with truncation errors,
 # spectral matrices, proved von Neumann stability conditions, modified equations.
 from alkahest.experimental import novelty, numeric_pde
+
+# Many-body pair sums over a symbolic particle number N (proofs for all N).
+from alkahest.experimental._many_body import (
+    PairSumError,
+    ParticleSystem,
+    Prod,
+    expand_finite,
+    local_laplacian,
+    many_body_diff,
+    many_body_is_zero,
+    many_body_laplacian,
+    many_body_simplify,
+    pair_product,
+    pair_sum,
+    particle,
+    verify_many_body,
+    verify_many_body_concrete,
+)
 from alkahest.experimental._pde import (
     PDE,
     ArbitraryFunctions,
@@ -1188,11 +1220,14 @@ __all__ = [
     "OeisEntry",
     "OeisWeb",
     "OrderStatistic",
+    # many-body pair sums (alkahest.experimental._many_body)
+    "PairSumError",
     "ParallelRischResult",
     # M9 — coefficient fields for elimination
     "ParametricGbPoly",
     "ParametricGroebnerBasis",
     "ParametricRosenfeldGroebnerResult",
+    "ParticleSystem",
     # Risch-Norman heuristic integration result
     # Computational group theory (permutation groups)
     "PauliOperator",
@@ -1207,6 +1242,7 @@ __all__ = [
     # Probability (continued)
     "Poisson",
     "PolarDisk",
+    "Prod",
     # Puiseux (fractional-exponent) expansion
     "Product",
     "PuiseuxExpansion",
@@ -1318,6 +1354,7 @@ __all__ = [
     "euler_number",
     "euler_operator",
     "evaluate",
+    "expand_finite",
     "expand_finite_sums",
     "expand_sum",
     "expectation",
@@ -1369,6 +1406,11 @@ __all__ = [
     "laplacian",
     "laplacian_indexed",
     "laplacian_stencil",
+    "local_laplacian",
+    "many_body_diff",
+    "many_body_is_zero",
+    "many_body_laplacian",
+    "many_body_simplify",
     # The classical orders in closed form, as an oracle for MatGroup.order()
     "matgroup_gl_order",
     "matgroup_sl_order",
@@ -1391,6 +1433,9 @@ __all__ = [
     "ode_integrate_rk4",
     "ode_integrate_rk45",
     "order_statistic",
+    "pair_product",
+    "pair_sum",
+    "particle",
     "partition_number",
     "pde_symmetries",
     "pdsolve",
@@ -1453,6 +1498,8 @@ __all__ = [
     # Vector calculus
     "vector_laplacian",
     "verify_conservation_law",
+    "verify_many_body",
+    "verify_many_body_concrete",
     "verify_pde_solution",
     "verify_symmetry",
     "von_neumann",

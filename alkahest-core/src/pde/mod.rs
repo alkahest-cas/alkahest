@@ -75,6 +75,7 @@ pub mod green;
 pub mod integral;
 pub mod jet;
 pub mod linearize;
+pub mod many_body;
 pub mod mol;
 pub mod nonlinear;
 pub(crate) mod numeric;
@@ -114,6 +115,13 @@ pub use jet::{
     MultiIndex,
 };
 pub use linearize::{cole_hopf, hodograph, hopf_lax, miura, ColeHopf, Hodograph, HopfLax, Miura};
+pub use many_body::{
+    expand_finite, local_laplacian, many_body_diff, many_body_laplacian, many_body_simplify,
+    many_body_zero_test, pair_product, pair_sum, particle, product, product_parts,
+    verify_many_body, verify_many_body_concrete, ConcreteCheck, ManyBodyOptions,
+    ManyBodyVerification, ManyBodyZero, PairSumError, ParticleSystem, MAX_BODY_ORDER,
+    MAX_CONCRETE_N, PRODUCT,
+};
 pub use nonlinear::{
     ansatz_solutions_for, invariant_solutions, reduce_by_generator, similarity_solutions,
     traveling_wave_solutions, ReducedSolution, Reduction,
