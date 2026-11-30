@@ -6,7 +6,7 @@
 //! Particles are indexed symbols: `Indexed(x, i)` for one coordinate per
 //! particle (`dim = 1`), `Indexed(x, i, c)` — particle `i`, component
 //! `c = 1 … D` — for `D`-dimensional particles.  Sums are the existing
-//! [`Sum`](super::sum) head, products the reserved head `Product(body, k, lo,
+//! [`Sum`](mod@super::sum) head, products the reserved head `Product(body, k, lo,
 //! hi)` (a binder, exactly like `Sum`), and an unordered pair sum is a nested
 //! `Sum` with a dependent bound:
 //!
