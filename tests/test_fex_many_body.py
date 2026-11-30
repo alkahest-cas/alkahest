@@ -256,3 +256,64 @@ def test_solve_skips_exact_by_cancellation_candidates():
     out = fex.finalize_many_body(res, prob, template=tpl, points=pts)
     assert out["exact"]
     assert str(out["energy"]) == "33"
+
+
+def _finalized(mk, shape, d, ns):
+    out = []
+    for n in ns:
+        prob = mk(n)
+        tpl = fex.Template.many_body(shape, n, d)
+        rng = np.random.default_rng(100 + n)
+        pts = fex.sample_particles(300, n, d, min_distance=0.05, rng=rng)
+        res = fex.solve_many_body(tpl, prob, pts, epochs=30, batch=32, rng=rng)
+        out.append((prob, fex.finalize_many_body(res, prob, template=tpl, points=pts)))
+    return out
+
+
+def test_lift_proves_calogero_for_every_n():
+    akx = pytest.importorskip("alkahest.experimental")
+    if not hasattr(akx, "verify_many_body"):
+        pytest.skip("build without the symbolic-N many-body layer")
+    lifted = fex.lift_many_body(_finalized(calogero, "B(P,R2)", 1, range(3, 7)))
+    assert lifted["status"] == "exactly_verified"
+    assert lifted["families"]["P[log] weight"]["P"] == [2]
+    assert lifted["families"]["energy"]["P"] == [0, -0.5, 1]  # E = N² − N/2
+    # negative control: the same ψ and V with E + 1 is not proved
+    sy = lifted["symbols"]
+    bad = akx.verify_many_body(
+        lifted["psi"], lifted["potential"], lifted["energy"] + 1, sy["x"], sy["N"], dim=sy["dim"]
+    )
+    assert bad["status"] != "exactly_verified"
+
+
+def test_lift_proves_coupled_oscillators_for_every_n():
+    akx = pytest.importorskip("alkahest.experimental")
+    if not hasattr(akx, "verify_many_body"):
+        pytest.skip("build without the symbolic-N many-body layer")
+
+    def osc(n):
+        return fex.Problem.many_body(n, 3, one_body=lambda r: r**2 / 2, pair=lambda r: r**2 / 2)
+
+    # E₀ = 3/2 + 3/2 (N−1)√(N+1): S has degree 3, and √(N+1) is rational at
+    # N = 3, so N = 2…7 gives the five irrational points a cubic needs.
+    lifted = fex.lift_many_body(_finalized(osc, "B(P2,R2)", 3, range(2, 8)))
+    assert lifted["status"] == "exactly_verified"
+    fam = lifted["families"]["P2[id] weight"]  # (1/2 − ½√(N+1))/N
+    assert fam["k"] == 1
+    assert fam["sign"] == -1
+    assert fam["S"] == [0.25, 0.25]
+
+
+def test_lift_refuses_mixed_skeletons_and_too_few_points():
+    from fractions import Fraction
+
+    from alkahest._fex_finalize import Const
+    from alkahest._fex_many_body_lift import guess_family
+
+    # three points cannot confirm a quadratic: no family
+    vals = {n: Const.rational(Fraction(n * n + 1)) for n in (3, 4, 5)}
+    assert guess_family(vals) is None
+    vals[6] = Const.rational(Fraction(37))
+    assert guess_family(vals)["P"] == [1, 0, 1]
+    vals[7] = Const.rational(Fraction(51))  # 7² + 1 = 50
+    assert guess_family(vals) is None

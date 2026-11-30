@@ -125,6 +125,7 @@ __all__ = [
     "gaussian_expectation",  # noqa: F822 (module __getattr__, from _fex_pide)
     "group_weights",  # noqa: F822 (module __getattr__, from _fex_pide)
     "lift_candidate",
+    "lift_many_body",
     "many_body_energy",
     "recovery_metric",
     "reduce_problem",
@@ -2259,6 +2260,19 @@ def finalize_many_body(result: Any, problem: Problem, **kw: Any) -> dict:
     from ._fex_many_body import finalize_many_body as _f
 
     return _f(result, problem, **kw)
+
+
+def lift_many_body(results: Any, **kw: Any) -> dict:
+    """Lift ``[(problem, finalize_many_body output), …]`` — one skeleton at
+    several ``N`` — to symbolic particle number ``N`` and prove it for every
+    ``N`` with :func:`alkahest.experimental.verify_many_body`: leaf weights
+    and the energy become exact families in ``N`` (``(P(N) + σ√S(N))/N^k``,
+    checked on more points than they have unknowns), ``P[log]`` leaves
+    become Jastrow products ``∏_{i<j} r_ij^λ``. See
+    :func:`alkahest._fex_many_body_lift.lift_many_body`."""
+    from ._fex_many_body_lift import lift_many_body as _l
+
+    return _l(results, **kw)
 
 
 def snap_candidates(value: float, *, max_den: int = 1000, rel_tol: float = 1e-7) -> list:

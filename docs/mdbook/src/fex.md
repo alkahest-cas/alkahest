@@ -233,3 +233,43 @@ For a sampler, `Evaluator.value_jacobian(e, θ, points)` gives `∂u/∂θ` at
 arbitrary points. `Evaluator.jet_vjp(e, θ, points, seeds)` gives
 `Σ_p seeds_p · ∂(u, Δu, ∇u)_p/∂θ`, for example the gradient of a mean local
 energy.
+
+### For every particle number N
+
+`fex.lift_many_body` takes results of one skeleton at several `N`, each
+from `finalize_many_body`, and proves the solution for **every** `N`.
+
+1. **Families.** Each leaf weight and the energy becomes an exact family
+   `(P(N) + σ√S(N))/N^k`. The family is found by exact interpolation and
+   checked on more `N` than it has unknowns, so it is never just an
+   interpolation of every point. It is a hypothesis until step 3.
+2. **Wave function.** A `P[log]` leaf with weight `λ` becomes the Jastrow
+   product `∏_{i<j} r_ij^λ`. Every other pooled leaf becomes `exp(α Σ φ)`.
+3. **Proof.** The wave function, the lifted potential and the energy family
+   go to `alkahest.experimental.verify_many_body`, the symbolic-`N`
+   pair-sum verifier ([many-body systems](./many-body.md)). Only a symbolic
+   identity in `N` is reported as `exactly_verified`.
+
+<!-- doc-check: needs numpy -->
+```python
+import numpy as np
+from alkahest import fex
+
+def calogero(n):
+    return fex.Problem.many_body(n, 1, one_body=lambda r: r**2 / 2, pair=lambda r: 2 / r**2)
+
+results = []
+for n in range(3, 7):
+    prob, tpl = calogero(n), fex.Template.many_body("B(P,R2)", n, 1)
+    rng = np.random.default_rng(100 + n)
+    pts = fex.sample_particles(300, n, 1, min_distance=0.05, rng=rng)
+    res = fex.solve_many_body(tpl, prob, pts, epochs=30, batch=32, rng=rng)
+    results.append((prob, fex.finalize_many_body(res, prob, template=tpl, points=pts)))
+lifted = fex.lift_many_body(results)
+lifted["status"]     # 'exactly_verified': Hψ = Eψ for every N
+lifted["energy"]     # N^2 − N/2
+```
+
+For `N` coupled oscillators the pair weight lifts to
+`(1 − √(N+1))/(2N)` and the energy to `3/2 + 3/2 (N−1)√(N+1)`. Both are
+proved for every `N` in the same way.
