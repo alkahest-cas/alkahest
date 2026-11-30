@@ -273,3 +273,7 @@ lifted["energy"]     # N^2 − N/2
 For `N` coupled oscillators the pair weight lifts to
 `(1 − √(N+1))/(2N)` and the energy to `3/2 + 3/2 (N−1)√(N+1)`. Both are
 proved for every `N` in the same way.
+
+For Monte Carlo fitting and scoring of many-body candidates (sampling `|ψ|²`,
+energy and variance losses, stochastic reconfiguration, error bars) and the
+Kato cusp conditions, see [Variational Monte Carlo](./vmc.md).

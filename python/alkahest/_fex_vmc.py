@@ -256,7 +256,7 @@ class FexAnsatz(Ansatz):
         self.free = mask
         if _evaluator is None:
             rng = np.random.default_rng(0)
-            dummy = _fex.sample_particles(4, n, dd, min_distance=0.1, rng=rng)
+            dummy = _fex.sample_particles(4, n, dd, rng=rng)
             _evaluator = _fex.Evaluator(template, problem, dummy)
         self.evaluator = _evaluator
 
@@ -1644,7 +1644,7 @@ def vmc_search(
         skeletons = [sk for _k, sk in template.canonical_skeletons(max_skeletons)]
     sks = np.asarray(skeletons, dtype=np.int64).reshape(-1, template.n_slots)
     if points is None:
-        points = _fex.sample_particles(400, n, dd, min_distance=0.05, rng=rng)
+        points = _fex.sample_particles(400, n, dd, min_distance=0.05 / n, rng=rng)
     pts = _f64(points)
     vfn = _Potential(problem)
     ranking: list[dict] = []

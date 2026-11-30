@@ -290,6 +290,29 @@ impl Block {
         }
     }
 
+    /// Fill, in parallel over points, only the many-body tables one
+    /// candidate reads (its `(kind, op)` leaves). The per-point hooks
+    /// ([`Evaluator::jets_at`] and friends) build a fresh block on every
+    /// call, so tabulating every operator of the table, as [`Block::prewarm`]
+    /// does for a search, would multiply their cost by the table size.
+    fn prewarm_ops(&self, t: &Template, ops: &[NodeOp]) {
+        let Some((np, pd)) = t.particles() else {
+            return;
+        };
+        for op in ops {
+            if let NodeOp::Inv(kind, phi) = *op {
+                if phi.is_constant() {
+                    continue;
+                }
+                let slot = self.inv_slot(kind, phi);
+                if slot.get().is_none() {
+                    let tab = invariant_table(kind, phi, &self.x, self.n, np, pd, true);
+                    let _ = slot.set(tab);
+                }
+            }
+        }
+    }
+
     fn table(&self, op: UnaryOp, dim: usize, mask: &[f64]) -> &LeafTable {
         self.tables[op.index()].get_or_init(|| {
             let len = self.n * dim;
@@ -1676,7 +1699,7 @@ impl Evaluator {
         }
         let n = points.len() / dim;
         let blk = Block::new(points.to_vec(), n, Vec::new(), Vec::new(), 1.0);
-        blk.prewarm(&self.template);
+        blk.prewarm_ops(&self.template, &ops);
         let tabs = self.tables(&blk, &ops, &self.ql);
         let st = self.stride;
         let root = (self.template.plan.len() - 1) * st;
@@ -1806,7 +1829,7 @@ impl Evaluator {
             });
         }
         let blk = Block::new(points.to_vec(), n, Vec::new(), Vec::new(), 1.0);
-        blk.prewarm(&self.template);
+        blk.prewarm_ops(&self.template, &ops);
         let tabs = self.tables(&blk, &ops, &self.ql);
         let np = self.template.n_params();
         let nodes = self.template.plan.len();
@@ -1855,7 +1878,7 @@ impl Evaluator {
         self.template.check_params(theta)?;
         let n = self.check_points(points)?;
         let blk = Block::new(points.to_vec(), n, Vec::new(), Vec::new(), 1.0);
-        blk.prewarm(&self.template);
+        blk.prewarm_ops(&self.template, &ops);
         let tabs = self.tables(&blk, &ops, &self.ql);
         let np = self.template.n_params();
         let st = self.stride;
