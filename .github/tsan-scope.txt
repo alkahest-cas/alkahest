@@ -103,3 +103,10 @@ fex::
 # reductions on large systems. Its tests run the same work on 1–8 threads
 # (`with_threads`) and compare the results bitwise.
 pde::mol::
+
+# ── Many-body: the Slater–Jastrow evaluator on a Rayon pool ─────────────────
+# `many_body::numeric` evaluates point batches in parallel: each worker has its
+# own scratch (`for_each_init`) and writes disjoint output chunks, while all
+# share the compiled orbital / Jastrow functions read-only. The module's tests
+# live in `many_body::tests`, so the entry names the whole module.
+many_body::

@@ -44,6 +44,9 @@ pub mod lean;
 pub mod linprog;
 pub mod matgroup;
 pub mod matrix;
+// Many-body round (WS C) — fermionic antisymmetry, Slater determinants, the
+// Slater–Jastrow evaluator (experimental).
+pub mod many_body;
 // V2-1 — Modular / CRT framework
 pub mod modular;
 // V3-1 — Integer number theory (`fmpz` helpers)

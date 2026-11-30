@@ -823,6 +823,21 @@ from alkahest.alkahest import (
 # spectral matrices, proved von Neumann stability conditions, modified equations.
 from alkahest.experimental import novelty, numeric_pde
 
+# Fermionic antisymmetry, Slater determinants, the Slater–Jastrow evaluator.
+from alkahest.experimental._antisymmetry import (
+    ExchangeReport,
+    IndexedProduct,
+    ManyBodyError,
+    SlaterDet,
+    SlaterDeterminant,
+    SlaterJastrow,
+    SlaterJastrowEvaluator,
+    SlaterJastrowValues,
+    exchange_symmetry,
+    exchange_symmetry_symbolic,
+    verify_eigenstate,
+)
+
 # Many-body pair sums over a symbolic particle number N (proofs for all N).
 from alkahest.experimental._many_body import (
     PairSumError,
@@ -1126,6 +1141,7 @@ __all__ = [
     "EigenMode",
     "Eigensystem",
     "EvaluationResult",
+    "ExchangeReport",
     "Exponential",
     # Linear algebra over GF(q), q = p^k — built for linear codes. Rectangular
     # shapes are first-class and `GfMatrix.nullspace()` over GF(2) is the path
@@ -1165,6 +1181,7 @@ __all__ = [
     "HalfLine",
     "Indexed",
     "IndexedBase",
+    "IndexedProduct",
     "Integral",
     "Interval",
     "JetSpace",
@@ -1180,6 +1197,7 @@ __all__ = [
     # Probability (continued)
     "LogNormal",
     "LowerEigenvalueCount",
+    "ManyBodyError",
     # Matrix groups over GF(q) from *arbitrary* generators. The action is on
     # **row** vectors, v -> v @ M, so vectors are 1 x d GfMatrix objects.
     # `order()` is a Schreier-Sims computation, not a formula — the three
@@ -1271,6 +1289,11 @@ __all__ = [
     "SiegelReduction",
     # Sifting an element through a stabilizer chain
     "SiftResult",
+    "SlaterDet",
+    "SlaterDeterminant",
+    "SlaterJastrow",
+    "SlaterJastrowEvaluator",
+    "SlaterJastrowValues",
     "SphericalBall",
     "StabilizerCode",
     "StabilizerError",
@@ -1354,6 +1377,8 @@ __all__ = [
     "euler_number",
     "euler_operator",
     "evaluate",
+    "exchange_symmetry",
+    "exchange_symmetry_symbolic",
     "expand_finite",
     "expand_finite_sums",
     "expand_sum",
@@ -1498,6 +1523,7 @@ __all__ = [
     # Vector calculus
     "vector_laplacian",
     "verify_conservation_law",
+    "verify_eigenstate",
     "verify_many_body",
     "verify_many_body_concrete",
     "verify_pde_solution",

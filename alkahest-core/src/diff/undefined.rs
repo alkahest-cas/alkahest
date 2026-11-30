@@ -65,6 +65,7 @@ const RESERVED: &[&str] = &[
     "Integral",
     "Sum",
     "Product",
+    "SlaterDet",
     "Limit",
     "Piecewise",
     "binomial",
