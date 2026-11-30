@@ -195,3 +195,25 @@ def test_evaluator_free_fermions_and_finite_differences():
     assert lap == pytest.approx(base.lap_over_psi, rel=1e-3, abs=1e-3)
     with pytest.raises(ValueError):
         ev3.evaluate(np.zeros((2, 4, 3)))
+
+
+def test_free_fermions_trap_every_n():
+    """Hψ = (N²/2)ψ for ψ = ∏_{i<j}(x_i − x_j)·e^{−Σx²/2}, proved for every N
+    (pair-sum layer), and the same ψ antisymmetric for every N."""
+    import alkahest.experimental as akx
+
+    p = ak.ExprPool()
+    x = p.symbol("x")
+    n = p.symbol("N", "integer")
+    i, j = p.symbol("i", "integer"), p.symbol("j", "integer")
+    xi, xj = akx.particle(x, i), akx.particle(x, j)
+    psi = akx.pair_product(xi - xj, i, j, n) * ak.exp(-Sum(xi**2, i, 1, n) / 2)
+    v = Sum(xi**2, i, 1, n) / 2
+    r = akx.verify_many_body(psi, v, n**2 / 2, x, n, concrete=(2, 3, 4))
+    assert r["status"] == "exactly_verified"
+    assert akx.verify_many_body(psi, v, n**2 / 2 + 1, x, n, concrete=(2,))["status"] == "refuted"
+    w = p.symbol("omega", "positive")
+    psi_w = akx.pair_product(xi - xj, i, j, n) * ak.exp(-w * Sum(xi**2, i, 1, n) / 2)
+    r = akx.verify_many_body(psi_w, w**2 * v, w * n**2 / 2, x, n, concrete=(2, 3))
+    assert r["status"] == "exactly_verified"
+    assert exchange_symmetry_symbolic(psi, [x], n).kind == "antisymmetric"

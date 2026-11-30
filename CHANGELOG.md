@@ -47,7 +47,7 @@
   - **`verify_eigenstate(psi, coords, V, E)`** decides `Hψ = Eψ` for `ψ = P·e^Q` as a polynomial identity. A parameter such as `ω` is carried as a variable, so a proof holds for every value of it.
   - **`SlaterJastrowEvaluator`** is a float64 batch evaluator of `sign ψ`, `log|ψ|`, `∇ψ/ψ` and `Δψ/ψ`, using LU and the inverse per spin block, with Padé-style pair Jastrow terms for same and opposite spins. It is parallel over points. At `N = 2, 16, 32, 70` it evaluates 6.5 M, 0.85 M, 0.26 M and 57 k points/s (3D oscillator shells, 32 threads).
   - **Validated in the test suite:**
-    - free fermions in a 1D harmonic trap, `N = 2…6`: `E = N²/2` proved, plus the same for a symbolic `ω`;
+    - free fermions in a 1D harmonic trap, `N = 2…6`: `E = N²/2` proved, plus the same for a symbolic `ω`, and for **every `N`** (with `verify_many_body`, the ground state also proved antisymmetric for every `N`);
     - Calogero–Moser at `λ = 1`;
     - 2D oscillator closed shells: `N = 3` (`E = 5`) and `N = 6` (`E = 14`);
     - the helium-like singlet and triplet;

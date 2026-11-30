@@ -390,11 +390,32 @@ Validation results (exact, in the test suite):
 | 2D oscillator closed shells | `N = 3`: `E = 5`; `N = 6`: `E = 14` | proved; `E − 1` refuted |
 | helium-like singlet `φ(r₁)φ(r₂)e^{r₁₂/2}` | spatial part symmetric, spin blocks of size one | proved |
 | helium-like triplet `det[1s, 2s]` | antisymmetric | proved |
-| Vandermonde × Gaussian, symbolic `N` | antisymmetric for every `N` | proved (pair-product lemma) |
+| Vandermonde × Gaussian, symbolic `N` | antisymmetric, and `Hψ = (N²/2)ψ`, for every `N` | proved (pair-product lemma; `verify_many_body`) |
 
 (`E₀` for Calogero–Moser is from Calogero, *J. Math. Phys.* 12, 419 (1971);
 at `λ = 1` the interaction vanishes and the ground state is the free-fermion
 Slater determinant up to sign.)
+
+For **every `N` at once**, the two layers on this page combine: the pair
+product `∏_{i<j}(x_i − x_j)` is antisymmetric by the exchange lemma, and
+`verify_many_body` proves the energy with the pair-sum algebra above (the
+three-body term `Σ 1/((a−b)(a−c))` over cyclic orders vanishes):
+
+```python
+p2 = ak.ExprPool()
+xf = p2.symbol("x")
+Nf = p2.symbol("N", "integer")
+fi, fj = p2.symbol("i", "integer"), p2.symbol("j", "integer")
+ui, uj = akx.particle(xf, fi), akx.particle(xf, fj)
+psi_f = akx.pair_product(ui - uj, fi, fj, Nf) * ak.exp(-akx.Sum(ui**2, fi, 1, Nf) / 2)
+V_f = akx.Sum(ui**2, fi, 1, Nf) / 2
+print(akx.verify_many_body(psi_f, V_f, Nf**2 / 2, xf, Nf, concrete=(2, 3, 4))["status"])
+# → exactly_verified
+print(akx.verify_many_body(psi_f, V_f, Nf**2 / 2 + 1, xf, Nf, concrete=(2,))["status"])
+# → refuted
+print(exchange_symmetry_symbolic(psi_f, [xf], Nf).kind)
+# → antisymmetric
+```
 
 ### Slater–Jastrow
 
