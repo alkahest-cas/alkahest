@@ -149,7 +149,7 @@ def many_body_simplify(expr, x, n, dim: int = 1):
     """The canonical form of a symbolic-``N`` expression: each ``k``-body part
     written once as ``k!·Σ_{i_1<…<i_k} Sym f`` (summand symmetrised over its
     dummy indices), with indices the summand ignores folded into factors of
-    ``N`` — e.g. ``Σ_{i<j}(x_i + x_j)² → (N − 2)·Σ x_i² + 2·Σ_{i<j} …``."""
+    ``N`` — e.g. ``Σ_{i<j}(x_i + x_j)² → (N − 1)·Σ x_i² + 2·Σ_{i<j} x_i x_j``."""
     e, x, n = _sys(expr, x, n)
     return _native._mb_op("simplify", e, x, n, int(dim))
 

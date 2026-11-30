@@ -311,12 +311,16 @@ pub fn pair_product(
 /// expanded into explicit sums and products — outer first, so dependent
 /// bounds (`Sum(…, j, i + 1, 4)` inside a sum over `i`) expand too.  Sums and
 /// products with symbolic bounds are left in place (their bodies are still
-/// expanded).
+/// expanded).  The result is simplified.
 ///
 /// # Errors
 ///
 /// `E-MB-009` for a range longer than `100 000` terms.
 pub fn expand_finite(expr: ExprId, pool: &ExprPool) -> R<ExprId> {
+    Ok(simplify(expand_finite_raw(expr, pool)?, pool).value)
+}
+
+fn expand_finite_raw(expr: ExprId, pool: &ExprPool) -> R<ExprId> {
     let mut memo = HashMap::new();
     expand_rec(expr, pool, &mut memo)
 }
@@ -1403,7 +1407,7 @@ fn permutations(p: usize) -> Vec<Vec<usize>> {
 }
 
 fn to_form(ctx: &Ctx, e: ExprId, mode: SymMode) -> R<Form> {
-    let e = expand_finite(e, ctx.pool)?;
+    let e = expand_finite_raw(e, ctx.pool)?;
     conv(ctx, e, &mut Vec::new(), mode)
 }
 
@@ -1798,6 +1802,197 @@ fn apply_trig_plan(plan: &TrigPlan, e: ExprId, pool: &ExprPool) -> ExprId {
         return e;
     }
     crate::kernel::subs::subs(e, &map, pool)
+}
+
+// ---------------------------------------------------------------------------
+// Exact rational zero test with factored denominators
+// ---------------------------------------------------------------------------
+
+use crate::poly::{LazyMultiPoly, MultiPoly};
+
+/// Largest number of terms an intermediate numerator may reach in
+/// [`rational_zero`].
+const MAX_RATIONAL_TERMS: usize = 2_000_000;
+
+/// A rational function `num / ∏ base^e`, the denominator kept factored into
+/// the polynomials it was built from (sign-normalised), so that a sum is
+/// brought over the product of the distinct bases to their largest powers
+/// without any polynomial GCD.
+struct FactoredRf {
+    num: LazyMultiPoly,
+    den: Vec<(MultiPoly, u32)>,
+}
+
+fn normalize_base(p: MultiPoly) -> (MultiPoly, bool) {
+    let negative = p.terms.iter().next_back().is_some_and(|(_, c)| *c < 0);
+    if negative {
+        (-p, true)
+    } else {
+        (p, false)
+    }
+}
+
+fn lazy_pow(p: &MultiPoly, e: u32, vars: &[ExprId]) -> Option<LazyMultiPoly> {
+    let mut acc = LazyMultiPoly::new(MultiPoly::constant(vars.to_vec(), 1));
+    let base = LazyMultiPoly::new(p.clone());
+    for _ in 0..e {
+        acc = acc.checked_mul(&base).ok()?;
+        if acc.num_terms() > MAX_RATIONAL_TERMS {
+            return None;
+        }
+    }
+    Some(acc)
+}
+
+fn den_product(den: &[(MultiPoly, u32)], vars: &[ExprId]) -> Option<LazyMultiPoly> {
+    let mut acc = LazyMultiPoly::new(MultiPoly::constant(vars.to_vec(), 1));
+    for (b, e) in den {
+        acc = acc.checked_mul(&lazy_pow(b, *e, vars)?).ok()?;
+    }
+    Some(acc)
+}
+
+fn frf(
+    e: ExprId,
+    vars: &[ExprId],
+    pool: &ExprPool,
+    memo: &mut HashMap<ExprId, std::rc::Rc<FactoredRf>>,
+) -> Option<std::rc::Rc<FactoredRf>> {
+    if let Some(r) = memo.get(&e) {
+        return Some(r.clone());
+    }
+    let one = || LazyMultiPoly::new(MultiPoly::constant(vars.to_vec(), 1));
+    let out = match pool.get(e) {
+        ExprData::Symbol { .. } | ExprData::Integer(_) => FactoredRf {
+            num: LazyMultiPoly::new(MultiPoly::from_symbolic(e, vars.to_vec(), pool).ok()?),
+            den: vec![],
+        },
+        ExprData::Rational(q) => {
+            let n = pool.integer(q.0.numer().clone());
+            let d = pool.integer(q.0.denom().clone());
+            FactoredRf {
+                num: LazyMultiPoly::new(MultiPoly::from_symbolic(n, vars.to_vec(), pool).ok()?),
+                den: vec![(MultiPoly::from_symbolic(d, vars.to_vec(), pool).ok()?, 1)],
+            }
+        }
+        ExprData::Add(xs) => {
+            let parts = xs
+                .iter()
+                .map(|&x| frf(x, vars, pool, memo))
+                .collect::<Option<Vec<_>>>()?;
+            let mut lcm: Vec<(MultiPoly, u32)> = Vec::new();
+            for p in &parts {
+                for (b, k) in &p.den {
+                    match lcm.iter_mut().find(|(c, _)| c == b) {
+                        Some(entry) => entry.1 = entry.1.max(*k),
+                        None => lcm.push((b.clone(), *k)),
+                    }
+                }
+            }
+            let mut num = LazyMultiPoly::new(MultiPoly::zero(vars.to_vec()));
+            for p in &parts {
+                let missing: Vec<(MultiPoly, u32)> = lcm
+                    .iter()
+                    .map(|(b, k)| {
+                        let have = p.den.iter().find(|(c, _)| c == b).map_or(0, |x| x.1);
+                        (b.clone(), k - have)
+                    })
+                    .filter(|(_, k)| *k > 0)
+                    .collect();
+                let t = p.num.checked_mul(&den_product(&missing, vars)?).ok()?;
+                num = num.add(&t);
+                if num.num_terms() > MAX_RATIONAL_TERMS {
+                    return None;
+                }
+            }
+            FactoredRf { num, den: lcm }
+        }
+        ExprData::Mul(xs) => {
+            let mut num = one();
+            let mut den: Vec<(MultiPoly, u32)> = Vec::new();
+            for &x in &xs {
+                let p = frf(x, vars, pool, memo)?;
+                num = num.checked_mul(&p.num).ok()?;
+                if num.num_terms() > MAX_RATIONAL_TERMS {
+                    return None;
+                }
+                for (b, k) in &p.den {
+                    match den.iter_mut().find(|(c, _)| c == b) {
+                        Some(entry) => entry.1 += k,
+                        None => den.push((b.clone(), *k)),
+                    }
+                }
+            }
+            FactoredRf { num, den }
+        }
+        ExprData::Pow { base, exp } => {
+            let k = int_literal(exp, pool)?;
+            let b = frf(base, vars, pool, memo)?;
+            let k32 = u32::try_from(k.unsigned_abs()).ok().filter(|&k| k <= 64)?;
+            if k >= 0 {
+                let mut num = one();
+                for _ in 0..k32 {
+                    num = num.checked_mul(&b.num).ok()?;
+                    if num.num_terms() > MAX_RATIONAL_TERMS {
+                        return None;
+                    }
+                }
+                FactoredRf {
+                    num,
+                    den: b.den.iter().map(|(c, e)| (c.clone(), e * k32)).collect(),
+                }
+            } else {
+                if b.num.is_zero() {
+                    return None;
+                }
+                let (nb, flipped) = normalize_base(b.num.as_multipoly().clone());
+                let mut num = den_product(
+                    &b.den
+                        .iter()
+                        .map(|(c, e)| (c.clone(), e * k32))
+                        .collect::<Vec<_>>(),
+                    vars,
+                )?;
+                if flipped && k32 % 2 == 1 {
+                    num = num.neg();
+                }
+                FactoredRf {
+                    num,
+                    den: vec![(nb, k32)],
+                }
+            }
+        }
+        _ => return None,
+    };
+    let r = std::rc::Rc::new(out);
+    memo.insert(e, r.clone());
+    Some(r)
+}
+
+/// Exact decision of `expr ≡ 0` for an expression built from symbols and
+/// rational numbers by `+`, `·` and integer powers: the numerator over the
+/// product of its (factored) denominators is expanded and compared with zero.
+/// `Some(true)` / `Some(false)` are proofs (a non-zero numerator over a
+/// non-zero denominator is a non-zero rational function); `None` when the
+/// expression has other atoms or grows past the caps.
+fn rational_zero(expr: ExprId, pool: &ExprPool) -> Option<bool> {
+    let vars: Vec<ExprId> = super::jet::symbols_of(expr, pool).into_iter().collect();
+    // The imaginary unit is a symbol with a relation (i² = −1) this
+    // polynomial arithmetic does not know.
+    if vars.iter().any(|&v| {
+        pool.with(
+            v,
+            |d| matches!(d, ExprData::Symbol { name, .. } if name == "I" || name == "i"),
+        )
+    }) {
+        return None;
+    }
+    let mut memo = HashMap::new();
+    let r = frf(expr, &vars, pool, &mut memo)?;
+    if r.den.iter().any(|(b, _)| b.is_zero()) {
+        return None;
+    }
+    Some(r.num.is_zero())
 }
 
 // ---------------------------------------------------------------------------
@@ -2226,7 +2421,7 @@ pub fn verify_many_body_concrete(
     nmap.insert(sys.n, pool.integer(n));
     let sub = |e: ExprId| -> R<ExprId> {
         let e = crate::kernel::subs::subs(e, &nmap, pool);
-        expand_finite(e, pool)
+        expand_finite_raw(e, pool)
     };
     let (psi_n, v_n, e_n) = (sub(psi)?, sub(potential)?, sub(energy)?);
     // Coordinates → plain symbols (and back, for the reported residual).
@@ -2278,10 +2473,21 @@ pub fn verify_many_body_concrete(
         None => residual,
     };
     let zt = zero_test(decided, pool, None);
+    let (status, method) = match zt.status {
+        ZeroStatus::ProvedZero | ZeroStatus::ProvedNonzero => (zt.status, zt.method),
+        // The zero test's normal form has a size cap that these residuals
+        // (a common denominator ∏ (x_i − x_j)² at N ≥ 4) exceed; clear the
+        // factored denominators instead.
+        _ => match rational_zero(simplify(decided, pool).value, pool) {
+            Some(true) => (ZeroStatus::ProvedZero, "factored_common_denominator"),
+            Some(false) => (ZeroStatus::ProvedNonzero, "factored_common_denominator"),
+            None => (zt.status, zt.method),
+        },
+    };
     Ok(ConcreteCheck {
         n,
-        status: zt.status,
-        method: zt.method,
+        status,
+        method,
         residual: crate::kernel::subs::subs(residual, &back, pool),
     })
 }
