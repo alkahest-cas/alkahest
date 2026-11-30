@@ -425,11 +425,8 @@ def lift_many_body(results: list[tuple[Any, dict]], *, concrete: tuple = (2, 3, 
     def coord(p: Any, c: int) -> Any:
         return akx.particle(x, p) if dd == 1 else akx.particle(x, p, c + 1)
 
-    def dist(a: Any, b: Any | None, squared: bool, radical: bool = False) -> Any:
-        # `radical`: |d| written √(d²), so that r**2 and r**-2 in a potential
-        # simplify to polynomials in d (the verifier reads (x_i − x_j)^-2 as
-        # exchange-symmetric, not |x_i − x_j|^-2).
-        if dd == 1 and not radical:
+    def dist(a: Any, b: Any | None, squared: bool) -> Any:
+        if dd == 1:
             d = coord(a, 0) - coord(b, 0) if b is not None else coord(a, 0)
             return d**2 if squared else _ak.abs(d)
         s = None
@@ -458,15 +455,16 @@ def lift_many_body(results: list[tuple[Any, dict]], *, concrete: tuple = (2, 3, 
     if psi is None:
         raise _err("the wave function is constant")
     # the potential, from the problem's one-body / pair functions of r
+    # (r = |x_i − x_j| in D = 1, √(Σ_c (x_ic − x_jc)²) otherwise)
     mb = prob0.spec["many_body"]
     r = mb["r"]
     V = pool.integer(0)
     if mb["one_body"] is not None:
         f1 = exact_expr(mb["one_body"], pool)
-        V = V + akx.Sum(_of_r2(f1, r, dist(m, None, True), pool), m, 1, N)
+        V = V + akx.Sum(_ak.subs(f1, {r: dist(m, None, False)}), m, 1, N)
     if mb["pair"] is not None:
         f2 = exact_expr(mb["pair"], pool)
-        V = V + pair_sum(_of_r2(f2, r, dist(i, j, True), pool), i, j, N)
+        V = V + pair_sum(_ak.subs(f2, {r: dist(i, j, False)}), i, j, N)
     if mb.get("extra") is not None:
         raise _err("an extra potential term does not lift to symbolic N")
     from ._fex_many_body import _snap
@@ -538,14 +536,3 @@ def _fold_sqrt_powers(e: Any) -> Any:
         return None
 
     return _rebuild(e, f)
-
-
-def _of_r2(f: Any, r: Any, r2: Any, pool: Any) -> Any:
-    """``f(r)`` with ``r² = r2``: substituted through a plain symbol ``s = r²``
-    (``r = √s``) and simplified there, so even powers of ``r`` become
-    polynomials in ``r2`` (no ``|·|`` or ``√`` left where none is needed)."""
-    from ._fex_many_body import _simp
-
-    sym = pool.symbol("__fex_r2")
-    g = _simp(_ak.subs(f, {r: _ak.sqrt(sym)}))
-    return _ak.subs(g, {sym: r2})
