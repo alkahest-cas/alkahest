@@ -842,24 +842,53 @@ def solve_many_body(
     points: Any,
     *,
     target_loss: float = 1e-20,
+    max_param: float = 1e4,
+    exhaustive_limit: int = 20_000,
     rng: Any = None,
     **search_kw: Any,
 ) -> Any:
     """:func:`alkahest.fex.search` on a many-body problem, then
     :func:`select_physical` on the best skeleton. Returns the
     :class:`~alkahest.fex.SearchResult` with ``theta`` / ``loss`` replaced by
-    the physical solution and ``attempts`` holding the selection record."""
+    the physical solution and ``attempts`` holding the selection record.
+
+    Candidates with a parameter above ``max_param`` are not accepted as
+    exact: with parameters of order 10¹⁵ the centred loss can cancel to 0 in
+    floating point. If the search found nothing else, every canonical
+    skeleton is fitted (templates with at most ``exhaustive_limit``
+    skeletons)."""
     from . import fex as _fex
 
     rng = rng if rng is not None else np.random.default_rng(0)
     t0 = time.perf_counter()
     res = _fex.search(template, problem, points, target_loss=target_loss, rng=rng, **search_kw)
-    if res.loss <= target_loss:
+    # A candidate with enormous parameters can reach a "zero" centred loss
+    # by cancellation in floating point (e.g. a constant times 10¹⁵): take
+    # the best candidate whose parameters stay below max_param.
+    cands = [res] + sorted(res.pool or [], key=lambda f: f.loss)
+    ok = [c for c in cands if c.loss <= target_loss and np.max(np.abs(c.theta)) <= max_param]
+    if not ok and template.n_skeletons <= exhaustive_limit:
+        # The search stopped on such a candidate: score every canonical
+        # skeleton of the (small) template instead.
         ev = _fex.Evaluator(template, problem, points)
-        sel = select_physical(ev, res.e, res.theta, target_loss=target_loss, rng=rng)
+        sks = [sk for _key, sk in template.canonical_skeletons(exhaustive_limit)]
+        es = np.repeat(np.asarray(sks, dtype=np.int64), 4, axis=0)
+        fits = ev.fit(es, template.init_params(len(es), rng), method="lm", max_iter=100)
+        ok = sorted(
+            (f for f in fits if f.loss <= target_loss and np.max(np.abs(f.theta)) <= max_param),
+            key=lambda f: f.loss,
+        )
+    if ok:
+        best = ok[0]
+        ev = _fex.Evaluator(template, problem, points)
+        sel = select_physical(ev, best.e, best.theta, target_loss=target_loss, rng=rng)
+        res.e = [int(v) for v in best.e]
         res.theta = np.asarray(sel["theta"])
         res.loss = float(sel["loss"])
         res.attempts = [{"selection": sel}]
+    elif res.loss <= target_loss:
+        res.loss = float("inf")
+        res.attempts = [{"selection": None, "note": f"every exact candidate has |θ| > {max_param}"}]
     res.seconds = time.perf_counter() - t0
     res.template = template
     res.points = np.asarray(points, dtype=np.float64)
