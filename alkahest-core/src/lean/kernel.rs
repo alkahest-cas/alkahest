@@ -54,6 +54,10 @@ pub enum KernelCheckMode {
 /// still certify them).
 const MAX_KERNEL_SRC_BYTES: usize = 2_000_000;
 
+/// Largest `q` of a root `x ^ (1/q)` the kernel encodes (its relation
+/// `r ^ q = x` is reduced by repeated division).
+const MAX_ROOT_INDEX: u32 = 24;
+
 // ===========================================================================
 // The AST (mirror of `Alkahest.Kernel.AExpr`)
 // ===========================================================================
@@ -74,6 +78,21 @@ enum KFn {
     Tanh,
     Arsinh,
     Logabs,
+    // Special functions (`Alkahest.Kernel.Special`).
+    Erf,
+    Erfc,
+    Erfi,
+    Si,
+    Ci,
+    Shi,
+    Chi,
+    FresnelS,
+    FresnelC,
+    Ei,
+    Li,
+    Dilog,
+    /// `t ^ (1/q)` (`Real.rpow`), `q ≥ 3`; `x ^ (p/q)` is `(x ^ (1/q)) ^ p`.
+    Root(u32),
 }
 
 impl KFn {
@@ -92,8 +111,27 @@ impl KFn {
             "cosh" => KFn::Cosh,
             "tanh" => KFn::Tanh,
             "asinh" => KFn::Arsinh,
+            "erf" => KFn::Erf,
+            "erfc" => KFn::Erfc,
+            "erfi" => KFn::Erfi,
+            "Si" => KFn::Si,
+            "Ci" => KFn::Ci,
+            "Shi" => KFn::Shi,
+            "Chi" => KFn::Chi,
+            "fresnels" => KFn::FresnelS,
+            "fresnelc" => KFn::FresnelC,
+            "Ei" => KFn::Ei,
+            "li" => KFn::Li,
+            "dilog" => KFn::Dilog,
             _ => return None,
         })
+    }
+    /// The `Fn` constructor term (`.exp`, `(.root (nat_lit 3))`).
+    fn data(self) -> String {
+        match self {
+            KFn::Root(q) => format!("(.root (nat_lit {q}))"),
+            f => format!(".{}", f.ctor()),
+        }
     }
     fn ctor(self) -> &'static str {
         match self {
@@ -111,6 +149,19 @@ impl KFn {
             KFn::Tanh => "tanh",
             KFn::Arsinh => "arsinh",
             KFn::Logabs => "logabs",
+            KFn::Erf => "erf",
+            KFn::Erfc => "erfc",
+            KFn::Erfi => "erfi",
+            KFn::Si => "Si",
+            KFn::Ci => "Ci",
+            KFn::Shi => "Shi",
+            KFn::Chi => "Chi",
+            KFn::FresnelS => "fresnelS",
+            KFn::FresnelC => "fresnelC",
+            KFn::Ei => "Ei",
+            KFn::Li => "li",
+            KFn::Dilog => "dilog",
+            KFn::Root(_) => "root",
         }
     }
     fn lean(self) -> &'static str {
@@ -128,6 +179,20 @@ impl KFn {
             KFn::Cosh => "Real.cosh",
             KFn::Tanh => "Real.tanh",
             KFn::Arsinh => "Real.arsinh",
+            KFn::Erf => "Alkahest.Kernel.erf",
+            KFn::Erfc => "Alkahest.Kernel.erfc",
+            KFn::Erfi => "Alkahest.Kernel.erfi",
+            KFn::Si => "Alkahest.Kernel.Si",
+            KFn::Ci => "Alkahest.Kernel.Ci",
+            KFn::Shi => "Alkahest.Kernel.Shi",
+            KFn::Chi => "Alkahest.Kernel.Chi",
+            KFn::FresnelS => "Alkahest.Kernel.fresnelS",
+            KFn::FresnelC => "Alkahest.Kernel.fresnelC",
+            KFn::Ei => "Alkahest.Kernel.Ei",
+            KFn::Li => "Alkahest.Kernel.li",
+            KFn::Dilog => "Alkahest.Kernel.dilog",
+            // spelled `(a) ^ ((1 : ℝ) / ((q : ℕ) : ℝ))` by `AE::lean`
+            KFn::Root(_) => "Real.rpow",
         }
     }
     /// `canonFn`: `log |a|` and `log a` are one atom.
@@ -172,6 +237,27 @@ impl KFn {
             KFn::Cosh => t.cosh(),
             KFn::Tanh => t.tanh(),
             KFn::Arsinh => t.asinh(),
+            // The special functions are only evaluated to test side conditions
+            // at sample points; `NaN` (no value) makes a condition fail there.
+            KFn::Erf => libm::erf(t),
+            KFn::Erfc => libm::erfc(t),
+            KFn::Erfi => crate::primitive::erfi::erfi(t).unwrap_or(f64::NAN),
+            KFn::Si => crate::primitive::expint::si(t),
+            KFn::Ci => crate::primitive::expint::ci(t).unwrap_or(f64::NAN),
+            KFn::Shi => crate::primitive::expint::shi(t),
+            KFn::Chi => crate::primitive::expint::chi(t).unwrap_or(f64::NAN),
+            KFn::FresnelS => crate::primitive::fresnel::fresnel_s(t).unwrap_or(f64::NAN),
+            KFn::FresnelC => crate::primitive::fresnel::fresnel_c(t).unwrap_or(f64::NAN),
+            KFn::Ei => crate::primitive::expint::ei(t).unwrap_or(f64::NAN),
+            KFn::Li => crate::primitive::expint::li(t).unwrap_or(f64::NAN),
+            KFn::Dilog => crate::primitive::polylog::dilog(t).unwrap_or(f64::NAN),
+            KFn::Root(q) => {
+                if t > 0.0 && q > 0 {
+                    t.powf(1.0 / q as f64)
+                } else {
+                    f64::NAN
+                }
+            }
         }
     }
 }
@@ -262,7 +348,7 @@ impl AE {
                 let _ = write!(out, " (nat_lit {n}))");
             }
             AE::App(f, a) => {
-                let _ = write!(out, "(.app .{} ", f.ctor());
+                let _ = write!(out, "(.app {} ", f.data());
                 a.data(out);
                 out.push(')');
             }
@@ -319,6 +405,12 @@ impl AE {
                 out.push_str("Real.log |");
                 a.lean(names, out);
                 out.push('|');
+            }
+            AE::App(KFn::Root(q), a) => {
+                // `Fn.eval (.root q) = fun t => t ^ ((1 : ℝ) / (q : ℝ))`
+                out.push('(');
+                a.lean(names, out);
+                let _ = write!(out, " ^ ((1 : ℝ) / (({q} : ℕ) : ℝ)))");
             }
             AE::App(f, a) => {
                 out.push_str(f.lean());
@@ -395,6 +487,61 @@ fn dfn(f: KFn, a: &R) -> AE {
         KFn::Cosh => AE::App(KFn::Sinh, a.clone()),
         KFn::Tanh => AE::Inv(sq(rc(AE::App(KFn::Cosh, a.clone())))),
         KFn::Arsinh => AE::Inv(rc(AE::App(KFn::Sqrt, rc(AE::Add(one(), sq(a.clone())))))),
+        KFn::Erf | KFn::Erfc | KFn::Erfi => {
+            // `2 / √π * exp (∓a²)`
+            let c = rc(AE::Div(
+                rc(AE::Lit(Integer::from(2))),
+                rc(AE::App(KFn::Sqrt, rc(AE::Pi))),
+            ));
+            let arg = if f == KFn::Erfi {
+                sq(a.clone())
+            } else {
+                rc(AE::Neg(sq(a.clone())))
+            };
+            let d = AE::Mul(c, rc(AE::App(KFn::Exp, arg)));
+            if f == KFn::Erfc {
+                AE::Neg(rc(d))
+            } else {
+                d
+            }
+        }
+        KFn::Si | KFn::Ci | KFn::Shi | KFn::Chi | KFn::Ei => {
+            let g = match f {
+                KFn::Si => KFn::Sin,
+                KFn::Ci => KFn::Cos,
+                KFn::Shi => KFn::Sinh,
+                KFn::Chi => KFn::Cosh,
+                _ => KFn::Exp,
+            };
+            AE::Div(rc(AE::App(g, a.clone())), a.clone())
+        }
+        KFn::FresnelS | KFn::FresnelC => {
+            // `sin (π * a ^ 2 / 2)`
+            let g = if f == KFn::FresnelS {
+                KFn::Sin
+            } else {
+                KFn::Cos
+            };
+            AE::App(
+                g,
+                rc(AE::Div(
+                    rc(AE::Mul(rc(AE::Pi), sq(a.clone()))),
+                    rc(AE::Lit(Integer::from(2))),
+                )),
+            )
+        }
+        KFn::Li => AE::Inv(rc(AE::App(KFn::Log, a.clone()))),
+        KFn::Dilog => AE::Neg(rc(AE::Div(
+            rc(AE::App(KFn::Log, rc(AE::Sub(one(), a.clone())))),
+            a.clone(),
+        ))),
+        KFn::Root(q) => AE::Inv(rc(AE::Mul(
+            rc(of_nat(&Integer::from(q))),
+            rc(AE::Pow(
+                rc(AE::App(KFn::Root(q), a.clone())),
+                q.saturating_sub(1),
+            )),
+        ))),
     }
 }
 
@@ -517,7 +664,36 @@ fn fconds(f: KFn, a: &R) -> Vec<Cond> {
         KFn::Tan => vec![Cond::Ne(rc(AE::App(KFn::Cos, a.clone())))],
         KFn::Sqrt => vec![Cond::Pos(a.clone())],
         KFn::Asin | KFn::Acos => vec![Cond::Lt(m1(), a.clone()), Cond::Lt(a.clone(), rc(AE::One))],
+        KFn::Si | KFn::Shi => vec![Cond::Ne(a.clone())],
+        KFn::Ci | KFn::Chi | KFn::Ei | KFn::Root(_) => vec![Cond::Pos(a.clone())],
+        KFn::Li => vec![
+            Cond::Pos(a.clone()),
+            Cond::Ne(rc(AE::Sub(a.clone(), rc(AE::One)))),
+        ],
+        KFn::Dilog => vec![Cond::Lt(a.clone(), rc(AE::One)), Cond::Ne(a.clone())],
         _ => vec![],
+    }
+}
+
+/// `0 < a` for every root `a ^ (1/q)` in `e`: a statement may mention
+/// `Real.rpow` only for a positive base (for `a < 0` it is neither the real
+/// root nor alkahest's principal power), so each becomes a hypothesis unless
+/// the sign checker derives it. Applied to every expression a certificate
+/// states, not only to the differentiated one.
+fn root_conds(e: &R, out: &mut Vec<Cond>) {
+    match &**e {
+        AE::Var(_) | AE::Zero | AE::One | AE::Lit(_) | AE::Pi => {}
+        AE::Add(a, b) | AE::Sub(a, b) | AE::Mul(a, b) | AE::Div(a, b) => {
+            root_conds(a, out);
+            root_conds(b, out);
+        }
+        AE::Neg(a) | AE::Inv(a) | AE::Pow(a, _) => root_conds(a, out),
+        AE::App(f, a) => {
+            root_conds(a, out);
+            if let KFn::Root(_) = f {
+                out.push(Cond::Pos(a.clone()));
+            }
+        }
     }
 }
 
@@ -622,6 +798,7 @@ fn sign_of(h: &[Cond], e: &R) -> Sign {
             match f {
                 KFn::Exp | KFn::Cosh => mk(true, true, true),
                 KFn::Sqrt => close(h, e, mk(sa.pos, true, sa.pos)),
+                KFn::Root(_) => close(h, e, mk(sa.pos, sa.nonneg, sa.pos)),
                 _ => close(h, e, mk(false, false, false)),
             }
         }
@@ -656,6 +833,14 @@ enum Rel {
     ExpAdd(R, R),
     ExpNeg(R),
     LogExp(R),
+    /// `erfc a = 1 - erf a`.
+    Erfc(R),
+    /// `(a ^ (1/q)) ^ q = a` for `0 ≤ a`.
+    Root(u32, R),
+    /// `a ^ (1/q) = (a ^ (1/(q·k))) ^ k` for `0 ≤ a`.
+    RootPow(u32, u32, R),
+    /// `√a = (a ^ (1/(2k))) ^ k` for `0 ≤ a`.
+    SqrtRoot(u32, R),
 }
 
 impl Rel {
@@ -710,12 +895,38 @@ impl Rel {
                 AE::Inv(app(KFn::Exp, a)),
             ),
             Rel::LogExp(a) => (AE::App(KFn::Log, app(KFn::Exp, a)), (**a).clone()),
+            Rel::Erfc(a) => (
+                AE::App(KFn::Erfc, a.clone()),
+                AE::Sub(rc(AE::One), app(KFn::Erf, a)),
+            ),
+            Rel::Root(q, a) => (
+                AE::Pow(app(KFn::Root(*q), a), *q),
+                if *q == 0 { AE::One } else { (**a).clone() },
+            ),
+            Rel::RootPow(q, k, a) => (
+                if *k == 0 {
+                    AE::One
+                } else {
+                    AE::App(KFn::Root(*q), a.clone())
+                },
+                AE::Pow(app(KFn::Root(q * k), a), *k),
+            ),
+            Rel::SqrtRoot(k, a) => (
+                if *k == 0 {
+                    AE::One
+                } else {
+                    AE::App(KFn::Sqrt, a.clone())
+                },
+                AE::Pow(app(KFn::Root(2 * k), a), *k),
+            ),
         }
     }
     fn conds(&self) -> Vec<Cond> {
         match self {
             Rel::Inv(u) => vec![Cond::Ne(u.clone())],
-            Rel::Sqrt(u) => vec![Cond::Nonneg(u.clone())],
+            Rel::Sqrt(u) | Rel::Root(_, u) | Rel::RootPow(_, _, u) | Rel::SqrtRoot(_, u) => {
+                vec![Cond::Nonneg(u.clone())]
+            }
             _ => vec![],
         }
     }
@@ -734,6 +945,25 @@ impl Rel {
             Rel::ExpAdd(a, b) => ("expAdd", vec![a, b]),
             Rel::ExpNeg(a) => ("expNeg", vec![a]),
             Rel::LogExp(a) => ("logExp", vec![a]),
+            Rel::Erfc(a) => ("erfc", vec![a]),
+            Rel::Root(q, a) => {
+                let _ = write!(out, "(.root (nat_lit {q}) ");
+                a.data(out);
+                out.push(')');
+                return;
+            }
+            Rel::RootPow(q, k, a) => {
+                let _ = write!(out, "(.rootPow (nat_lit {q}) (nat_lit {k}) ");
+                a.data(out);
+                out.push(')');
+                return;
+            }
+            Rel::SqrtRoot(k, a) => {
+                let _ = write!(out, "(.sqrtRoot (nat_lit {k}) ");
+                a.data(out);
+                out.push(')');
+                return;
+            }
         };
         let _ = write!(out, "(.{name}");
         for a in args {
@@ -1043,6 +1273,19 @@ impl<'a> Conv<'a> {
                 Ok(if neg { rc(AE::Neg(t)) } else { t })
             }
             Shape::Pow(b, x) => {
+                if let Some(r) = num_of(x, self.pool).filter(|r| *r.denom() != 1) {
+                    // `b ^ (1/q)` (`respell_rational_powers` leaves only these,
+                    // `q ≥ 3`; square roots are `sqrt`): the root atom.
+                    let q = r.denom().to_u32().ok_or(WITHHELD_TOO_LARGE)?;
+                    if *r.numer() != 1 || q < 3 {
+                        return Err(WITHHELD_UNSUPPORTED_NODE);
+                    }
+                    if q > MAX_ROOT_INDEX {
+                        return Err(WITHHELD_TOO_LARGE);
+                    }
+                    let bb = self.conv(b)?;
+                    return Ok(rc(AE::App(KFn::Root(q), bb)));
+                }
                 let n = int_of(x, self.pool).ok_or(WITHHELD_UNSUPPORTED_NODE)?;
                 let n = n.to_i64().ok_or(WITHHELD_TOO_LARGE)?;
                 if n.unsigned_abs() > 64 {
@@ -1204,6 +1447,15 @@ impl Solver {
                 let (s, tail) = power_split(&lp, &rp)?;
                 Kind::Power { v: s, d: 2, tail }
             }
+            Rel::Root(q, a) => {
+                // `r ^ q - a`, `r` the root atom.
+                let rn = self.tbl.norm(&rc(AE::App(KFn::Root(*q), a.clone())))?;
+                let v = single_var(&rn).ok_or(WITHHELD_IDENTITY)?;
+                if lp != Poly::var(v).pow(*q)? {
+                    return Err(WITHHELD_IDENTITY);
+                }
+                Kind::Power { v, d: *q, tail: rp }
+            }
             Rel::Hpyth(a) => {
                 let c = self.tbl.norm(&rc(AE::App(KFn::Cosh, a.clone())))?;
                 let c = single_var(&c).ok_or(WITHHELD_IDENTITY)?;
@@ -1248,6 +1500,8 @@ impl Solver {
                     Head::Fn(KFn::Sqrt) => self.push(Rel::Sqrt(arg.clone()))?,
                     Head::Fn(KFn::Tan) => self.push(Rel::Tan(arg.clone()))?,
                     Head::Fn(KFn::Tanh) => self.push(Rel::Tanh(arg.clone()))?,
+                    Head::Fn(KFn::Erfc) => self.push(Rel::Erfc(arg.clone()))?,
+                    Head::Fn(KFn::Root(q)) => self.push(Rel::Root(q, arg.clone()))?,
                     Head::Fn(KFn::Log) => {
                         if let Some(v) = single_var(&poly) {
                             let inner = &self.tbl.atoms[v as usize];
@@ -1320,6 +1574,49 @@ impl Solver {
                 if k < 0 {
                     let m = self.tbl.poly_expr(&base.scale(&Rational::from(-k)));
                     self.push(Rel::ExpNeg(m))?;
+                }
+            }
+        }
+        // Roots of one base with different indices (`√x`, `x^(1/3)`, `x^(1/6)`):
+        // each is a power of the root of the least common index.
+        let mut bases: Vec<(Poly, R, Vec<u32>)> = Vec::new();
+        for a in &self.tbl.atoms {
+            let q = match a.head {
+                Head::Fn(KFn::Sqrt) => 2,
+                Head::Fn(KFn::Root(q)) => q,
+                _ => continue,
+            };
+            match bases.iter_mut().find(|b| b.0 == a.poly) {
+                Some(b) => {
+                    if !b.2.contains(&q) {
+                        b.2.push(q);
+                    }
+                }
+                None => bases.push((a.poly.clone(), a.arg.clone(), vec![q])),
+            }
+        }
+        for (_, arg, qs) in bases {
+            if qs.len() < 2 {
+                continue;
+            }
+            let l = qs.iter().fold(1u32, |l, &q| {
+                let g = Integer::from(l)
+                    .gcd(&Integer::from(q))
+                    .to_u32()
+                    .unwrap_or(1);
+                l / g * q
+            });
+            if l > MAX_ROOT_INDEX {
+                continue;
+            }
+            for q in qs {
+                if q == l {
+                    continue;
+                }
+                if q == 2 {
+                    self.push(Rel::SqrtRoot(l / 2, arg.clone()))?;
+                } else {
+                    self.push(Rel::RootPow(q, l / q, arg.clone()))?;
                 }
             }
         }
@@ -1624,7 +1921,7 @@ impl Proof {
             let head = match &a.head {
                 Head::Var(j) => format!("(.var (nat_lit {j}))"),
                 Head::Pi => ".pi".to_string(),
-                Head::Fn(f) => format!("(.fn .{})", f.ctor()),
+                Head::Fn(f) => format!("(.fn {})", f.data()),
                 Head::Inv => ".inv".to_string(),
             };
             let _ = write!(atoms, "⟨{head}, {}⟩", a.arg.data_string());
@@ -1820,6 +2117,7 @@ pub fn emit_integration_kernel_cert(
     let proof = prove_identity(&deriv(&f_big, 0), &f_small)?;
     let mut needed = Vec::new();
     dconds(&f_big, &mut needed);
+    root_conds(&f_small, &mut needed);
     needed.extend(proof.conds());
     let hyps = hypotheses(&needed, names.len())?;
     let fr = frame(&names, &hyps, mode);
@@ -1909,6 +2207,10 @@ pub fn emit_ode_solution_kernel_cert(
     }
     let pe = prove_identity(&e_ae, &rc(AE::Zero))?;
     needed.extend(pe.conds());
+    for s in &s_ae {
+        root_conds(s, &mut needed);
+    }
+    root_conds(&e_ae, &mut needed);
     let hyps = hypotheses(&needed, names.len())?;
     let fr = frame(&names, &hyps, mode);
     let xn = &names[0];
@@ -2063,6 +2365,8 @@ pub fn emit_pde_kernel_cert(
     }
     let proof = prove_identity(&resid, &rc(AE::Zero))?;
     needed.extend(proof.conds());
+    root_conds(&u_ae, &mut needed);
+    root_conds(&op_ae, &mut needed);
     if needed.iter().any(|c| !implied(&[], c)) {
         return Err(WITHHELD_CONSTANT_SIGN);
     }
@@ -2314,8 +2618,230 @@ mod tests {
 
     #[test]
     fn special_functions_fall_back() {
-        let r = emit(|p, x| (p.func("Ei", vec![x]), p.func("exp", vec![x])));
+        let r = emit(|p, x| (p.func("gamma", vec![x]), p.func("exp", vec![x])));
         assert_eq!(r, Err(super::super::hasderiv::WITHHELD_SPECIAL_FUNCTION));
+    }
+
+    #[test]
+    fn erf_answer_takes_the_kernel_path() {
+        // ∫ exp(-x²) = √π/2 · erf x: needs √π · (√π)⁻¹ = 1, nothing assumed.
+        let src = emit(|p, x| {
+            let sqrt_pi = p.func("sqrt", vec![p.symbol("pi", Domain::Real)]);
+            let big = p.mul(vec![p.func("erf", vec![x]), sqrt_pi, p.rational(1, 2)]);
+            let small = p.func(
+                "exp",
+                vec![p.mul(vec![p.integer(-1), p.pow(x, p.integer(2))])],
+            );
+            (big, small)
+        })
+        .expect("erf cert");
+        assert!(src.contains("Alkahest.Kernel.erf ("), "{src}");
+        assert!(src.contains("(.app .erf (.var (nat_lit 0)))"), "{src}");
+        assert!(src.contains("(H := [])"), "{src}");
+        // erfc = 1 - erf, through the `erfc` relation or its own derivative
+        let src = emit(|p, x| {
+            let sqrt_pi = p.func("sqrt", vec![p.symbol("pi", Domain::Real)]);
+            let big = p.mul(vec![p.func("erfc", vec![x]), sqrt_pi, p.rational(-1, 2)]);
+            let small = p.func(
+                "exp",
+                vec![p.mul(vec![p.integer(-1), p.pow(x, p.integer(2))])],
+            );
+            (big, small)
+        })
+        .expect("erfc cert");
+        assert!(src.contains("Alkahest.Kernel.erfc ("), "{src}");
+    }
+
+    #[test]
+    fn integral_functions_state_their_domains() {
+        let si = emit(|p, x| {
+            (
+                p.func("Si", vec![x]),
+                p.mul(vec![p.func("sin", vec![x]), p.pow(x, p.integer(-1))]),
+            )
+        })
+        .expect("Si cert");
+        assert!(si.contains("(h1 : (x : ℝ) ≠ 0)"), "{si}");
+        let ci = emit(|p, x| {
+            (
+                p.func("Ci", vec![x]),
+                p.mul(vec![p.func("cos", vec![x]), p.pow(x, p.integer(-1))]),
+            )
+        })
+        .expect("Ci cert");
+        assert!(ci.contains("(h1 : 0 < (x : ℝ))"), "{ci}");
+        let ei = emit(|p, x| {
+            (
+                p.func("Ei", vec![x]),
+                p.mul(vec![p.func("exp", vec![x]), p.pow(x, p.integer(-1))]),
+            )
+        })
+        .expect("Ei cert");
+        assert!(ei.contains("Alkahest.Kernel.Ei ("), "{ei}");
+        let li = emit(|p, x| {
+            (
+                p.func("li", vec![x]),
+                p.pow(p.func("log", vec![x]), p.integer(-1)),
+            )
+        })
+        .expect("li cert");
+        assert!(li.contains("0 < (x : ℝ)"), "{li}");
+        assert!(li.contains("((x : ℝ) - (1 : ℝ)) ≠ 0"), "{li}");
+        let shi = emit(|p, x| {
+            (
+                p.func("Shi", vec![x]),
+                p.mul(vec![p.func("sinh", vec![x]), p.pow(x, p.integer(-1))]),
+            )
+        });
+        assert!(shi.is_ok(), "{shi:?}");
+        let chi = emit(|p, x| {
+            (
+                p.func("Chi", vec![x]),
+                p.mul(vec![p.func("cosh", vec![x]), p.pow(x, p.integer(-1))]),
+            )
+        });
+        assert!(chi.is_ok(), "{chi:?}");
+        // Li₂: ∫ -log(1-x)/x = Li₂ x on x < 1, x ≠ 0
+        let dl = emit(|p, x| {
+            let l = p.func(
+                "log",
+                vec![p.add(vec![p.integer(1), p.mul(vec![p.integer(-1), x])])],
+            );
+            (
+                p.func("dilog", vec![x]),
+                p.mul(vec![p.integer(-1), l, p.pow(x, p.integer(-1))]),
+            )
+        })
+        .expect("dilog cert");
+        assert!(dl.contains("(x : ℝ) < 1"), "{dl}");
+        // a wrong special antiderivative is not certified
+        let bad = emit(|p, x| {
+            (
+                p.func("Si", vec![x]),
+                p.mul(vec![p.func("cos", vec![x]), p.pow(x, p.integer(-1))]),
+            )
+        });
+        assert_eq!(bad, Err(WITHHELD_IDENTITY));
+    }
+
+    #[test]
+    fn fresnel_uses_the_normalised_convention() {
+        // S'(x) = sin(π x²/2)
+        let src = emit(|p, x| {
+            let pi = p.symbol("pi", Domain::Real);
+            let arg = p.mul(vec![p.rational(1, 2), pi, p.pow(x, p.integer(2))]);
+            (p.func("fresnels", vec![x]), p.func("sin", vec![arg]))
+        })
+        .expect("fresnel cert");
+        assert!(src.contains("Alkahest.Kernel.fresnelS ("), "{src}");
+        // the unnormalised integrand is rejected
+        let bad = emit(|p, x| {
+            (
+                p.func("fresnels", vec![x]),
+                p.func("sin", vec![p.pow(x, p.integer(2))]),
+            )
+        });
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn cube_roots_use_rpow_and_their_power_relation() {
+        // ∫ x^(1/3) = 3/4 x^(4/3)
+        let src = emit(|p, x| {
+            (
+                p.mul(vec![p.rational(3, 4), p.pow(x, p.rational(4, 3))]),
+                p.pow(x, p.rational(1, 3)),
+            )
+        })
+        .expect("root cert");
+        assert!(
+            src.contains("(.app (.root (nat_lit 3)) (.var (nat_lit 0)))"),
+            "{src}"
+        );
+        assert!(
+            src.contains("((x : ℝ) ^ ((1 : ℝ) / ((3 : ℕ) : ℝ)))"),
+            "{src}"
+        );
+        assert!(src.contains("(h1 : 0 < (x : ℝ))"), "{src}");
+        // 3/7 · x² · x^(1/3) has derivative x^(4/3) = (x^(1/3))⁴: needs r³ = x.
+        let src = emit(|p, x| {
+            let r = p.pow(x, p.rational(1, 3));
+            (
+                p.mul(vec![p.rational(3, 7), p.pow(x, p.integer(2)), r]),
+                p.pow(x, p.rational(4, 3)),
+            )
+        })
+        .expect("root relation cert");
+        assert!(
+            src.contains("(.root (nat_lit 3) (.var (nat_lit 0)))"),
+            "{src}"
+        );
+        // ∫ (1+x)^(1/3)/x (alg10)
+        let r = emit(|p, x| {
+            let u = p.add(vec![p.integer(1), x]);
+            let f = p.mul(vec![p.pow(u, p.rational(1, 3)), p.pow(x, p.integer(-1))]);
+            let ans = crate::integrate::integrate(f, x, p)
+                .expect("integrates")
+                .value;
+            (ans, f)
+        });
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[test]
+    fn roots_of_one_base_share_the_least_common_root() {
+        // ∫ 1/(x^(1/3) + √x) (mose35): the answer is in x^(1/6).
+        let r = emit(|p, x| {
+            let f = p.pow(
+                p.add(vec![p.pow(x, p.rational(1, 3)), p.func("sqrt", vec![x])]),
+                p.integer(-1),
+            );
+            let ans = crate::integrate::integrate(f, x, p)
+                .expect("integrates")
+                .value;
+            (ans, f)
+        })
+        .expect("mixed-root cert");
+        assert!(r.contains(".rootPow (nat_lit 3) (nat_lit 2)"), "{r}");
+        assert!(r.contains(".sqrtRoot (nat_lit 3)"), "{r}");
+    }
+
+    #[test]
+    fn every_stated_root_needs_a_positive_base() {
+        // a root in the integrand alone still gets `0 < base`
+        let e = rc(AE::Add(
+            rc(AE::Var(0)),
+            rc(AE::App(
+                KFn::Root(3),
+                rc(AE::Sub(rc(AE::Var(0)), rc(AE::One))),
+            )),
+        ));
+        let mut out = Vec::new();
+        root_conds(&e, &mut out);
+        assert_eq!(
+            out,
+            vec![Cond::Pos(rc(AE::Sub(rc(AE::Var(0)), rc(AE::One))))]
+        );
+        // Ei and Ci are used on x > 0 only
+        let ei = emit(|p, x| {
+            (
+                p.func("Ei", vec![x]),
+                p.mul(vec![p.func("exp", vec![x]), p.pow(x, p.integer(-1))]),
+            )
+        })
+        .expect("Ei cert");
+        assert!(ei.contains("(h1 : 0 < (x : ℝ))"), "{ei}");
+    }
+
+    #[test]
+    fn mirror_root_derivative_matches_lean_rule() {
+        // D (x^(1/3)) = (3 * (x^(1/3))^2)⁻¹ * 1
+        let e = rc(AE::App(KFn::Root(3), rc(AE::Var(0))));
+        assert_eq!(
+            deriv(&e, 0).data_string(),
+            "(.mul (.inv (.mul (.lit (nat_lit 3)) (.pow (.app (.root (nat_lit 3)) \
+             (.var (nat_lit 0))) (nat_lit 2)))) .one)"
+        );
     }
 
     #[test]

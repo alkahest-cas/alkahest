@@ -58,6 +58,14 @@ inductive Rel where
   | logPow (a : AExpr) (n : Nat)
   /-- `√(a * b) = √a * √b` for `0 ≤ a`. -/
   | sqrtMul (a b : AExpr)
+  /-- `erfc a = 1 - erf a`. -/
+  | erfc (a : AExpr)
+  /-- `(a ^ (1/q)) ^ q = a` for `0 ≤ a` (trivially `1 = 1` when `q = 0`). -/
+  | root (q : Nat) (a : AExpr)
+  /-- `a ^ (1/q) = (a ^ (1/(q·k))) ^ k` for `0 ≤ a` (both sides `1` when `k = 0`). -/
+  | rootPow (q k : Nat) (a : AExpr)
+  /-- `√a = (a ^ (1/(2k))) ^ k` for `0 ≤ a` (both sides `1` when `k = 0`). -/
+  | sqrtRoot (k : Nat) (a : AExpr)
   deriving DecidableEq, Repr
 
 namespace Rel
@@ -84,6 +92,10 @@ def lhs : Rel → AExpr
   | .logInv a => .app .log (.inv a)
   | .logPow a n => .app .log (.pow a n)
   | .sqrtMul a b => .app .sqrt (.mul a b)
+  | .erfc a => .app .erfc a
+  | .root q a => .pow (.app (.root q) a) q
+  | .rootPow q k a => if k = 0 then .one else .app (.root q) a
+  | .sqrtRoot k a => if k = 0 then .one else .app .sqrt a
 
 /-- Right-hand side. -/
 def rhs : Rel → AExpr
@@ -109,6 +121,10 @@ def rhs : Rel → AExpr
   | .logInv a => .neg (.app .log a)
   | .logPow a n => .mul (AExpr.ofNat n) (.app .log a)
   | .sqrtMul a b => .mul (.app .sqrt a) (.app .sqrt b)
+  | .erfc a => .sub .one (.app .erf a)
+  | .root q a => if q = 0 then .one else a
+  | .rootPow q k a => .pow (.app (.root (q * k)) a) k
+  | .sqrtRoot k a => .pow (.app (.root (2 * k)) a) k
 
 /-- Side conditions. -/
 def conds : Rel → List Cond
@@ -117,6 +133,9 @@ def conds : Rel → List Cond
   | .expLog a => [.pos a]
   | .logMul a b => [.ne a, .ne b]
   | .sqrtMul a _ => [.nonneg a]
+  | .root _ a => [.nonneg a]
+  | .rootPow _ _ a => [.nonneg a]
+  | .sqrtRoot _ a => [.nonneg a]
   | _ => []
 
 theorem sound (ρ : List ℝ) (r : Rel) (h : ∀ c ∈ r.conds, c.holds ρ) :
@@ -153,6 +172,37 @@ theorem sound (ρ : List ℝ) (r : Rel) (h : ∀ c ∈ r.conds, c.holds ρ) :
   | sqrtMul a b =>
     have ha : 0 ≤ a.eval ρ := h (.nonneg a) (by simp [conds])
     simp [lhs, rhs, AExpr.eval, Fn.eval, Real.sqrt_mul ha]
+  | erfc a => simp [lhs, rhs, AExpr.eval, Fn.eval, Alkahest.Kernel.erfc]
+  | root q a =>
+    have ha : 0 ≤ a.eval ρ := h (.nonneg a) (by simp [conds])
+    rcases Nat.eq_zero_or_pos q with rfl | hq
+    · simp [lhs, rhs, AExpr.eval]
+    · have hq' : (q : ℝ) ≠ 0 := by exact_mod_cast hq.ne'
+      simp only [lhs, rhs, AExpr.eval, Fn.eval, hq.ne', ite_false]
+      rw [← Real.rpow_natCast, ← Real.rpow_mul ha, one_div_mul_cancel hq', Real.rpow_one]
+  | rootPow q k a =>
+    have ha : 0 ≤ a.eval ρ := h (.nonneg a) (by simp [conds])
+    rcases Nat.eq_zero_or_pos k with rfl | hk
+    · simp [lhs, rhs, AExpr.eval]
+    · simp only [lhs, rhs, AExpr.eval, Fn.eval, hk.ne', ite_false]
+      rw [← Real.rpow_natCast, ← Real.rpow_mul ha]
+      congr 1
+      have hk' : (k : ℝ) ≠ 0 := by exact_mod_cast hk.ne'
+      rcases Nat.eq_zero_or_pos q with rfl | hq
+      · simp
+      · have hq' : (q : ℝ) ≠ 0 := by exact_mod_cast hq.ne'
+        push_cast
+        field_simp
+  | sqrtRoot k a =>
+    have ha : 0 ≤ a.eval ρ := h (.nonneg a) (by simp [conds])
+    rcases Nat.eq_zero_or_pos k with rfl | hk
+    · simp [lhs, rhs, AExpr.eval]
+    · simp only [lhs, rhs, AExpr.eval, Fn.eval, hk.ne', ite_false]
+      rw [← Real.rpow_natCast, ← Real.rpow_mul ha, Real.sqrt_eq_rpow]
+      congr 1
+      have hk' : (k : ℝ) ≠ 0 := by exact_mod_cast hk.ne'
+      push_cast
+      field_simp
 
 end Rel
 

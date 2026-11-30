@@ -61,6 +61,7 @@ def signOf (H : List Cond) : AExpr → Sign
     | .exp => ⟨true, true, true⟩
     | .cosh => ⟨true, true, true⟩
     | .sqrt => Sign.close H (.app .sqrt a) ⟨sa.pos, true, sa.pos⟩
+    | .root q => Sign.close H (.app (.root q) a) ⟨sa.pos, sa.nonneg, sa.pos⟩
     | g => Sign.close H (.app g a) ⟨false, false, false⟩
 
 /-- Is a side condition implied by the hypotheses? -/
@@ -184,6 +185,9 @@ theorem signOf_sound {ρ : List ℝ} {H : List Cond} (hH : HoldsAll ρ H) :
     | sqrt =>
       refine close_ok hH ⟨fun h => Real.sqrt_pos.2 (a1 h), fun _ => Real.sqrt_nonneg _,
         fun h => (Real.sqrt_pos.2 (a1 h)).ne'⟩
+    | root q =>
+      refine close_ok hH ⟨fun h => Real.rpow_pos_of_pos (a1 h) _,
+        fun h => Real.rpow_nonneg (a2 h) _, fun h => (Real.rpow_pos_of_pos (a1 h) _).ne'⟩
     | _ => exact close_ok hH ⟨by simp, by simp, by simp⟩
 
 theorem implied_sound {ρ : List ℝ} {H : List Cond} (hH : HoldsAll ρ H) :

@@ -21,13 +21,20 @@ a result has.
   `fex.finalize`.
 * **Tactic proofs (`"tactic"`).** A Mathlib proof script built node by node
   (`HasDerivAt` lemmas, `linear_combination`, `simp`, interval FTC, …). Integrals
-  whose answer the kernel does not encode (special functions such as `erf` and
-  `Si`, `RootSum`, roots other than `√`) fall back to it, and derivatives,
+  whose answer the kernel does not encode (`RootSum`, elliptic functions,
+  constants of unproved sign) fall back to it, and derivatives,
   definite integrals, limits, sums, resultants and rewrite logs use it
   throughout.
 
-On the published 3.15.0 wheel, 218 of the 230 indefinite-integral certificates
-emitted over three corpora (272 integrands) take the kernel path. The table
+All 240 indefinite-integral certificates emitted over three corpora (272
+integrands) take the kernel path; with the published 3.15.0 wheel it was 218 of
+230, the rest being `erf`, `Si` and cube-root answers. The kernel defines the
+special functions it knows (`erf`, `erfc`, `erfi`, `Si`, `Ci`, `Shi`, `Chi`,
+`Ei`, `li`, `Li₂`, Fresnel `S`/`C`) by their integrals in
+`Alkahest.Kernel.Special`, so a certificate mentioning them is a statement
+about those definitions; see
+[Special functions and roots](./lean-kernel.md#special-functions-and-roots).
+The table
 and the method are in
 [How often each path is taken](./lean-kernel.md#how-often-each-path-is-taken).
 
@@ -40,7 +47,10 @@ r.certificate_status["path"]                 # "kernel"
 "decide +kernel" in r.certificate            # True
 
 r = ak.integrate(ak.exp(-x**2), x)           # sqrt(pi)/2 * erf(x)
-r.certificate_status["path"]                 # "tactic"
+r.certificate_status["path"]                 # "kernel"
+"Alkahest.Kernel.erf" in r.certificate       # True
+
+r = ak.integrate(ak.sqrt(1 + x**3), x)       # an EllipticF answer
 r.certificate_status["kernel_detail"]        # "withheld_special_function"
 ```
 
@@ -193,8 +203,8 @@ Lean:
 - **New coverage.** Mathlib v4.36 has `HasDerivAt.arsinh` and
   `Real.hasDerivAt_arcosh`, so integration certificates now cover `asinh` and
   `acosh` (on `1 < u`), and `tanh` through `Real.tanh_eq_sinh_div_cosh`. It still
-  has no `erf`, `Si`, `Ei` or `li`; answers using them stay withheld with
-  `withheld_special_function`.
+  has no `erf`, `Si`, `Ei` or `li`; the reflective kernel defines them itself
+  (`Alkahest.Kernel.Special`).
 
 1. Generates proof files via `tests/lean_corpus.py`
 2. Compiles them with the pinned Lean/Mathlib toolchain (with Mathlib cached)
@@ -275,10 +285,12 @@ The strict CI corpus currently covers:
   under `tan u`). Polynomial × exp/sin/cos, rational functions with log/atan
   parts, log/exp towers, inverse trig, hyperbolic functions, multiple-angle
   trig and algebraic answers are covered, through the kernel where it encodes
-  the answer and by tactics otherwise. `erf`, `erfi` and `Si` answers are
-  certified by tactics, defining each function by its integral in the same
-  file. `Ei`, `li`, `Shi`, `Ci`, Fresnel and elliptic answers and `RootSum`
-  answers are withheld, and `certificate_status["detail"]` names the reason
+  the answer and by tactics otherwise. `erf`, `erfc`, `erfi`, `Si`, `Ci`, `Shi`,
+  `Chi`, `Ei`, `li`, `Li₂` and Fresnel answers, and rational powers on `x > 0`,
+  are certified by the kernel, which defines each special function by its
+  integral; in `"tactic"` mode `erf`, `erfi` and `Si` are defined in the
+  certificate file itself. Elliptic and `RootSum` answers are withheld, and
+  `certificate_status["detail"]` names the reason
   (`withheld_special_function`, `withheld_rootsum`,
   `withheld_identity_not_reduced`, …).
 - Solutions of `dsolve` (`experimental.dsolve_certificate`) and the PDE

@@ -458,12 +458,14 @@ def test_lean_int_x_log_x_certifies_but_diff_of_its_F_withholds():
 
 
 def test_lean_withholds_non_elementary_integrate_certificate():
-    """An antiderivative with a special function Mathlib does not define (here
-    `∫ exp(x)/x dx`, an `Ei` answer) stays withheld rather than emitting an
-    admission, and says why."""
+    """An antiderivative with a special function no checker defines (here
+    `∫ √(1+x³) dx`, an `EllipticF` answer) stays withheld rather than emitting
+    an admission, and says why."""
+    from alkahest import sqrt
+
     p = pool()
     x = p.symbol("x")
-    r = integrate(exp(x) / x, x)
+    r = integrate(sqrt(1 + x**3), x)
     assert r.certificate is None
     assert r.certificate_status["detail"] == "withheld_special_function"
     with pytest.raises(alkahest.CertificateUnavailableError):
