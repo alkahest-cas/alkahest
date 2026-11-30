@@ -19,6 +19,8 @@ proved by `fex.finalize_many_body` (a symbolic zero test of `Hψ − Eψ` at the
 fitted `N`, or the symbolic-`N` lift), and rigorous energy bounds come from the
 validated Rayleigh-quotient module. A zero sample variance of `E_L` is strong
 evidence that `ψ` is an eigenfunction, not a proof.
+Proofs for every particle number `N` are on the
+[many-body page](./many-body.md).
 
 ## Trial wavefunctions
 

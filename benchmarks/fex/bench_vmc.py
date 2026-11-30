@@ -13,7 +13,7 @@ Modes:
     (Calogero, J. Math. Phys. 12, 419 (1971)). VMC at the exact ``ψ`` (zero
     variance), and ``fex.solve_many_body`` with ``loss="vmc"`` followed by
     ``finalize_many_body`` (an exact proof at the fitted ``N``).
-  - Coupled oscillators (Moshinsky, Nucl. Phys. A 107, 289 (1968),
+  - Coupled oscillators (Moshinsky, Am. J. Phys. 36, 52 (1968),
     generalised to ``N``; ``D = 3``): ``V = Σ|x_m|²/2 + k/2 Σ r_ij²``,
     ``E₀ = D/2 (1 + (N−1)Ω)``, ``Ω = √(1 + kN)``; SR energy minimisation
     from a perturbed start.
