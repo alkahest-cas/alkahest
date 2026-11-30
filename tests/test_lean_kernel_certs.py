@@ -56,12 +56,42 @@ def test_default_certificate_is_kernel(src):
         assert token not in cert
 
 
-def test_special_function_falls_back_to_tactic():
-    # ∫ exp(-x²) = √π/2 · erf x: the kernel has no `erf`, the tactic emitter defines it.
-    r = _integrate("exp(-x^2)")
+SPECIAL_INTEGRANDS = [
+    ("exp(-x^2)", "Alkahest.Kernel.erf ("),
+    ("exp(x^2)", "Alkahest.Kernel.erfi ("),
+    ("sin(x)/x", "Alkahest.Kernel.Si ("),
+    ("cos(x)/x", "Alkahest.Kernel.Ci ("),
+    ("sinh(x)/x", "Alkahest.Kernel.Shi ("),
+    ("cosh(x)/x", "Alkahest.Kernel.Chi ("),
+    ("exp(x)/x", "Alkahest.Kernel.Ei ("),
+    ("1/log(x)", "Alkahest.Kernel.li ("),
+    ("log(1-x)/x", "Alkahest.Kernel.dilog ("),
+    ("x^(1/3)", "((1 : ℝ) / ((3 : ℕ) : ℝ))"),
+    ("(1+x)^(1/3)/x", "((1 : ℝ) / ((3 : ℕ) : ℝ))"),
+]
+
+
+@pytest.mark.parametrize(("src", "name"), SPECIAL_INTEGRANDS)
+def test_special_functions_and_roots_take_the_kernel_path(src, name):
+    # `Alkahest.Kernel.Special` defines them by their integrals; roots are `Real.rpow`.
+    r = _integrate(src)
     st = r.certificate_status
-    assert st["path"] == "tactic"
-    assert st["kernel_detail"] == "withheld_special_function"
+    assert st["path"] == "kernel", st
+    assert name in r.certificate
+    for token in ("sorry", "admit", "axiom", "native_decide"):
+        assert token not in r.certificate
+
+
+def test_special_function_falls_back_to_tactic():
+    # ∫ sin(x²) is a Fresnel integral at a rescaled argument: the kernel's
+    # atoms cannot see through the √(2/π) scaling, so it withholds.
+    r = _integrate("sin(x^2)")
+    st = r.certificate_status
+    assert st["kernel_detail"] is not None
+    # tactic mode still defines `erf` in the certificate itself
+    ak.set_lean_certificate_mode("tactic")
+    r = _integrate("exp(-x^2)")
+    assert r.certificate_status["path"] == "tactic"
     assert "alkahestErf" in r.certificate
 
 

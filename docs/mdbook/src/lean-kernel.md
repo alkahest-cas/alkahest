@@ -49,6 +49,7 @@ definitional unfolding. A reader checks the statement, not the data.
 3. checks `D 0 F - f = Σ cᵢ·(Lᵢ - Rᵢ)` as an identity of polynomials over ℚ in
    *atoms* (`Norm.lean`, `Poly.lean`). Each `Lᵢ = Rᵢ` is a relation proved in
    `Rel.lean`: `u·u⁻¹ = 1` (needs `u ≠ 0`), `√u² = u` (needs `0 ≤ u`),
+   `(u^(1/q))^q = u` (needs `0 ≤ u`), `erfc u = 1 - erf u`,
    `sin² + cos² = 1`, `cosh² - sinh² = 1`, the addition formulas for `sin`,
    `cos`, `sinh`, `cosh` and `exp`, `tan = sin/cos`, `tanh = sinh/cosh`,
    `log (exp a) = a`, and a few more. Their side conditions are also decided
@@ -61,6 +62,64 @@ integrand, are the same atom without any trusted matching. Inverses distribute
 over monomials unconditionally (`(c·a²)⁻¹ = c⁻¹·(a⁻¹)²` holds in Lean's ℝ,
 where `0⁻¹ = 0`). Facts that need a nonzero denominator enter only through the
 relation `u·u⁻¹ = 1`, whose condition the checker decides.
+
+## Special functions and roots
+
+The normal form treats `g(u)` as an opaque atom, so the checker only needs a
+function's **derivative**. Any function defined as the integral of an
+elementary one therefore costs one constructor, one rule in `D` and one
+`HasDerivAt` lemma. Mathlib v4.36 defines none of the functions below, so
+`Alkahest/Kernel/Special.lean` defines each by its textbook integral and proves
+its derivative from Mathlib's fundamental theorem of calculus. Certificates
+that mention them state their theorems about **exactly these definitions**:
+
+| kernel name (`Alkahest.Kernel.…`) | alkahest name | definition | derivative `D` | domain the kernel uses |
+|---|---|---|---|---|
+| `erf x` | `erf` | `2/√π · ∫₀ˣ exp(-t²) dt` | `2/√π · exp(-x²)` | all `x` |
+| `erfc x` | `erfc` | `1 - erf x` | `-2/√π · exp(-x²)` | all `x` |
+| `erfi x` | `erfi` | `2/√π · ∫₀ˣ exp(t²) dt` | `2/√π · exp(x²)` | all `x` |
+| `Si x` | `Si` | `∫₀ˣ sin t / t dt` (`Real.sinc`) | `sin x / x` | `x ≠ 0` |
+| `Shi x` | `Shi` | `∫₀ˣ sinh t / t dt` | `sinh x / x` | `x ≠ 0` |
+| `Ci x` | `Ci` | `γ + log x + ∫₀ˣ (cos t - 1)/t dt` | `cos x / x` | `x > 0` |
+| `Chi x` | `Chi` | `γ + log x + ∫₀ˣ (cosh t - 1)/t dt` | `cosh x / x` | `x > 0` |
+| `Ei x` | `Ei` | `γ + log x + ∫₀ˣ (exp t - 1)/t dt` | `exp x / x` | `x ≠ 0` |
+| `li x` | `li` | `Ei (log x)` | `1 / log x` | `x > 0`, `x - 1 ≠ 0` |
+| `dilog x` | `dilog` | `Li₂ x = -∫₀ˣ log(1 - t)/t dt` | `-log(1 - x) / x` | `x < 1`, `x ≠ 0` |
+| `fresnelS x` | `fresnels` | `∫₀ˣ sin(π t²/2) dt` | `sin(π x²/2)` | all `x` |
+| `fresnelC x` | `fresnelc` | `∫₀ˣ cos(π t²/2) dt` | `cos(π x²/2)` | all `x` |
+
+* `γ` is Mathlib's `Real.eulerMascheroniConstant` and `log` is `Real.log`
+  (which is `log |x|` for `x < 0`).
+* Each integrand `(g t - g 0)/t` is Mathlib's `dslope g 0 t`. It fills the
+  removable singularity at `t = 0` with `g'(0)`, the same construction as
+  Mathlib's `Real.sinc = dslope sin 0`, so every integrand is continuous.
+* The Fresnel integrals use the **normalised** convention (`π/2` inside),
+  which is alkahest's `fresnels`/`fresnelc`, DLMF 7.2.7–8, SymPy, SciPy and
+  Mathematica. A certificate whose integrand is `sin(x²)` does not check
+  against `fresnelS`.
+* The domains are where these formulas are the real functions alkahest means.
+  `Ei` uses `log |x|`, which is DLMF 6.6.2's real (principal-value) `Ei` for
+  `x < 0` too, and `li x = Ei (log x)` holds for every `x > 0`, `x ≠ 1`.
+  `Ci` and `Chi` are complex for `x < 0`, and `Li₂` is complex for `x > 1`,
+  so the kernel only uses them on `x > 0` and `x < 1`.
+* The derivative rules `sin x / x`, `exp x / x`, … are written with Lean's
+  division, where `t / 0 = 0`. They are only true for `x ≠ 0`, so that
+  condition is part of the rule's domain and becomes a hypothesis when the
+  certificate cannot derive it.
+
+The tactic emitter's in-file preamble keeps its own `alkahestErf`,
+`alkahestErfi` and `alkahestSi`, defined by the same integrals, so tactic
+certificates still need only Mathlib.
+
+**Rational powers.** `x ^ (1/q)` for `q ≥ 3` is the constructor `.root q`,
+which evaluates to Mathlib's `Real.rpow`:
+`(x : ℝ) ^ ((1 : ℝ) / ((q : ℕ) : ℝ))`. Alkahest writes every rational power
+`x^(p/q)` as `(x^(1/q))^p`, and square roots as `Real.sqrt`. `Real.rpow` of a
+negative base is not the real root, so the kernel uses roots only on `x > 0`,
+the same domain as the tactic emitter's. Its derivative is
+`D (x^(1/q)) = (q · (x^(1/q))^(q-1))⁻¹`, and the relation
+`(x^(1/q))^q = x` (for `0 ≤ x`) lets the checker reduce powers of the root
+atom.
 
 ## The trusted base
 
@@ -129,8 +188,10 @@ The Rust emitter (`alkahest-core/src/lean/kernel.rs`) mirrors the Lean checker
 exactly: the same `D`, the same normal form and the same sign rules. It
 computes the atom table, relations and cofactors the checker will accept, and
 re-verifies the identity before emitting. When it cannot encode an answer
-(special functions, `RootSum`, roots other than `√`, constants of unproved
-sign), `integrate`'s certificate falls back to the `HasDerivAt` tactic emitter,
+(`RootSum`, special functions outside the table above such as `EllipticF`,
+constants of unproved sign, atoms whose arguments differ only through an
+irrational scaling such as `fresnels(x·√(2/π))`), `integrate`'s certificate
+falls back to the `HasDerivAt` tactic emitter,
 and `certificate_status["kernel_detail"]` gives the reason
 (`withheld_special_function`, `withheld_unsupported_node`, …). Definite
 integrals are certified through Mathlib's interval FTC
@@ -138,22 +199,26 @@ integrals are certified through Mathlib's interval FTC
 
 ### How often each path is taken
 
-Measured on the published 3.15.0 wheel in the default `"auto"` mode,
-indefinite integrals only. "Certified" counts the answers that came with a
-certificate; the Lean CI job compiles the integration corpus in both modes.
+Measured in the default `"auto"` mode, indefinite integrals only, with wheels
+built from `main` before and after the special functions and roots were added
+to the kernel (the "before" numbers equal the published 3.15.0 wheel's).
+"Certified" counts the answers that came with a certificate; the Lean CI job
+compiles the integration corpus in both modes.
 
-| corpus | integrands | certified | kernel | tactic |
+| corpus | integrands | certified (before → after) | kernel | tactic |
 |---|---|---|---|---|
-| `tests/lean_integrate_corpus.py` | 50 | 50 | 45 | 5 |
-| calculus suite, standard tier | 51 | 44 | 41 | 3 |
-| calculus suite, Rubi hard tier | 171 | 136 | 132 | 4 |
-| **total** | **272** | **230** | **218 (95%)** | **12** |
+| `tests/lean_integrate_corpus.py` | 50 | 50 → 50 | 45 → 50 | 5 → 0 |
+| calculus suite, standard tier | 51 | 44 → 47 | 41 → 47 | 3 → 0 |
+| calculus suite, Rubi hard tier | 171 | 136 → 143 | 132 → 143 | 4 → 0 |
+| **total** | **272** | **230 → 240** | **218 (95%) → 240 (100%)** | **12 → 0** |
 
-Every tactic fallback in these corpora is a special-function answer (`erf`,
-`erfi`, `Si`; reason `withheld_special_function`) or an answer with a cube or
-other non-square root (`withheld_unsupported_node`). The calculus suites are
-the integral tiers of the CAS comparison benchmark (the standard tier, and the
-hard tier drawn from the Rubi test suite).
+Before, every tactic fallback was an `erf`/`erfi`/`Si` answer or a cube root.
+Those twelve now take the kernel path, and ten answers no checker certified
+before (`Ei`, `li` and a mixed `x^(1/3)`/`√x` answer, among them
+`∫ exp(eˣ) = Ei(eˣ)`) are certified by the kernel. Every certificate in these
+corpora is now a kernel certificate. The calculus suites are the integral tiers
+of the CAS comparison benchmark (the standard tier, and the hard tier drawn
+from the Rubi test suite).
 
 ```python
 import alkahest

@@ -174,8 +174,11 @@ def render_markdown(ledger: dict) -> str:
         "integral is, by default, checked by *proof by reflection*: it is data (an "
         "expression AST plus a witness) that the verified checker `Alkahest.Kernel` "
         "decides with `decide +kernel`, and the soundness theorem `integral_sound` turns "
-        "that verdict into the `HasDerivAt` statement. Integrals the kernel does not "
-        "encode (special functions, `RootSum`, roots other than `√`) fall back to a "
+        "that verdict into the `HasDerivAt` statement. The kernel knows the elementary "
+        "functions, rational powers and the special functions `erf`, `erfc`, `erfi`, "
+        "`Si`, `Ci`, `Shi`, `Chi`, `Ei`, `li`, `Li₂` and the Fresnel integrals (defined "
+        "in `Alkahest.Kernel.Special` by their integrals). Integrals it does not encode "
+        "(`RootSum`, elliptic and other special functions) fall back to a "
         "`HasDerivAt` tactic proof, and the other operations on this page (derivatives, "
         "definite integrals, limits, sums, rewrites) use their tactic emitters. "
         '`certificate_status["path"]` names the checker of each result (`"kernel"`, '

@@ -5,6 +5,8 @@ A certificate is *data* — an `AExpr` claim plus a witness (atom table,
 relations, cofactors) — that a verified Boolean checker decides; one soundness
 theorem per checker turns `check data = true` into the mathematical statement.
 
+* `Alkahest.Kernel.Special` — special functions (`erf`, `Si`, `Ei`, `Li₂`, …) by their
+  integrals, with their derivatives
 * `Alkahest.Kernel.Expr`  — the AST, real semantics, side conditions
 * `Alkahest.Kernel.Poly`  — sparse ℚ-polynomials with kernel-reducible arithmetic
 * `Alkahest.Kernel.Norm`  — normal forms in atoms (atom table, inverse handling)

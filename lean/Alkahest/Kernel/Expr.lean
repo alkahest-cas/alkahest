@@ -12,15 +12,23 @@ import Mathlib.Analysis.SpecialFunctions.Trigonometric.Inverse
 import Mathlib.Analysis.SpecialFunctions.Arsinh
 import Mathlib.Analysis.SpecialFunctions.Sqrt
 import Mathlib.Analysis.SpecialFunctions.Log.Basic
+import Alkahest.Kernel.Special
 
 namespace Alkahest.Kernel
 
-/-- Unary elementary functions known to the kernel. -/
+/-- Unary functions known to the kernel: elementary ones, special functions and roots. -/
 inductive Fn where
   | exp | log | sin | cos | tan | sqrt | atan | asin | acos
   | sinh | cosh | tanh | arsinh
   /-- `Real.log |a|`; normalised to the same atom as `log a` (`Real.log_abs`). -/
   | logabs
+  -- Special functions (`Alkahest.Kernel.Special`: definitions by their integrals).
+  | erf | erfc | erfi
+  | Si | Ci | Shi | Chi
+  | fresnelS | fresnelC
+  | Ei | li | dilog
+  /-- `t ^ (1/q)` (`Real.rpow`); `x ^ (p/q)` is `(x ^ (1/q)) ^ p`. -/
+  | root (q : Nat)
   deriving DecidableEq, Repr
 
 /-- The real function a `Fn` denotes. -/
@@ -39,6 +47,19 @@ noncomputable def Fn.eval : Fn → ℝ → ℝ
   | .tanh => Real.tanh
   | .arsinh => Real.arsinh
   | .logabs => fun t => Real.log |t|
+  | .erf => Alkahest.Kernel.erf
+  | .erfc => Alkahest.Kernel.erfc
+  | .erfi => Alkahest.Kernel.erfi
+  | .Si => Alkahest.Kernel.Si
+  | .Ci => Alkahest.Kernel.Ci
+  | .Shi => Alkahest.Kernel.Shi
+  | .Chi => Alkahest.Kernel.Chi
+  | .fresnelS => Alkahest.Kernel.fresnelS
+  | .fresnelC => Alkahest.Kernel.fresnelC
+  | .Ei => Alkahest.Kernel.Ei
+  | .li => Alkahest.Kernel.li
+  | .dilog => Alkahest.Kernel.dilog
+  | .root q => fun t => t ^ ((1 : ℝ) / (q : ℝ))
 
 /-- Certificate expressions over variables `var 0, var 1, …`. -/
 inductive AExpr where

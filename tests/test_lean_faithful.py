@@ -37,6 +37,20 @@ import pytest
 # ---------------------------------------------------------------------------
 
 _FUNCS = {
+    # Kernel certificates: `Alkahest.Kernel.Special` (longer names before their
+    # prefixes: `erfi`/`erfc` before `erf`).
+    "Alkahest.Kernel.erfi": "_erfi",
+    "Alkahest.Kernel.erfc": "math.erfc",
+    "Alkahest.Kernel.erf": "math.erf",
+    "Alkahest.Kernel.Si": "_si",
+    "Alkahest.Kernel.Shi": "_shi",
+    "Alkahest.Kernel.Ci": "_ci",
+    "Alkahest.Kernel.Chi": "_chi",
+    "Alkahest.Kernel.Ei": "_ei",
+    "Alkahest.Kernel.li": "_li",
+    "Alkahest.Kernel.dilog": "_dilog",
+    "Alkahest.Kernel.fresnelS": "_fresnel_s",
+    "Alkahest.Kernel.fresnelC": "_fresnel_c",
     # Integration certificates define these by their integrals (Mathlib has
     # no erf / Si); `alkahestErfi` before its prefix `alkahestErf`.
     "alkahestErfi": "_erfi",
@@ -127,8 +141,66 @@ def _erfi(v: float) -> float:
     return 2 / math.sqrt(math.pi) * _simpson(lambda t: math.exp(t * t), v)
 
 
+_EULER_GAMMA = 0.5772156649015329
+
+
+def _shi(v: float) -> float:
+    return _simpson(lambda t: math.sinh(t) / t if t != 0 else 1.0, v)
+
+
+def _log_int(g, v: float) -> float:
+    """``γ + log |v| + ∫₀ᵛ (g t - 1)/t dt`` (the kernel's `Ci`, `Chi`, `Ei`)."""
+    return _EULER_GAMMA + _real_log(v) + _simpson(lambda t: (g(t) - 1) / t if t != 0 else 0.0, v)
+
+
+def _ci(v: float) -> float:
+    return _log_int(math.cos, v)
+
+
+def _chi(v: float) -> float:
+    return _log_int(math.cosh, v)
+
+
+def _ei(v: float) -> float:
+    return (
+        _EULER_GAMMA
+        + _real_log(v)
+        + _simpson(lambda t: (math.exp(t) - 1) / t if t != 0 else 1.0, v)
+    )
+
+
+def _li(v: float) -> float:
+    return _ei(_real_log(v))
+
+
+def _dilog(v: float) -> float:
+    return -_simpson(lambda t: math.log(1 - t) / t if t != 0 else -1.0, v)
+
+
+def _fresnel_s(v: float) -> float:
+    return _simpson(lambda t: math.sin(math.pi * t * t / 2), v)
+
+
+def _fresnel_c(v: float) -> float:
+    return _simpson(lambda t: math.cos(math.pi * t * t / 2), v)
+
+
+_SPECIAL = {
+    "_si": _si,
+    "_erfi": _erfi,
+    "_shi": _shi,
+    "_ci": _ci,
+    "_chi": _chi,
+    "_ei": _ei,
+    "_li": _li,
+    "_dilog": _dilog,
+    "_fresnel_s": _fresnel_s,
+    "_fresnel_c": _fresnel_c,
+}
+
+
 def py_eval(term: str, env: dict[str, float]) -> float:
-    ns = {"math": math, "pi": math.pi, "_real_log": _real_log, "_si": _si, "_erfi": _erfi}
+    ns = {"math": math, "pi": math.pi, "_real_log": _real_log, **_SPECIAL}
     ns.update(env)
     return float(eval(lean_to_py(term), ns))  # test-only: evaluates emitted text
 
@@ -547,7 +619,7 @@ def test_withheld_results_raise_never_empty():
     x = pool.symbol("x")
     for obj in (
         ak.simplify(x**2),  # nothing derived
-        ak.integrate(ak.exp(x) / x, x),  # Ei answer: Mathlib has no Ei
+        ak.integrate(ak.sqrt(1 + x**3), x),  # EllipticF answer: no checker defines it
         ak.limit(ak.sin(pool.symbol("y") * x) / x, x, pool.integer(0)),
     ):
         assert obj.certificate is None

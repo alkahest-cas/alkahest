@@ -107,8 +107,17 @@ def test_integrand_is_stated_verbatim():
 
 
 def test_erf_and_si_answers_certify_by_their_defining_integrals():
-    """Mathlib has no `erf` / `Si`; the certificate defines them by their
-    integrals and proves the derivative lemma from the FTC."""
+    """Mathlib has no `erf` / `Si`; the tactic certificate defines them by their
+    integrals and proves the derivative lemma from the FTC. (The default path
+    is the kernel, whose library defines them; see test_lean_kernel_certs.)"""
+    ak.set_lean_certificate_mode("tactic")
+    try:
+        _erf_and_si_tactic()
+    finally:
+        ak.set_lean_certificate_mode("auto")
+
+
+def _erf_and_si_tactic():
     x = ak.symbol("x")
     r = ak.integrate(ak.exp(-(x**2)), x)
     cert = r.certificate
@@ -129,7 +138,8 @@ def test_erf_and_si_answers_certify_by_their_defining_integrals():
 
 def test_special_function_answer_is_withheld_with_reason():
     x = ak.symbol("x")
-    r = ak.integrate(ak.exp(x) / x, x)
+    # an elliptic answer: no checker defines `EllipticF`
+    r = ak.integrate(ak.sqrt(1 + x**3), x)
     st = r.certificate_status
     assert st["certifiable"] is False
     assert st["reason"] == "withheld_integration_shape"

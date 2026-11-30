@@ -13,6 +13,7 @@ import Mathlib.Analysis.SpecialFunctions.Sqrt
 import Mathlib.Analysis.SpecialFunctions.Arsinh
 import Mathlib.Analysis.Calculus.Deriv.Inv
 import Mathlib.Tactic.FieldSimp
+import Alkahest.Kernel.Special
 
 namespace Alkahest.Kernel
 
@@ -32,6 +33,19 @@ def dfn : Fn → AExpr → AExpr
   | .cosh, a => .app .sinh a
   | .tanh, a => .inv (.pow (.app .cosh a) 2)
   | .arsinh, a => .inv (.app .sqrt (.add .one (.pow a 2)))
+  | .erf, a => .mul (.div (.lit 2) (.app .sqrt .pi)) (.app .exp (.neg (.pow a 2)))
+  | .erfc, a => .neg (.mul (.div (.lit 2) (.app .sqrt .pi)) (.app .exp (.neg (.pow a 2))))
+  | .erfi, a => .mul (.div (.lit 2) (.app .sqrt .pi)) (.app .exp (.pow a 2))
+  | .Si, a => .div (.app .sin a) a
+  | .Ci, a => .div (.app .cos a) a
+  | .Shi, a => .div (.app .sinh a) a
+  | .Chi, a => .div (.app .cosh a) a
+  | .fresnelS, a => .app .sin (.div (.mul .pi (.pow a 2)) (.lit 2))
+  | .fresnelC, a => .app .cos (.div (.mul .pi (.pow a 2)) (.lit 2))
+  | .Ei, a => .div (.app .exp a) a
+  | .li, a => .inv (.app .log a)
+  | .dilog, a => .neg (.div (.app .log (.sub .one a)) a)
+  | .root q, a => .inv (.mul (AExpr.ofNat q) (.pow (.app (.root q) a) (q - 1)))
 
 /-- Partial derivative with respect to variable `i`. -/
 def D (i : Nat) : AExpr → AExpr
@@ -57,6 +71,14 @@ def fconds : Fn → AExpr → List Cond
   | .sqrt, a => [.pos a]
   | .asin, a => [.lt (.neg .one) a, .lt a .one]
   | .acos, a => [.lt (.neg .one) a, .lt a .one]
+  | .Si, a => [.ne a]
+  | .Shi, a => [.ne a]
+  | .Ei, a => [.ne a]
+  | .Ci, a => [.pos a]
+  | .Chi, a => [.pos a]
+  | .li, a => [.pos a, .ne (.sub a .one)]
+  | .dilog, a => [.lt a .one, .ne a]
+  | .root _, a => [.pos a]
   | _, _ => []
 
 /-- The differentiability domain of an expression. -/
@@ -118,6 +140,35 @@ theorem fn_hasDerivAt (ρ : List ℝ) (f : Fn) (a : AExpr) (h : ∀ c ∈ fconds
   | cosh => exact Real.hasDerivAt_cosh _
   | tanh => exact tanh_hasDerivAt _
   | arsinh => exact Real.hasDerivAt_arsinh _
+  | erf => exact (erf_hasDerivAt _).congr_deriv (by simp [dfn, AExpr.eval, Fn.eval])
+  | erfc => exact (erfc_hasDerivAt _).congr_deriv (by simp [dfn, AExpr.eval, Fn.eval])
+  | erfi => exact (erfi_hasDerivAt _).congr_deriv (by simp [dfn, AExpr.eval, Fn.eval])
+  | Si => exact Si_hasDerivAt_of_ne (h (.ne a) (by simp [fconds]))
+  | Shi => exact Shi_hasDerivAt_of_ne (h (.ne a) (by simp [fconds]))
+  | Ei => exact Ei_hasDerivAt (h (.ne a) (by simp [fconds]))
+  | Ci =>
+    have hp : 0 < a.eval ρ := h (.pos a) (by simp [fconds])
+    exact Ci_hasDerivAt hp.ne'
+  | Chi =>
+    have hp : 0 < a.eval ρ := h (.pos a) (by simp [fconds])
+    exact Chi_hasDerivAt hp.ne'
+  | fresnelS =>
+    exact (fresnelS_hasDerivAt _).congr_deriv (by simp [dfn, AExpr.eval, Fn.eval])
+  | fresnelC =>
+    exact (fresnelC_hasDerivAt _).congr_deriv (by simp [dfn, AExpr.eval, Fn.eval])
+  | li =>
+    have hp : 0 < a.eval ρ := h (.pos a) (by simp [fconds])
+    have h1 : a.eval ρ - 1 ≠ 0 := by
+      have := h (.ne (.sub a .one)) (by simp [fconds]); simpa [Cond.holds, AExpr.eval] using this
+    exact li_hasDerivAt hp h1
+  | dilog =>
+    have h1 : a.eval ρ < 1 := by
+      have := h (.lt a .one) (by simp [fconds]); simpa [Cond.holds, AExpr.eval] using this
+    exact (dilog_hasDerivAt h1 (h (.ne a) (by simp [fconds]))).congr_deriv
+      (by simp [dfn, AExpr.eval, Fn.eval])
+  | root q =>
+    have hp : 0 < a.eval ρ := h (.pos a) (by simp [fconds])
+    exact (root_hasDerivAt q hp).congr_deriv (by simp [dfn, AExpr.eval, Fn.eval])
 
 theorem getD_set (ρ : List ℝ) (i j : Nat) (hi : i < ρ.length) (y : ℝ) :
     (ρ.set i y).getD j 0 = if j = i then y else ρ.getD j 0 := by
