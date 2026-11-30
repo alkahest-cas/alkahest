@@ -68,25 +68,34 @@ relation `u·u⁻¹ = 1`, whose condition the checker decides.
 The normal form treats `g(u)` as an opaque atom, so the checker only needs a
 function's **derivative**. Any function defined as the integral of an
 elementary one therefore costs one constructor, one rule in `D` and one
-`HasDerivAt` lemma. Mathlib v4.36 defines none of the functions below, so
-`Alkahest/Kernel/Special.lean` defines each by its textbook integral and proves
+`HasDerivAt` lemma. Mathlib v4.36 defines none of the functions marked
+"Alkahest-defined" below, so `Alkahest/Kernel/Special.lean` defines each by its textbook integral and proves
 its derivative from Mathlib's fundamental theorem of calculus. Certificates
 that mention them state their theorems about **exactly these definitions**:
 
-| kernel name (`Alkahest.Kernel.…`) | alkahest name | definition | derivative `D` | domain the kernel uses |
-|---|---|---|---|---|
-| `erf x` | `erf` | `2/√π · ∫₀ˣ exp(-t²) dt` | `2/√π · exp(-x²)` | all `x` |
-| `erfc x` | `erfc` | `1 - erf x` | `-2/√π · exp(-x²)` | all `x` |
-| `erfi x` | `erfi` | `2/√π · ∫₀ˣ exp(t²) dt` | `2/√π · exp(x²)` | all `x` |
-| `Si x` | `Si` | `∫₀ˣ sin t / t dt` (`Real.sinc`) | `sin x / x` | `x ≠ 0` |
-| `Shi x` | `Shi` | `∫₀ˣ sinh t / t dt` | `sinh x / x` | `x ≠ 0` |
-| `Ci x` | `Ci` | `γ + log x + ∫₀ˣ (cos t - 1)/t dt` | `cos x / x` | `x > 0` |
-| `Chi x` | `Chi` | `γ + log x + ∫₀ˣ (cosh t - 1)/t dt` | `cosh x / x` | `x > 0` |
-| `Ei x` | `Ei` | `γ + log x + ∫₀ˣ (exp t - 1)/t dt` | `exp x / x` | `x ≠ 0` |
-| `li x` | `li` | `Ei (log x)` | `1 / log x` | `x > 0`, `x - 1 ≠ 0` |
-| `dilog x` | `dilog` | `Li₂ x = -∫₀ˣ log(1 - t)/t dt` | `-log(1 - x) / x` | `x < 1`, `x ≠ 0` |
-| `fresnelS x` | `fresnels` | `∫₀ˣ sin(π t²/2) dt` | `sin(π x²/2)` | all `x` |
-| `fresnelC x` | `fresnelc` | `∫₀ˣ cos(π t²/2) dt` | `cos(π x²/2)` | all `x` |
+| function | Lean name in certificates | source | definition | DLMF | derivative `D` | domain the kernel uses (stated as hypotheses) |
+|---|---|---|---|---|---|---|
+| `exp`, `log`, `sin`, `cos`, `tan`, `√`, `atan`, `asin`, `acos`, `sinh`, `cosh`, `tanh`, `asinh` | `Real.exp`, `Real.log`, … | **Mathlib** | Mathlib's | §4 | Mathlib's lemmas | `log`: `x ≠ 0`; `√`: `x > 0`; `tan`: `cos x ≠ 0`; `asin`/`acos`: `-1 < x < 1` |
+| `x^(1/q)`, `q ≥ 3` | `x ^ ((1 : ℝ) / ((q : ℕ) : ℝ))` | **Mathlib** (`Real.rpow`) | Mathlib's | §4.2(iv) | `(q · (x^(1/q))^(q-1))⁻¹` | `x > 0` |
+| `erf` | `Alkahest.Kernel.erf` | **Alkahest-defined** | `2/√π · ∫₀ˣ exp(-t²) dt` | 7.2.1 | `2/√π · exp(-x²)` | all `x` |
+| `erfc` | `Alkahest.Kernel.erfc` | **Alkahest-defined** | `1 - erf x` | 7.2.2 | `-2/√π · exp(-x²)` | all `x` |
+| `erfi` | `Alkahest.Kernel.erfi` | **Alkahest-defined** | `2/√π · ∫₀ˣ exp(t²) dt` | 7.2.1 (`erfi x = -i·erf(ix)`) | `2/√π · exp(x²)` | all `x` |
+| `Si` | `Alkahest.Kernel.Si` | **Alkahest-defined** | `∫₀ˣ sin t / t dt` (`Real.sinc`) | 6.2.9 | `sin x / x` | `x ≠ 0` |
+| `Shi` | `Alkahest.Kernel.Shi` | **Alkahest-defined** | `∫₀ˣ sinh t / t dt` | 6.2.15 | `sinh x / x` | `x ≠ 0` |
+| `Ci` | `Alkahest.Kernel.Ci` | **Alkahest-defined** | `γ + log x + ∫₀ˣ (cos t - 1)/t dt` | 6.2.11 | `cos x / x` | `x > 0` |
+| `Chi` | `Alkahest.Kernel.Chi` | **Alkahest-defined** | `γ + log x + ∫₀ˣ (cosh t - 1)/t dt` | 6.2.16 | `cosh x / x` | `x > 0` |
+| `Ei` | `Alkahest.Kernel.Ei` | **Alkahest-defined** | `γ + log x + ∫₀ˣ (exp t - 1)/t dt` | 6.2.5, 6.6.2 | `exp x / x` | `x > 0` |
+| `li` | `Alkahest.Kernel.li` | **Alkahest-defined** | `Ei (log x)` | 6.2.8 | `1 / log x` | `x > 0`, `x - 1 ≠ 0` |
+| `dilog` (`Li₂`) | `Alkahest.Kernel.dilog` | **Alkahest-defined** | `-∫₀ˣ log(1 - t)/t dt` | 25.12.2 | `-log(1 - x) / x` | `x < 1`, `x ≠ 0` |
+| `fresnels` | `Alkahest.Kernel.fresnelS` | **Alkahest-defined** | `∫₀ˣ sin(π t²/2) dt` | 7.2.8 | `sin(π x²/2)` | all `x` |
+| `fresnelc` | `Alkahest.Kernel.fresnelC` | **Alkahest-defined** | `∫₀ˣ cos(π t²/2) dt` | 7.2.7 | `cos(π x²/2)` | all `x` |
+
+Each Alkahest-defined function is checked numerically in CI
+(`tests/test_lean_kernel_special_defs.py`). The test evaluates the Lean
+definition literally, with its integrand, limits and constants, by quadrature.
+It compares the result with mpmath reference values and with alkahest's own
+evaluator of the function of the same name. A wrong normalisation, such as a
+Fresnel integral without `π/2` or `Ci` without `γ`, fails it.
 
 * `γ` is Mathlib's `Real.eulerMascheroniConstant` and `log` is `Real.log`
   (which is `log |x|` for `x < 0`).
@@ -97,11 +106,13 @@ that mention them state their theorems about **exactly these definitions**:
   which is alkahest's `fresnels`/`fresnelc`, DLMF 7.2.7–8, SymPy, SciPy and
   Mathematica. A certificate whose integrand is `sin(x²)` does not check
   against `fresnelS`.
-* The domains are where these formulas are the real functions alkahest means.
-  `Ei` uses `log |x|`, which is DLMF 6.6.2's real (principal-value) `Ei` for
-  `x < 0` too, and `li x = Ei (log x)` holds for every `x > 0`, `x ≠ 1`.
-  `Ci` and `Chi` are complex for `x < 0`, and `Li₂` is complex for `x > 1`,
-  so the kernel only uses them on `x > 0` and `x < 1`.
+* The domains are where these formulas are the real functions alkahest means,
+  and a certificate states each one as hypotheses (or derives it, as for
+  `Ei(eˣ)`). `Ci` and `Chi` are complex for `x < 0`, and `Li₂` is complex for
+  `x > 1`, so the kernel only uses them on `x > 0` and `x < 1`. `Ei` is real
+  for `x < 0` as well, but the kernel uses it only on `x > 0`. `li x = Ei (log x)`
+  holds for every `x > 0`, `x ≠ 1`. An answer on any other branch gets no
+  kernel certificate; the side condition cannot be derived or assumed there.
 * The derivative rules `sin x / x`, `exp x / x`, … are written with Lean's
   division, where `t / 0 = 0`. They are only true for `x ≠ 0`, so that
   condition is part of the rule's domain and becomes a hypothesis when the
@@ -114,12 +125,18 @@ certificates still need only Mathlib.
 **Rational powers.** `x ^ (1/q)` for `q ≥ 3` is the constructor `.root q`,
 which evaluates to Mathlib's `Real.rpow`:
 `(x : ℝ) ^ ((1 : ℝ) / ((q : ℕ) : ℝ))`. Alkahest writes every rational power
-`x^(p/q)` as `(x^(1/q))^p`, and square roots as `Real.sqrt`. `Real.rpow` of a
-negative base is not the real root, so the kernel uses roots only on `x > 0`,
-the same domain as the tactic emitter's. Its derivative is
-`D (x^(1/q)) = (q · (x^(1/q))^(q-1))⁻¹`, and the relation
+`x^(p/q)` as `(x^(1/q))^p`, and square roots as `Real.sqrt`. For `x < 0`,
+`Real.rpow` is not the real root, and alkahest's `x^(1/3)` is the principal
+(complex) power, so neither means the real cube root there. A certificate
+therefore mentions `x ^ (1/q)` only under the hypothesis `0 < x`, or when the
+sign checker derives it. The emitter adds `0 < base` for **every** root in the
+statement, the integrand included, not only for the roots it differentiates.
+The derivative is `D (x^(1/q)) = (q · (x^(1/q))^(q-1))⁻¹`. The relation
 `(x^(1/q))^q = x` (for `0 ≤ x`) lets the checker reduce powers of the root
-atom.
+atom. Roots of one base with different indices are related through the root of
+the least common index: `x^(1/q) = (x^(1/(qk)))^k` and `√x = (x^(1/(2k)))^k`.
+That is how `∫ 1/(x^(1/3) + √x)`, whose answer is written in `x^(1/6)`, is
+checked.
 
 ## The trusted base
 

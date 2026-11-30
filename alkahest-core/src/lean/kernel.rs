@@ -664,14 +664,36 @@ fn fconds(f: KFn, a: &R) -> Vec<Cond> {
         KFn::Tan => vec![Cond::Ne(rc(AE::App(KFn::Cos, a.clone())))],
         KFn::Sqrt => vec![Cond::Pos(a.clone())],
         KFn::Asin | KFn::Acos => vec![Cond::Lt(m1(), a.clone()), Cond::Lt(a.clone(), rc(AE::One))],
-        KFn::Si | KFn::Shi | KFn::Ei => vec![Cond::Ne(a.clone())],
-        KFn::Ci | KFn::Chi | KFn::Root(_) => vec![Cond::Pos(a.clone())],
+        KFn::Si | KFn::Shi => vec![Cond::Ne(a.clone())],
+        KFn::Ci | KFn::Chi | KFn::Ei | KFn::Root(_) => vec![Cond::Pos(a.clone())],
         KFn::Li => vec![
             Cond::Pos(a.clone()),
             Cond::Ne(rc(AE::Sub(a.clone(), rc(AE::One)))),
         ],
         KFn::Dilog => vec![Cond::Lt(a.clone(), rc(AE::One)), Cond::Ne(a.clone())],
         _ => vec![],
+    }
+}
+
+/// `0 < a` for every root `a ^ (1/q)` in `e`: a statement may mention
+/// `Real.rpow` only for a positive base (for `a < 0` it is neither the real
+/// root nor alkahest's principal power), so each becomes a hypothesis unless
+/// the sign checker derives it. Applied to every expression a certificate
+/// states, not only to the differentiated one.
+fn root_conds(e: &R, out: &mut Vec<Cond>) {
+    match &**e {
+        AE::Var(_) | AE::Zero | AE::One | AE::Lit(_) | AE::Pi => {}
+        AE::Add(a, b) | AE::Sub(a, b) | AE::Mul(a, b) | AE::Div(a, b) => {
+            root_conds(a, out);
+            root_conds(b, out);
+        }
+        AE::Neg(a) | AE::Inv(a) | AE::Pow(a, _) => root_conds(a, out),
+        AE::App(f, a) => {
+            root_conds(a, out);
+            if let KFn::Root(_) = f {
+                out.push(Cond::Pos(a.clone()));
+            }
+        }
     }
 }
 
@@ -2095,6 +2117,7 @@ pub fn emit_integration_kernel_cert(
     let proof = prove_identity(&deriv(&f_big, 0), &f_small)?;
     let mut needed = Vec::new();
     dconds(&f_big, &mut needed);
+    root_conds(&f_small, &mut needed);
     needed.extend(proof.conds());
     let hyps = hypotheses(&needed, names.len())?;
     let fr = frame(&names, &hyps, mode);
@@ -2184,6 +2207,10 @@ pub fn emit_ode_solution_kernel_cert(
     }
     let pe = prove_identity(&e_ae, &rc(AE::Zero))?;
     needed.extend(pe.conds());
+    for s in &s_ae {
+        root_conds(s, &mut needed);
+    }
+    root_conds(&e_ae, &mut needed);
     let hyps = hypotheses(&needed, names.len())?;
     let fr = frame(&names, &hyps, mode);
     let xn = &names[0];
@@ -2338,6 +2365,8 @@ pub fn emit_pde_kernel_cert(
     }
     let proof = prove_identity(&resid, &rc(AE::Zero))?;
     needed.extend(proof.conds());
+    root_conds(&u_ae, &mut needed);
+    root_conds(&op_ae, &mut needed);
     if needed.iter().any(|c| !implied(&[], c)) {
         return Err(WITHHELD_CONSTANT_SIGN);
     }
@@ -2775,6 +2804,33 @@ mod tests {
         .expect("mixed-root cert");
         assert!(r.contains(".rootPow (nat_lit 3) (nat_lit 2)"), "{r}");
         assert!(r.contains(".sqrtRoot (nat_lit 3)"), "{r}");
+    }
+
+    #[test]
+    fn every_stated_root_needs_a_positive_base() {
+        // a root in the integrand alone still gets `0 < base`
+        let e = rc(AE::Add(
+            rc(AE::Var(0)),
+            rc(AE::App(
+                KFn::Root(3),
+                rc(AE::Sub(rc(AE::Var(0)), rc(AE::One))),
+            )),
+        ));
+        let mut out = Vec::new();
+        root_conds(&e, &mut out);
+        assert_eq!(
+            out,
+            vec![Cond::Pos(rc(AE::Sub(rc(AE::Var(0)), rc(AE::One))))]
+        );
+        // Ei and Ci are used on x > 0 only
+        let ei = emit(|p, x| {
+            (
+                p.func("Ei", vec![x]),
+                p.mul(vec![p.func("exp", vec![x]), p.pow(x, p.integer(-1))]),
+            )
+        })
+        .expect("Ei cert");
+        assert!(ei.contains("(h1 : 0 < (x : ℝ))"), "{ei}");
     }
 
     #[test]

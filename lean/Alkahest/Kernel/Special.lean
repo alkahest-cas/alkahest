@@ -18,14 +18,15 @@ exactly these definitions:
 | `Shi x`      | `∫₀ˣ sinh t / t dt`                           | all `x` |
 | `Ci x`       | `γ + log x + ∫₀ˣ (cos t - 1) / t dt`          | `x > 0` |
 | `Chi x`      | `γ + log x + ∫₀ˣ (cosh t - 1) / t dt`         | `x > 0` |
-| `Ei x`       | `γ + log |x| + ∫₀ˣ (exp t - 1) / t dt`        | `x ≠ 0` |
+| `Ei x`       | `γ + log |x| + ∫₀ˣ (exp t - 1) / t dt`        | `x > 0` |
 | `li x`       | `Ei (log x)`                                  | `x > 0`, `x ≠ 1` |
 | `dilog x`    | `Li₂ x = -∫₀ˣ log (1 - t) / t dt`             | `x < 1` |
 | `fresnelS x` | `∫₀ˣ sin (π t² / 2) dt` (normalised)          | all `x` |
 | `fresnelC x` | `∫₀ˣ cos (π t² / 2) dt` (normalised)          | all `x` |
 
 `γ` is Mathlib's `Real.eulerMascheroniConstant`; `log` is `Real.log`, which
-is `log |x|` for negative `x`. Each integrand `(g t - g 0) / t` is Mathlib's
+is `log |x|` for negative `x`. The kernel's derivative rules use each function
+only on the domain in the last column, and certificates state it as hypotheses. Each integrand `(g t - g 0) / t` is Mathlib's
 `dslope g 0 t`, which fills the removable singularity at `t = 0` with `g' 0`
 (`Real.sinc = dslope sin 0` is the same construction), so every integrand is
 continuous and the integrals are ordinary interval integrals.
@@ -35,8 +36,9 @@ These are the standard functions of DLMF §7.2 (erf, erfc, Fresnel, with the
 Shi, Chi, Ei, li; DLMF 6.6.1–6.6.6 give the `γ + log` forms) and §25.12
 (`Li₂`, principal branch, real on `x ≤ 1`). `Ei` and `li` are real-valued on
 their whole real domain (`Ei` as the principal value for `x < 0`), which is
-where the `log |x|` form agrees with them; `Ci` and `Chi` are complex for
-`x < 0`, so the kernel only uses them on `x > 0`.
+where the `log |x|` form agrees with them, but the kernel uses `Ei` on `x > 0`
+only; `Ci` and `Chi` are complex for `x < 0`, so the kernel only uses them on
+`x > 0`.
 
 Rational powers `x ^ (1/q)` are Mathlib's `Real.rpow`; the kernel uses them
 for `x > 0` only (`Real.rpow` of a negative base is not the real root).

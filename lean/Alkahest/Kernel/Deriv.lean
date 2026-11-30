@@ -73,7 +73,7 @@ def fconds : Fn → AExpr → List Cond
   | .acos, a => [.lt (.neg .one) a, .lt a .one]
   | .Si, a => [.ne a]
   | .Shi, a => [.ne a]
-  | .Ei, a => [.ne a]
+  | .Ei, a => [.pos a]
   | .Ci, a => [.pos a]
   | .Chi, a => [.pos a]
   | .li, a => [.pos a, .ne (.sub a .one)]
@@ -145,7 +145,9 @@ theorem fn_hasDerivAt (ρ : List ℝ) (f : Fn) (a : AExpr) (h : ∀ c ∈ fconds
   | erfi => exact (erfi_hasDerivAt _).congr_deriv (by simp [dfn, AExpr.eval, Fn.eval])
   | Si => exact Si_hasDerivAt_of_ne (h (.ne a) (by simp [fconds]))
   | Shi => exact Shi_hasDerivAt_of_ne (h (.ne a) (by simp [fconds]))
-  | Ei => exact Ei_hasDerivAt (h (.ne a) (by simp [fconds]))
+  | Ei =>
+    have hp : 0 < a.eval ρ := h (.pos a) (by simp [fconds])
+    exact Ei_hasDerivAt hp.ne'
   | Ci =>
     have hp : 0 < a.eval ρ := h (.pos a) (by simp [fconds])
     exact Ci_hasDerivAt hp.ne'
