@@ -238,7 +238,33 @@ have both.
 
 ## Throughput
 
-THROUGHPUT_TABLE
+Measured with `benchmarks/fex/bench_vmc.py throughput` on a shared 32-core
+x86-64 machine (other jobs running; NumPy and the Rust evaluator, no GPU).
+*Walker moves* is all-particle Metropolis moves per second with 1 024 walkers
+(each move evaluates `v, ∇v, Δv` at the proposal). An *SR step* is one
+iteration of `vmc_optimize`: 512 walkers × 10 recorded configurations (2 moves
+apart) plus re-equilibration, local energies, `O`, the gradient and the SR
+solve. In parentheses: the same before this change, when `Evaluator.jets`
+at arbitrary points ran serially and tabulated every operator of the
+many-body leaves' table rather than the candidate's own.
+
+| System | `N` | walker moves / s | SR step |
+|---|---|---|---|
+| Calogero–Moser, 1D | 2 | 1.55 M (0.84 M) | 19 ms (32 ms) |
+| Calogero–Moser, 1D | 4 | 1.61 M (0.82 M) | 19 ms (44 ms) |
+| Calogero–Moser, 1D | 8 | 1.13 M (0.60 M) | 26 ms (69 ms) |
+| Calogero–Moser, 1D | 16 | 0.71 M (0.27 M) | 48 ms (129 ms) |
+| Calogero–Moser, 1D | 32 | 0.36 M (0.10 M) | 109 ms (339 ms) |
+| coupled oscillators, 3D | 2 | 1.44 M (0.91 M) | 19 ms (35 ms) |
+| coupled oscillators, 3D | 4 | 1.08 M (0.77 M) | 24 ms (46 ms) |
+| coupled oscillators, 3D | 8 | 0.90 M (0.53 M) | 30 ms (86 ms) |
+| coupled oscillators, 3D | 16 | 0.48 M (0.20 M) | 64 ms (162 ms) |
+| coupled oscillators, 3D | 32 | 0.25 M (0.05 M) | 134 ms (416 ms) |
+
+The cost per move grows like the number of pairs, `N(N−1)/2`, once `N` is
+large. Fermions go through `FixedFactor.from_slater_jastrow` and add the
+Slater–Jastrow evaluator's own cost per point (`O(N³)`). The torch evaluator
+is not used by the samplers.
 
 ## Credits
 
