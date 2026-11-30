@@ -360,7 +360,50 @@ fn fn_encl(f: super::KFn, i: &Iv) -> Option<Iv> {
             let c = iv_inv(&cos_encl(i))?;
             Some(iv_mul(&sin_encl(i), &c))
         }
-        KFn::Sinh | KFn::Cosh | KFn::Arsinh => None,
+        // Special functions: only on `[l, u] ⊆ [0, ∞)` (`fnEncl`'s integral bounds).
+        KFn::Erf | KFn::Erfc | KFn::Erfi if i.0 < 0 => None,
+        KFn::Erf | KFn::Erfc => {
+            let (sp_lo, sp_hi) = (
+                Rational::from((17724, 10000)),
+                Rational::from((17725, 10000)),
+            );
+            let sq = Rational::from(-Rational::from(&i.0 * &i.0));
+            let lo = Rational::from(&i.0 * 2u32) * exp_lo(&sq)? / sp_hi;
+            let hi = Rational::from(&i.1 * 2u32) / sp_lo;
+            Some(if f == KFn::Erf {
+                (lo, hi)
+            } else {
+                (1u32 - hi, 1u32 - lo)
+            })
+        }
+        KFn::Erfi => {
+            let (sp_lo, sp_hi) = (
+                Rational::from((17724, 10000)),
+                Rational::from((17725, 10000)),
+            );
+            let h = exp_hi(&Rational::from(&i.1 * &i.1))?;
+            Some((
+                Rational::from(&i.0 * 2u32) / sp_hi,
+                Rational::from(&i.1 * 2u32) * h / sp_lo,
+            ))
+        }
+        KFn::Root(_) if i.0 < 0 => None,
+        KFn::Root(_) => Some((
+            if i.0 >= 1 { q(1) } else { i.0.clone() },
+            if i.1 <= 1 { q(1) } else { i.1.clone() },
+        )),
+        KFn::Sinh
+        | KFn::Cosh
+        | KFn::Arsinh
+        | KFn::Si
+        | KFn::Ci
+        | KFn::Shi
+        | KFn::Chi
+        | KFn::FresnelS
+        | KFn::FresnelC
+        | KFn::Ei
+        | KFn::Li
+        | KFn::Dilog => None,
     }
 }
 
@@ -734,6 +777,24 @@ mod tests {
         let e = super::super::rc(AE::App(super::super::KFn::Exp, x.clone()));
         let em1 = super::super::rc(AE::Sub(e, super::super::rc(AE::One)));
         assert!(cond_on(&q(1, 10), &q(3, 1), &Cond::Pos(em1)));
+    }
+
+    #[test]
+    fn special_function_enclosures_on_nonnegative_intervals() {
+        use super::super::{rc, KFn};
+        let x = rc(AE::Var(0));
+        let erf = rc(AE::App(KFn::Erf, x.clone()));
+        // erf x > 0 on [1/2, 2] (from 2/√π · l · e^{-l²}); no enclosure across 0.
+        assert!(cond_on(&q(1, 2), &q(2, 1), &Cond::Pos(erf.clone())));
+        assert!(!cond_on(&q(-1, 1), &q(1, 1), &Cond::Ne(erf)));
+        // x^(1/3) - 1/2 > 0 on [1, 4] (`root` lies between `min t 1` and `max t 1`).
+        let root = rc(AE::App(KFn::Root(3), x));
+        let half = rc(AE::Div(rc(AE::One), rc(AE::Lit(Integer::from(2)))));
+        assert!(cond_on(
+            &q(1, 1),
+            &q(4, 1),
+            &Cond::Pos(rc(AE::Sub(root, half)))
+        ));
     }
 
     #[test]

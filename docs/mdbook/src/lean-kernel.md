@@ -162,8 +162,9 @@ A definite-integral certificate adds the subdivision `pts` to that list of
 untrusted data, and the trusted Mathlib definitions grow by `intervalIntegral`
 (the `∫ x in a..b` of the statement). `defint_sound` itself is proved from
 Mathlib's `intervalIntegral.integral_eq_sub_of_hasDerivAt`, and the interval
-decider's enclosures from Mathlib's bounds on `exp`, `log`, `√`, `sin`, `cos`
-and `π` (`Real.add_one_le_exp`, `Real.mul_le_sin`, `Real.pi_gt_d6`, …).
+decider's enclosures from Mathlib's bounds on `exp`, `log`, `√`, `sin`, `cos`,
+`rpow` and `π` (`Real.add_one_le_exp`, `Real.mul_le_sin`, `Real.pi_gt_d6`, …)
+and from the defining integrals of `erf` and `erfi` in `Alkahest.Kernel.Special`.
 
 The opt-in `kernel_native` mode (below) closes the same certificate with
 `native_decide`, which adds Lean's compiler and `Lean.ofReduceBool` to that
@@ -312,14 +313,19 @@ proved bounds for the elementary functions. `exp` uses `(1 + t/n)ⁿ ≤ eᵗ �
 `√` uses Newton steps (AM–GM) and `π ∈ [3.141592, 3.141593]`. `sin` and `cos`
 use Jordan's inequality on `[0, π/2]`, the reflections `sin (π − t)` and
 `cos (π − t)`, and `1 − t²/2 ≤ cos t` around `0`, `π/2` and `π`; `atan`, `asin`,
-`acos` and `tanh` get their ranges. All of it is `ℚ` arithmetic, which
+`acos` and `tanh` get their ranges. On intervals in `[0, ∞)`, `erf`, `erfc` and
+`erfi` are bounded through their defining integrals and monotonicity
+(`2l·e^{-l²}/√π ≤ erf t ≤ 2u/√π`, with `√π ∈ [1.7724, 1.7725]`), and the
+rational-power atom `t^(1/q)` lies between `min t 1` and `max t 1`. The other
+special functions (`Si`, `Ci`, `Ei`, `li`, `Li₂`, Fresnel, …) have no enclosure,
+so a condition that contains one is refused. All of it is `ℚ` arithmetic, which
 `decide +kernel` evaluates. When `X` is empty (no condition depends on `x`),
 nothing about the interval is needed, so symbolic endpoints work too:
 `∫₀ʸ cos x dx = sin y − sin 0`.
 
 ```lean
 theorem alkahest_definite_integral :
-    ∫ x in ((1 : ℝ))..((2 : ℝ)), ((x : ℝ))⁻¹ = Real.log ((2 : ℝ)) - Real.log ((1 : ℝ)) :=
+    ∫ x in ((1 : ℝ))..((2 : ℝ)), ((x : ℝ))⁻¹ = Real.log |(2 : ℝ)| - Real.log |(1 : ℝ)| :=
   defint_sound (P := [])
     (X := [(.ne (.var (nat_lit 0)))])
     …
@@ -342,8 +348,9 @@ What the kernel refuses, with the reason in `certificate_status["kernel_detail"]
   includes integrable endpoint singularities such as `∫₀¹ √x`, because `F` must
   be differentiable on the closed interval;
 * a condition that holds but that the enclosures cannot prove within the budget
-  (`tan` arguments, `sinh`/`cosh`/`arsinh` inside a condition, `cos x ≠ 0` far
-  from `0`): `withheld_interval_undecided`;
+  (`sinh`/`cosh`/`arsinh` or a special function other than `erf`/`erfc`/`erfi`
+  inside a condition, `erf` of an argument that can be negative, `cos x ≠ 0`
+  outside `[-π, π]`): `withheld_interval_undecided`;
 * a condition that mixes `x` with a parameter, or a symbolic endpoint while some
   condition depends on `x`: `withheld_interval_parametric`.
 

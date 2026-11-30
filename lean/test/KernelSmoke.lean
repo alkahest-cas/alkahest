@@ -118,3 +118,10 @@ example : condOn 0 (785398 / 1000000) (.ne (.app .cos (.var 0))) = true := by de
 -- `sin x` on [1, 3]: positive (Jordan's inequality on [1, π/2], `sin (π - t)` beyond).
 example : piecesOk [.pos (.app .sin (.var 0))] 1 [(3, 2), (2, 1), (3, 1)] = true := by
   decide +kernel
+
+-- Special functions on nonnegative intervals: `erf` from its integral, roots between `min t 1` and `max t 1`.
+example : condOn (1 / 2) 2 (.pos (.app .erf (.var 0))) = true := by decide +kernel
+example : condOn 1 4 (.pos (.sub (.app (.root 2) (.var 0)) (.div .one (.lit 2)))) = true := by
+  decide +kernel
+-- … and no enclosure on an interval reaching below 0.
+example : condOn (-1) 1 (.ne (.app .erf (.var 0))) = false := by decide +kernel

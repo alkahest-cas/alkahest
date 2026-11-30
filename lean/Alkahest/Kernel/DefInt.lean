@@ -171,6 +171,14 @@ def cosEncl (I : Ival) : Ival :=
       (min (if ph / 2 ≤ I.1 ∧ I.2 ≤ pl then 1 - 2 * I.1 / ph else 1)
         (if -pl ≤ I.1 ∧ I.2 ≤ -(ph / 2) then 1 + 2 * I.2 / ph else 1)))
 
+/-- `√π ∈ [1.7724, 1.7725]`. -/
+def sqrtPiLo : ℚ := 17724 / 10000
+
+def sqrtPiHi : ℚ := 17725 / 10000
+
+/-- `t ^ (1/q)` on `[l, u] ⊆ [0, ∞)`: between `min t 1` and `max t 1`. -/
+def rootEncl (I : Ival) : Ival := (if 1 ≤ I.1 then 1 else I.1, if I.2 ≤ 1 then 1 else I.2)
+
 /-- One Newton step for `√t` from `c`; an upper bound for every `c > 0` (AM–GM). -/
 def newton (t c : ℚ) : ℚ := (t / c + c) / 2
 
@@ -197,6 +205,18 @@ def fnEncl : Fn → Ival → Option Ival
   | .atan, _ => some (-2, 2)
   | .asin, _ => some (-2, 2)
   | .acos, _ => some (0, 4)
+  -- Special functions on `[l, u] ⊆ [0, ∞)`, from their defining integrals and
+  -- monotonicity; any other interval (and `Si`, `Ci`, `Ei`, …) has no enclosure.
+  | .erf, I =>
+    if 0 ≤ I.1 then some (2 * I.1 * expLo (-(I.1 * I.1)) / sqrtPiHi, 2 * I.2 / sqrtPiLo)
+    else none
+  | .erfc, I =>
+    if 0 ≤ I.1 then some (1 - 2 * I.2 / sqrtPiLo, 1 - 2 * I.1 * expLo (-(I.1 * I.1)) / sqrtPiHi)
+    else none
+  | .erfi, I =>
+    if 0 ≤ I.1 then (expHi (I.2 * I.2)).map fun h => (2 * I.1 / sqrtPiHi, 2 * I.2 * h / sqrtPiLo)
+    else none
+  | .root _, I => if 0 ≤ I.1 then some (rootEncl I) else none
   | _, _ => none
 
 /-- A rational enclosure of `e.eval (x :: ps)` for all `x ∈ [lo, hi]`; `none` when
@@ -606,6 +626,169 @@ theorem cosEncl_mem {I : Ival} {t : ℝ} (ht : I.Mem t) : (cosEncl I).Mem (Real.
         rw [e] at this; exact this
       · push_cast; exact Real.cos_le_one t
 
+theorem sqrtPi_bounds : ((sqrtPiLo : ℚ) : ℝ) ≤ √Real.pi ∧ √Real.pi ≤ ((sqrtPiHi : ℚ) : ℝ) := by
+  obtain ⟨p1, p2⟩ := pi_bounds
+  have e1 : ((sqrtPiLo : ℚ) : ℝ) = √(((sqrtPiLo : ℚ) : ℝ) ^ 2) :=
+    (Real.sqrt_sq (by norm_num [sqrtPiLo])).symm
+  have e2 : ((sqrtPiHi : ℚ) : ℝ) = √(((sqrtPiHi : ℚ) : ℝ) ^ 2) :=
+    (Real.sqrt_sq (by norm_num [sqrtPiHi])).symm
+  constructor
+  · rw [e1]; apply Real.sqrt_le_sqrt
+    have : ((sqrtPiLo : ℚ) : ℝ) ^ 2 ≤ ((piEncl.1 : ℚ) : ℝ) := by
+      norm_num [sqrtPiLo, piEncl]
+    linarith
+  · rw [e2]; apply Real.sqrt_le_sqrt
+    have : ((piEncl.2 : ℚ) : ℝ) ≤ ((sqrtPiHi : ℚ) : ℝ) ^ 2 := by
+      norm_num [sqrtPiHi, piEncl]
+    linarith
+
+/-- `a·c ≤ ∫₀ᵃ f ≤ a·d` when `c ≤ f ≤ d` on `[0, a]`. -/
+theorem integral_bounds {f : ℝ → ℝ} (hf : Continuous f) {a c d : ℝ} (ha : 0 ≤ a)
+    (h : ∀ s ∈ Set.Icc 0 a, c ≤ f s ∧ f s ≤ d) :
+    a * c ≤ ∫ s in (0 : ℝ)..a, f s ∧ ∫ s in (0 : ℝ)..a, f s ≤ a * d := by
+  have hi : IntervalIntegrable f MeasureTheory.volume 0 a := hf.intervalIntegrable _ _
+  have l := intervalIntegral.integral_mono_on ha intervalIntegrable_const hi
+    (fun s hs => (h s hs).1)
+  have r := intervalIntegral.integral_mono_on ha hi intervalIntegrable_const
+    (fun s hs => (h s hs).2)
+  simp only [intervalIntegral.integral_const, sub_zero, smul_eq_mul] at l r
+  exact ⟨l, r⟩
+
+theorem erf_mono : Monotone Alkahest.Kernel.erf :=
+  monotone_of_deriv_nonneg (fun x => (erf_hasDerivAt x).differentiableAt)
+    (fun x => by rw [(erf_hasDerivAt x).deriv]; positivity)
+
+theorem erfi_mono : Monotone Alkahest.Kernel.erfi :=
+  monotone_of_deriv_nonneg (fun x => (erfi_hasDerivAt x).differentiableAt)
+    (fun x => by rw [(erfi_hasDerivAt x).deriv]; positivity)
+
+theorem erf_mem {I : Ival} {t : ℝ} (h0 : 0 ≤ I.1) (h1 : (I.1 : ℝ) ≤ t) (h2 : t ≤ I.2) :
+    Ival.Mem (2 * I.1 * expLo (-(I.1 * I.1)) / sqrtPiHi, 2 * I.2 / sqrtPiLo)
+      (Fn.eval .erf t) := by
+  obtain ⟨s1, s2⟩ := sqrtPi_bounds
+  have hs0 : (0 : ℝ) < √Real.pi := Real.sqrt_pos.2 Real.pi_pos
+  have h0' : (0 : ℝ) ≤ I.1 := by exact_mod_cast h0
+  have hu : (0 : ℝ) ≤ I.2 := h0'.trans (h1.trans h2)
+  have hlo : (0 : ℝ) < ((sqrtPiLo : ℚ) : ℝ) := by norm_num [sqrtPiLo]
+  simp only [Fn.eval, Ival.Mem]
+  constructor
+  · -- erf l ≥ 2/√π · l · exp(-l²)
+    have hb := (integral_bounds (f := fun s => Real.exp (-s ^ 2)) (by fun_prop) h0'
+      (c := Real.exp (-(I.1 : ℝ) ^ 2)) (d := 1) (fun s hs => ⟨Real.exp_le_exp.2 (by
+        have := hs.1; have := hs.2; nlinarith), Real.exp_le_one_iff.2 (by nlinarith)⟩)).1
+    have hel := expLo_le (-(I.1 * I.1))
+    push_cast at hel
+    have hel' : ((expLo (-(I.1 * I.1)) : ℚ) : ℝ) ≤ Real.exp (-(I.1 : ℝ) ^ 2) := by
+      simpa [sq] using hel
+    have hmono := erf_mono h1
+    unfold Alkahest.Kernel.erf at hmono
+    have hE0 : (0 : ℝ) ≤ Real.exp (-(I.1 : ℝ) ^ 2) := (Real.exp_pos _).le
+    by_cases hneg : ((expLo (-(I.1 * I.1)) : ℚ) : ℝ) < 0
+    · -- the bound is negative while erf t ≥ 0
+      have hint0 : 0 ≤ ∫ s in (0 : ℝ)..I.1, Real.exp (-s ^ 2) := by nlinarith
+      push_cast
+      have hl : 2 * (I.1 : ℝ) * ((expLo (-(I.1 * I.1)) : ℚ) : ℝ) / ((sqrtPiHi : ℚ) : ℝ) ≤ 0 :=
+        div_nonpos_of_nonpos_of_nonneg (by nlinarith) (by norm_num [sqrtPiHi])
+      refine hl.trans (le_trans ?_ hmono)
+      positivity
+    · replace hneg := not_lt.1 hneg
+      push_cast
+      calc 2 * (I.1 : ℝ) * ((expLo (-(I.1 * I.1)) : ℚ) : ℝ) / ((sqrtPiHi : ℚ) : ℝ)
+          ≤ 2 * (I.1 : ℝ) * ((expLo (-(I.1 * I.1)) : ℚ) : ℝ) / √Real.pi :=
+            div_le_div_of_nonneg_left (by positivity) hs0 s2
+        _ ≤ 2 * ((I.1 : ℝ) * Real.exp (-(I.1 : ℝ) ^ 2)) / √Real.pi :=
+            div_le_div_of_nonneg_right (by nlinarith) hs0.le
+        _ = 2 / √Real.pi * ((I.1 : ℝ) * Real.exp (-(I.1 : ℝ) ^ 2)) := by ring
+        _ ≤ 2 / √Real.pi * ∫ s in (0 : ℝ)..I.1, Real.exp (-s ^ 2) := by gcongr
+        _ ≤ _ := hmono
+  · have hb := (integral_bounds (f := fun s => Real.exp (-s ^ 2)) (by fun_prop) hu
+      (c := 0) (d := 1) (fun s _ => ⟨(Real.exp_pos _).le,
+        Real.exp_le_one_iff.2 (by nlinarith)⟩)).2
+    have hmono := erf_mono h2
+    unfold Alkahest.Kernel.erf at hmono
+    push_cast
+    calc _ ≤ 2 / √Real.pi * ∫ s in (0 : ℝ)..I.2, Real.exp (-s ^ 2) := hmono
+      _ ≤ 2 / √Real.pi * ((I.2 : ℝ) * 1) := by gcongr
+      _ = 2 * (I.2 : ℝ) / √Real.pi := by ring
+      _ ≤ 2 * (I.2 : ℝ) / ((sqrtPiLo : ℚ) : ℝ) :=
+          div_le_div_of_nonneg_left (by positivity) hlo s1
+
+theorem erfi_mem {I : Ival} {t : ℝ} {h : ℚ} (h0 : 0 ≤ I.1) (hh : expHi (I.2 * I.2) = some h)
+    (h1 : (I.1 : ℝ) ≤ t) (h2 : t ≤ I.2) :
+    Ival.Mem (2 * I.1 / sqrtPiHi, 2 * I.2 * h / sqrtPiLo) (Fn.eval .erfi t) := by
+  obtain ⟨s1, s2⟩ := sqrtPi_bounds
+  have hs0 : (0 : ℝ) < √Real.pi := Real.sqrt_pos.2 Real.pi_pos
+  have h0' : (0 : ℝ) ≤ I.1 := by exact_mod_cast h0
+  have hu : (0 : ℝ) ≤ I.2 := h0'.trans (h1.trans h2)
+  have hlo : (0 : ℝ) < ((sqrtPiLo : ℚ) : ℝ) := by norm_num [sqrtPiLo]
+  simp only [Fn.eval, Ival.Mem]
+  constructor
+  · have hb := (integral_bounds (f := fun s => Real.exp (s ^ 2)) (by fun_prop) h0'
+      (c := 1) (d := Real.exp ((I.1 : ℝ) ^ 2)) (fun s hs => ⟨Real.one_le_exp (by positivity),
+        Real.exp_le_exp.2 (by have := hs.1; have := hs.2; nlinarith)⟩)).1
+    have hmono := erfi_mono h1
+    unfold Alkahest.Kernel.erfi at hmono
+    push_cast
+    calc 2 * (I.1 : ℝ) / ((sqrtPiHi : ℚ) : ℝ) ≤ 2 * (I.1 : ℝ) / √Real.pi :=
+          div_le_div_of_nonneg_left (by positivity) hs0 s2
+      _ = 2 / √Real.pi * ((I.1 : ℝ) * 1) := by ring
+      _ ≤ 2 / √Real.pi * ∫ s in (0 : ℝ)..I.1, Real.exp (s ^ 2) := by gcongr
+      _ ≤ _ := hmono
+  · have hE := le_expHi hh
+    push_cast at hE
+    have hE' : Real.exp ((I.2 : ℝ) ^ 2) ≤ (h : ℝ) := by simpa [sq] using hE
+    have hb := (integral_bounds (f := fun s => Real.exp (s ^ 2)) (by fun_prop) hu
+      (c := 0) (d := Real.exp ((I.2 : ℝ) ^ 2)) (fun s hs => ⟨(Real.exp_pos _).le,
+        Real.exp_le_exp.2 (by have := hs.1; have := hs.2; nlinarith)⟩)).2
+    have hmono := erfi_mono h2
+    unfold Alkahest.Kernel.erfi at hmono
+    have hh0 : (0 : ℝ) ≤ (h : ℝ) := (Real.exp_pos _).le.trans hE'
+    push_cast
+    calc _ ≤ 2 / √Real.pi * ∫ s in (0 : ℝ)..I.2, Real.exp (s ^ 2) := hmono
+      _ ≤ 2 / √Real.pi * ((I.2 : ℝ) * Real.exp ((I.2 : ℝ) ^ 2)) := by gcongr
+      _ ≤ 2 / √Real.pi * ((I.2 : ℝ) * (h : ℝ)) := by gcongr
+      _ = 2 * (I.2 : ℝ) * (h : ℝ) / √Real.pi := by ring
+      _ ≤ 2 * (I.2 : ℝ) * (h : ℝ) / ((sqrtPiLo : ℚ) : ℝ) :=
+          div_le_div_of_nonneg_left (by positivity) hlo s1
+
+/-- `min t 1 ≤ t ^ e ≤ max t 1` for `t ≥ 0`, `e ∈ [0, 1]`. -/
+theorem rpow_between {t e : ℝ} (ht : 0 ≤ t) (he0 : 0 ≤ e) (he1 : e ≤ 1) :
+    min t 1 ≤ t ^ e ∧ t ^ e ≤ max t 1 := by
+  rcases eq_or_lt_of_le ht with rfl | ht'
+  · rcases eq_or_lt_of_le he0 with rfl | he
+    · simp
+    · simp [Real.zero_rpow he.ne']
+  · rcases le_total t 1 with h | h
+    · have a : t ≤ t ^ e := by
+        simpa using Real.rpow_le_rpow_of_exponent_ge ht' h he1
+      have b : t ^ e ≤ 1 := Real.rpow_le_one ht'.le h he0
+      exact ⟨(min_le_left _ _).trans a, b.trans (le_max_right _ _)⟩
+    · have a : 1 ≤ t ^ e := Real.one_le_rpow h he0
+      have b : t ^ e ≤ t := by simpa using Real.rpow_le_rpow_of_exponent_le h he1
+      exact ⟨(min_le_right _ _).trans a, b.trans (le_max_left _ _)⟩
+
+theorem root_mem (q : Nat) {I : Ival} {t : ℝ} (h0 : 0 ≤ I.1) (h1 : (I.1 : ℝ) ≤ t)
+    (h2 : t ≤ I.2) :
+    (rootEncl I).Mem (Fn.eval (.root q) t) := by
+  have h0' : (0 : ℝ) ≤ I.1 := by exact_mod_cast h0
+  have ht : 0 ≤ t := h0'.trans h1
+  have he0 : (0 : ℝ) ≤ 1 / (q : ℝ) := by positivity
+  have he1 : 1 / (q : ℝ) ≤ 1 := by
+    rcases Nat.eq_zero_or_pos q with rfl | hq
+    · simp
+    · rw [div_le_one (by exact_mod_cast hq)]; exact_mod_cast hq
+  obtain ⟨a, b⟩ := rpow_between ht he0 he1
+  simp only [Fn.eval, Ival.Mem, rootEncl]
+  constructor
+  · split_ifs with h
+    · have h' : (1 : ℝ) ≤ I.1 := by exact_mod_cast h
+      push_cast; exact le_trans (le_min (h'.trans h1) le_rfl) a
+    · exact le_trans (le_min h1 (by exact_mod_cast (not_le.1 h).le)) a
+  · split_ifs with h
+    · push_cast
+      exact b.trans (max_le (h2.trans (by exact_mod_cast h)) le_rfl)
+    · exact b.trans (max_le h2 (by exact_mod_cast (not_le.1 h).le))
+
 theorem fnEncl_sound {f : Fn} {I J : Ival} {t : ℝ} (h : fnEncl f I = some J) (ht : I.Mem t) :
     J.Mem (f.eval t) := by
   obtain ⟨h1, h2⟩ := ht
@@ -679,9 +862,31 @@ theorem fnEncl_sound {f : Fn} {I J : Ival} {t : ℝ} (h : fnEncl f I = some J) (
     obtain ⟨K, hK, rfl⟩ := h
     simp only [Fn.eval, Real.tan_eq_sin_div_cos, div_eq_mul_inv]
     exact Ival.mem_mul (sinEncl_mem ⟨h1, h2⟩) (Ival.mem_inv hK (cosEncl_mem ⟨h1, h2⟩))
-  | sinh => simp [fnEncl] at h
-  | cosh => simp [fnEncl] at h
-  | arsinh => simp [fnEncl] at h
+  | erf =>
+    simp only [fnEncl] at h
+    split_ifs at h with h0
+    simp only [Option.some.injEq] at h; subst h
+    exact erf_mem h0 h1 h2
+  | erfc =>
+    simp only [fnEncl] at h
+    split_ifs at h with h0
+    simp only [Option.some.injEq] at h; subst h
+    obtain ⟨e1, e2⟩ := erf_mem h0 h1 h2
+    simp only [Fn.eval, Alkahest.Kernel.erfc] at e1 e2 ⊢
+    constructor <;> push_cast at e1 e2 ⊢ <;> linarith
+  | erfi =>
+    simp only [fnEncl] at h
+    split_ifs at h with h0
+    simp only [Option.map_eq_some_iff] at h
+    obtain ⟨hh, hhh, rfl⟩ := h
+    exact erfi_mem h0 hhh h1 h2
+  | root q =>
+    simp only [fnEncl] at h
+    split_ifs at h with h0
+    simp only [Option.some.injEq] at h; subst h
+    exact root_mem q h0 h1 h2
+  | sinh | cosh | arsinh | Si | Ci | Shi | Chi | fresnelS | fresnelC | Ei | li | dilog =>
+    simp only [fnEncl, reduceCtorEq] at h
 
 theorem encl_sound {lo hi : ℚ} {ps : List ℝ} {x : ℝ} (hx1 : (lo : ℝ) ≤ x) (hx2 : x ≤ (hi : ℝ)) :
     ∀ {e : AExpr} {I : Ival}, encl lo hi e = some I → I.Mem (e.eval (x :: ps))
