@@ -202,8 +202,12 @@ def isRealOp (e : Expr) (n : Name) (arity : Nat) : Bool :=
 partial def reify (e : Expr) : ReifyM AExpr := do
   let e ← instantiateMVars e
   if e.isConstOf ``Real.pi then return .pi
-  if isRealOp e ``OfNat.ofNat 3 || isRealOp e ``Nat.cast 3 then
+  if isRealOp e ``OfNat.ofNat 3 then
     if let some n := natLit? e then return AExpr.ofNat n
+  -- `((n : ℕ) : ℝ)` is `.lit n` only for `n ≥ 2` (`.zero` / `.one` evaluate to `0` / `1`)
+  if isRealOp e ``Nat.cast 3 then
+    if let some n := natLit? e then
+      if 2 ≤ n then return .lit n
   if isRealOp e ``HAdd.hAdd 6 then return .add (← reify (e.getArg! 4)) (← reify (e.getArg! 5))
   if isRealOp e ``HSub.hSub 6 then return .sub (← reify (e.getArg! 4)) (← reify (e.getArg! 5))
   if isRealOp e ``HMul.hMul 6 then return .mul (← reify (e.getArg! 4)) (← reify (e.getArg! 5))
@@ -222,7 +226,7 @@ partial def reify (e : Expr) : ReifyM AExpr := do
 
 /-- Is `e` the real literal `0`? -/
 def isZeroLit (e : Expr) : Bool :=
-  (isRealOp e ``OfNat.ofNat 3 || isRealOp e ``Nat.cast 3) && natLit? e == some 0
+  isRealOp e ``OfNat.ofNat 3 && natLit? e == some 0
 
 /-- Side conditions stated by a hypothesis of type `t` with proof `pf` (conjunctions split). -/
 partial def reifyCond (t pf : Expr) : ReifyM (List (Cond × Expr)) := do

@@ -43,6 +43,7 @@
 - [Lean certificates](./lean-certs.md)
   - [Certificate coverage](./certificate-coverage.md)
   - [The reflective certificate kernel](./lean-kernel.md)
+  - [The `alkahest_check` tactic](./lean-tactic.md)
 - [Error handling](./errors.md)
 - [Autoresearch / agent loops](./search-plumbing.md)
   - [Budgets, cancellation, and determinism](./budgets.md)

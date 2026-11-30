@@ -100,9 +100,7 @@ fn max_var(e: &R) -> Option<u32> {
     match &**e {
         AE::Var(i) => Some(*i),
         AE::Zero | AE::One | AE::Lit(_) | AE::Pi => None,
-        AE::Add(a, b) | AE::Sub(a, b) | AE::Mul(a, b) | AE::Div(a, b) => {
-            max_var(a).max(max_var(b))
-        }
+        AE::Add(a, b) | AE::Sub(a, b) | AE::Mul(a, b) | AE::Div(a, b) => max_var(a).max(max_var(b)),
         AE::Neg(a) | AE::Inv(a) | AE::Pow(a, _) | AE::App(_, a) => max_var(a),
     }
 }
@@ -371,9 +369,15 @@ mod tests {
         let a = parse_aexpr("(.add (.var 0) (.lit 2))").unwrap();
         let b = parse_aexpr("(.add (.var (nat_lit 0)) (.lit (nat_lit 2)))").unwrap();
         assert_eq!(a, b);
-        assert_eq!(a.data_string(), "(.add (.var (nat_lit 0)) (.lit (nat_lit 2)))");
+        assert_eq!(
+            a.data_string(),
+            "(.add (.var (nat_lit 0)) (.lit (nat_lit 2)))"
+        );
         let c = parse_aexpr("(.app .arsinh (.app .logabs (.var 1)))").unwrap();
-        assert_eq!(c.data_string(), "(.app .arsinh (.app .logabs (.var (nat_lit 1))))");
+        assert_eq!(
+            c.data_string(),
+            "(.app .arsinh (.app .logabs (.var (nat_lit 1))))"
+        );
     }
 
     #[test]
@@ -430,8 +434,8 @@ mod tests {
     #[test]
     fn derivative_goals_use_the_checkers_derivative() {
         // d/dx log x = x⁻¹ needs x ≠ 0 (a domain condition of F).
-        let w = kernel_witness("deriv", &[], "(.app .log (.var 0))", "(.inv (.var 0))", &[])
-            .unwrap();
+        let w =
+            kernel_witness("deriv", &[], "(.app .log (.var 0))", "(.inv (.var 0))", &[]).unwrap();
         assert_eq!(w.missing, vec!["(v0 : ℝ) ≠ 0".to_string()]);
         // d/dx tan x = 1 + tan² x: tan = sin/cos and sin² + cos² = 1.
         let w = kernel_witness(
@@ -455,7 +459,13 @@ mod tests {
             &names(&["x"]),
         );
         assert!(r.is_err());
-        let r = kernel_witness("deriv", &[], "(.app .sin (.var 0))", "(.app .sin (.var 0))", &[]);
+        let r = kernel_witness(
+            "deriv",
+            &[],
+            "(.app .sin (.var 0))",
+            "(.app .sin (.var 0))",
+            &[],
+        );
         assert!(r.is_err());
         assert_eq!(
             kernel_witness("limit", &[], ".one", ".one", &[]),
