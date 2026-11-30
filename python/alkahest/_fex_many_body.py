@@ -452,6 +452,12 @@ def finalize_many_body(
         "loss_initial": loss0,
         "params": [str(exact[k]) if k in exact else float(th[k]) for k in range(len(th))],
         "leaves": leaves,
+        "e": e,
+        "shape": tpl.shape,
+        "unary": list(tpl.unary),
+        "binary": list(tpl.binary),
+        "particles": tpl.particles,
+        "params_exact": [exact.get(k) for k in range(len(th))],
         "verification": {"status": "not_attempted"},
         "log": log,
     }
