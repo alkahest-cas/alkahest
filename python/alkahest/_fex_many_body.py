@@ -288,6 +288,11 @@ def _snap(value: float, max_den: int, rel_tol: float) -> Any:
 
     if value == 0.0:
         return Const.rational(0)
+    from fractions import Fraction
+
+    q = Fraction(value).limit_denominator(max_den)
+    if abs(float(q) - value) <= 1e-3 * rel_tol * max(1.0, abs(value)):
+        return Const.rational(q)
     ex = _exact_float(value)
     if ex is not None:
         return ex
@@ -422,9 +427,6 @@ def finalize_many_body(
     all_exact = len(exact) == len(th)
     loss = float(ev.loss(e, th))
     en = many_body_energy(ev, e, th)
-    # The energy is a sample mean (exact to rounding for an eigenfunction):
-    # snap it at a tighter tolerance; the exact residual check decides it.
-    e_exact = _snap(en["energy"], max_den, snap_tol * 1e-3) if math.isfinite(en["energy"]) else None
     jet = problem.jet
     pool = jet.pool
     x = list(jet.x)
@@ -441,9 +443,9 @@ def finalize_many_body(
             w = exact.get(offs[s])
             leaves.append((s, kd, tpl.unary[e[s]], str(w) if w is not None else float(th[offs[s]])))
     out: dict[str, Any] = {
-        "exact": bool(all_exact and e_exact is not None),
+        "exact": bool(all_exact),
         "expr": expr,
-        "energy": e_exact.to_expr(pool) if e_exact is not None else None,
+        "energy": None,
         "energy_float": en["energy"],
         "energy_std": en["std"],
         "loss": loss,
@@ -454,7 +456,16 @@ def finalize_many_body(
         "log": log,
     }
     if verify and out["exact"]:
-        out["verification"] = verify_log_form(expr, problem, out["energy"], verify_max_terms)
+        # The energy is not snapped from the sample mean: the exact check
+        # reduces −½(Δv + |∇v|²) + V to a constant, and that constant is E.
+        ver = verify_log_form(expr, problem, None, verify_max_terms)
+        out["verification"] = ver
+        out["energy"] = ver.get("energy")
+        if out["energy"] is not None:
+            ev_e = float(_ak.eval_expr(out["energy"], {}))
+            if not math.isclose(ev_e, en["energy"], rel_tol=1e-8, abs_tol=1e-8):
+                log.append(f"exact energy {ev_e} differs from the sample mean {en['energy']}")
+    out["exact"] = bool(out["exact"] and out["energy"] is not None)
     out["seconds"] = time.perf_counter() - t0
     return out
 
@@ -505,47 +516,197 @@ def log_form_residual(v: Any, problem: Any, energy: Any) -> Any:
     return -(lap + g2) / 2 + exact_expr(mb["potential"], problem.jet.pool) - energy
 
 
-def verify_log_form(v: Any, problem: Any, energy: Any, max_terms: int = 20000) -> dict:
+def _flat_terms(e: Any) -> list[Any]:
+    """The summands of ``e``: nested sums flattened, and a numeric factor
+    times a sum distributed over it (``2·(a + b)`` → ``2a, 2b``)."""
+    from ._fex_expr import _children, _number_value
+
+    if not _is_expr(e):
+        return [e]
+    kind = e.node()[0]
+    if kind == "add":
+        out: list[Any] = []
+        for c in _children(e):
+            out.extend(_flat_terms(c))
+        return out
+    if kind == "mul":
+        kids = _children(e)
+        nums = [c for c in kids if _number_value(c) is not None]
+        rest = [c for c in kids if _number_value(c) is None]
+        if len(rest) == 1 and rest[0].node()[0] == "add":
+            coef = nums[0] if nums else None
+            for c in nums[1:]:
+                coef = coef * c
+            inner = _flat_terms(rest[0])
+            return inner if coef is None else [coef * t for t in inner]
+    return [e]
+
+
+def _support(e: Any) -> frozenset:
+    from ._fex_expr import _symbols_in
+
+    return frozenset(_symbols_in(e)) if _is_expr(e) else frozenset()
+
+
+def _grouped_zero(
+    terms: list[Any], pool: Any, want_constant: bool = False
+) -> tuple[Any, list[str]]:
+    """Decide ``Σ terms ≡ 0`` by grouping the summands by the coordinates
+    they involve, simplifying each group exactly, regrouping by the support
+    of the simplified results until nothing changes, and summing the
+    constant groups. ``True`` only when every group simplifies to a number
+    and the numbers add up to 0 (each step is an exact rewrite; nothing is
+    sampled). ``False`` when every group is a number but the sum is not 0.
+    ``None`` otherwise (a group the simplifier could not reduce)."""
+    from ._fex_expr import _number_value
+
+    groups: dict[frozenset, list[Any]] = {}
+    for t in terms:
+        groups.setdefault(_support(t), []).append(t)
+    for _round in range(8):
+        new: dict[frozenset, list[Any]] = {}
+        changed = False
+        for key, ts in groups.items():
+            s = ts[0]
+            for t in ts[1:]:
+                s = s + t
+            r = _simp(s)
+            k2 = _support(r)
+            changed |= k2 != key or len(ts) > 1
+            new.setdefault(k2, []).append(r)
+        groups = new
+        if not changed:
+            break
+    leftovers = [k for k in groups if k]
+    const = pool.integer(0)
+    for t in groups.get(frozenset(), []):
+        const = const + t
+    cv = _number_value(_simp(const))
+    notes = [f"{len(leftovers)} non-constant groups left"] if leftovers else []
+    if leftovers:
+        return None, notes
+    if want_constant:
+        c = _simp(const)
+        return (c if not _support(c) else None), notes
+    if cv is None:
+        return None, ["the constant part did not reduce to a number"]
+    return cv == 0, notes
+
+
+def _grouped_constant(terms: list[Any], pool: Any) -> tuple[Any, list[str]]:
+    """``Σ terms`` as an exact constant when :func:`_grouped_zero`'s grouping
+    reduces every group to a number (else ``None``)."""
+    verdict, notes = _grouped_zero(terms, pool, want_constant=True)
+    return verdict, notes
+
+
+def verify_log_form(v: Any, problem: Any, energy: Any = None, max_terms: int = 200_000) -> dict:
     """Decide ``−½(Δv + |∇v|²) + V − E ≡ 0`` exactly at the problem's ``N``.
 
-    The residual is put over a common denominator per term and expanded; a
-    zero is a proof, a nonzero polynomial a refutation. No sampling."""
+    With ``energy=None`` the energy is derived: the check proves that
+    ``−½(Δv + |∇v|²) + V`` is a constant and returns it as ``"energy"``
+    (``status`` ``exactly_verified``: ``e^v`` is an eigenfunction with that
+    eigenvalue).
+
+    The residual is assembled summand by summand — ``∂ₖv`` and ``∂ₖ²v`` per
+    summand of ``v``, ``|∇v|²`` as the products of those summands — and each
+    piece is simplified on its own; the pieces are then grouped by the
+    coordinates they involve and decided by :func:`_grouped_zero`. For pair
+    and one-body ansätze the groups involve at most three particles, so the
+    cost grows like ``N³`` instead of the size of one common denominator.
+    A ``True`` is a proof at this ``N``; no sampling. Falls back to the zero
+    test on the whole residual when grouping is undecided and it is small."""
     from ._fex_finalize import _decide_zero
 
     t0 = time.perf_counter()
+    mb = _mb_spec(problem)
+    pool = problem.jet.pool
+    base = {"n": mb["n"], "max_terms": max_terms}
     try:
-        res = log_form_residual(v, problem, energy)
+        V = exact_expr(mb["potential"], pool)
     except ValueError as exc:
         return {
+            **base,
             "status": "unverified",
             "verified": False,
             "method": f"the potential has no exact form: {exc}",
-            "n": _mb_spec(problem)["n"],
             "seconds": time.perf_counter() - t0,
         }
-    verdict = None
-    method = "zero_test"
-    try:
-        verdict = _decide_zero(res)
-    except Exception as exc:  # pragma: no cover - defensive
-        method = f"zero_test failed: {exc}"
-    if verdict is None:
+    x = list(problem.x)
+    vt = [_simp(t) for t in _flat_terms(v)]
+    pieces: list[Any] = []
+    half = pool.rational(-1, 2)
+    n_pieces = 0
+    for xk in x:
+        gk = []
+        for t in vt:
+            if xk not in _support(t):
+                continue
+            g = _simp(getattr(_ak.diff(t, xk), "value", _ak.diff(t, xk)))
+            if _number_value_or_none(g) == 0:
+                continue
+            gk.append(g)
+            h = _simp(getattr(_ak.diff(g, xk), "value", _ak.diff(g, xk)))
+            pieces.append(half * h)
+        for a in range(len(gk)):
+            pieces.append(_simp(half * gk[a] * gk[a]))
+            for b in range(a + 1, len(gk)):
+                pieces.append(_simp(-(gk[a] * gk[b])))
+        n_pieces = len(pieces)
+        if n_pieces > max_terms:
+            return {
+                **base,
+                "status": "unverified",
+                "verified": False,
+                "method": f"more than {max_terms} pieces",
+                "seconds": time.perf_counter() - t0,
+            }
+    pieces.extend(_flat_terms(V))
+    # Expand each piece into monomial-like summands, so that cancellations
+    # between pieces with different particle supports (x_j·x_l from
+    # (x_k − x_j)(x_k − x_l) against the same monomial from a pair term) meet
+    # in one group.
+    flat: list[Any] = []
+    for pc in pieces:
         try:
-            num = _ak.expand(_ak.together(res)) if hasattr(_ak, "together") else None
-            if num is not None:
-                verdict = _decide_zero(num)
-                method = "together+expand"
+            flat.extend(_flat_terms(_ak.expand(pc)))
+        except Exception:
+            flat.append(pc)
+    pieces = flat
+    derived = None
+    if energy is None:
+        const, notes = _grouped_constant(pieces, pool)
+        if const is not None:
+            derived = const
+            energy = const
+        verdict = True if const is not None else None
+    else:
+        pieces.append(-energy)
+        verdict, notes = _grouped_zero(pieces, pool)
+    method = "grouped_by_support"
+    if verdict is None and mb["n"] <= 4 and energy is not None:
+        try:
+            verdict = _decide_zero(log_form_residual(v, problem, energy))
+            method = "zero_test"
         except Exception:
             pass
     status = {True: "exactly_verified", False: "refuted", None: "unverified"}[verdict]
     return {
+        **base,
         "status": status,
         "verified": verdict is True,
         "method": method,
-        "n": _mb_spec(problem)["n"],
+        "pieces": len(pieces),
+        "notes": notes,
+        "energy": derived if derived is not None else (energy if verdict else None),
         "seconds": time.perf_counter() - t0,
-        "max_terms": max_terms,
     }
+
+
+def _number_value_or_none(e: Any) -> Any:
+    from ._fex_expr import _number_value
+
+    return _number_value(e) if _is_expr(e) else e
 
 
 # ---------------------------------------------------------------------------
@@ -555,8 +716,10 @@ def verify_log_form(v: Any, problem: Any, energy: Any, max_terms: int = 20000) -
 
 def physical_check(evaluator: Any, e: Any, theta: Any, points: Any = None) -> dict:
     """Whether ``ψ = e^v`` looks like a bound state: ``v`` falls when every
-    particle is pushed outwards (``x → 30x → 300x``), and does not grow when two
-    particles are brought together (``r_12 = 10⁻², 10⁻⁴, 10⁻⁶``).
+    particle is pushed outwards (``x → 30x → 300x``) or all are translated
+    together (``x_m + 30u``, ``x_m + 300u``), and does not grow when two
+    particles are brought together (``r_12 = 10⁻², 10⁻⁴, 10⁻⁶``) like a
+    negative power of ``r``.
 
     The log-form equation is also solved by growing and singular functions
     (Calogero–Moser with ``λ → 1 − λ``, the sign-flipped modes of coupled
@@ -568,11 +731,21 @@ def physical_check(evaluator: Any, e: Any, theta: Any, points: Any = None) -> di
     pts = evaluator.points if points is None else np.asarray(points, dtype=np.float64)
     pts = pts[:32].reshape(-1, tpl.dim)
     v0 = evaluator.jets(e, theta, pts)[0]
-    v1 = evaluator.jets(e, theta, 30.0 * pts)[0]
-    v2 = evaluator.jets(e, theta, 300.0 * pts)[0]
-    decays = bool(
-        np.all(np.isfinite(v1)) and np.all(np.isfinite(v2)) and np.all(v2 < v1) and np.all(v1 < v0)
-    )
+    # Outwards along the sample points, and the collective translation of
+    # every particle (x_m → x_m + t·u): a growing centre-of-mass mode is
+    # invisible along generic directions.
+    shift = np.zeros(tpl.dim)
+    shift[0::dd] = 1.0
+    decays = True
+    for far1, far2 in ((30.0 * pts, 300.0 * pts), (pts + 30.0 * shift, pts + 300.0 * shift)):
+        v1 = evaluator.jets(e, theta, far1)[0]
+        v2 = evaluator.jets(e, theta, far2)[0]
+        decays &= bool(
+            np.all(np.isfinite(v1))
+            and np.all(np.isfinite(v2))
+            and np.all(v2 < v1)
+            and np.all(v1 < v0)
+        )
     regular = True
     if n > 1:
         series = []
@@ -583,7 +756,12 @@ def physical_check(evaluator: Any, e: Any, theta: Any, points: Any = None) -> di
             q[:, 1, :] = q[:, 0, :] + eps * unit
             series.append(evaluator.jets(e, theta, q.reshape(len(pts), -1))[0])
         s = np.array(series)
-        regular = bool(np.all(np.isfinite(s)) and np.all(s[2] <= s[0] + 1e-9))
+        # Growing without bound towards the coincidence (log ψ rising by a
+        # similar amount per factor 100 in r, as for r^{-α}) is singular; a
+        # smooth or vanishing ψ changes ever less, or falls.
+        d1, d2 = s[1] - s[0], s[2] - s[1]
+        grows = (d2 > 1e-6) & (d2 >= 0.5 * np.abs(d1))
+        regular = bool(np.all(np.isfinite(s)) and not np.any(grows))
     return {"physical": decays and regular, "decays": decays, "regular": regular}
 
 
