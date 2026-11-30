@@ -983,6 +983,19 @@ pub const REGISTRY: &[ErrorSpec] = &[
     ErrorSpec { code: "E-MB-104", class: "ManyBodyError", cause: Cause::UserInput,   remediation: Some("pass a C-contiguous float64 array of shape (batch, N, D)") },
     ErrorSpec { code: "E-MB-105", class: "ManyBodyError", cause: Cause::UserInput,   remediation: Some("write sums and products as Sum(body, i, lo, N) / Product(body, i, lo, N) with a symbol index that the bounds do not mention") },
     ErrorSpec { code: "E-MB-106", class: "ManyBodyError", cause: Cause::Unsupported, remediation: Some("write the wavefunction as a polynomial times exp(polynomial) and the potential as a polynomial; otherwise check with verify_pde_solution") },
+    // E-MB (200–249) — EnergyBoundError (rigorous energy bounds for trial
+    // wavefunctions, crate::validated::rayleigh; experimental)
+    //
+    // Every one is a refusal: no bound is returned. Monte Carlo results are
+    // never errors and never rigorous; they are labelled statistical instead.
+    ErrorSpec { code: "E-MB-200", class: "EnergyBoundError", cause: Cause::Unsupported, remediation: Some("use tier='auto' or 'quadrature' (Cartesian n <= 3 or radial), or rewrite the trial as polynomial x exp(quadratic) (Cartesian), P(r) exp(-a r) or P(r) exp(-c r^2) (radial), P(r1, r2, r12) exp(-a r1 - b r2) (Hylleraas)") },
+    ErrorSpec { code: "E-MB-201", class: "EnergyBoundError", cause: Cause::UserInput,   remediation: Some("give one variable per coordinate (radial: [r]; hylleraas: [r1, r2, r12]), a positive mass, and one (lo, hi) interval per coordinate for a Dirichlet box") },
+    ErrorSpec { code: "E-MB-202", class: "EnergyBoundError", cause: Cause::Domain,      remediation: Some("the trial must be square-integrable with finite kinetic and potential energy; check the decay of the exponent and the strength of singular terms") },
+    ErrorSpec { code: "E-MB-203", class: "EnergyBoundError", cause: Cause::UserInput,   remediation: Some("multiply the trial by a factor that vanishes on the boundary, e.g. (x - lo)(hi - x), or use the whole-space domain") },
+    ErrorSpec { code: "E-MB-204", class: "EnergyBoundError", cause: Cause::Domain,      remediation: Some("use a smoother trial (in 1-D radial coordinates psi'(0) must vanish; in 2-D the 1/r term of the Laplacian is not square-integrable), or use the Rayleigh upper bound alone") },
+    ErrorSpec { code: "E-MB-205", class: "EnergyBoundError", cause: Cause::Domain,      remediation: Some("supply e1_lower, a proved lower bound on the first excited level that lies strictly above the trial's <H>, or improve the trial") },
+    ErrorSpec { code: "E-MB-206", class: "EnergyBoundError", cause: Cause::Resource,    remediation: Some("start from a region where psi is non-zero and finite, or raise the number of samples") },
+    ErrorSpec { code: "E-MB-207", class: "EnergyBoundError", cause: Cause::Unsupported, remediation: Some("request tier='monte_carlo' explicitly for a statistical estimate, or reduce the dimension / use a closed-form ansatz") },
 ];
 
 #[cfg(test)]
