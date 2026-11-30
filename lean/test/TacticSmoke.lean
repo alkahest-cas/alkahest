@@ -78,6 +78,61 @@ example (x : ℝ) : Real.sin x ^ 2 + Real.cos x ^ 2 = 1 := by
   alkahest_check using ⟨[⟨.var 0, .zero⟩, ⟨.fn .sin, .var 0⟩, ⟨.fn .cos, .var 0⟩],
     [.pyth (.var 0)], [[([], 1, 1)]]⟩
 
+-- The witnesses below are `alkahest_check?`'s suggestions, pasted verbatim
+-- (`set_option alkahest.oracle "python3 -m alkahest.lean_oracle"`).
+
+-- `u · u⁻¹ = 1` for `u = x + 1`, which needs the hypothesis
+example (x : ℝ) (h : x + 1 ≠ 0) : x / (x + 1) + 1 / (x + 1) = 1 := by
+  alkahest_check using ⟨[⟨(.var (nat_lit 0)), .zero⟩,
+        ⟨.inv, (.add (.var (nat_lit 0)) .one)⟩],
+        [(.inv (.add (.var (nat_lit 0)) .one))],
+        [[([], Int.ofNat (nat_lit 1), nat_lit 1)]]⟩
+
+-- `sin (x + x) = sin x cos x + cos x sin x`
+example (x : ℝ) : Real.sin (2 * x) = 2 * Real.sin x * Real.cos x := by
+  alkahest_check using ⟨[⟨(.var (nat_lit 0)), .zero⟩,
+        ⟨(.fn .sin), (.mul (.lit (nat_lit 2)) (.var (nat_lit 0)))⟩,
+        ⟨(.fn .sin), (.var (nat_lit 0))⟩,
+        ⟨(.fn .cos), (.var (nat_lit 0))⟩,
+        ⟨(.fn .cos), (.add (.var (nat_lit 0)) (.var (nat_lit 0)))⟩],
+        [(.sinAdd (.var (nat_lit 0)) (.var (nat_lit 0)))],
+        [[([], Int.ofNat (nat_lit 1), nat_lit 1)]]⟩
+
+-- `d/dx (x log x - x) = log x`: `x · x⁻¹ = 1`, with `x ≠ 0` derived from `0 < x`
+example (x : ℝ) (hx : 0 < x) : HasDerivAt (fun y => y * Real.log y - y) (Real.log x) x := by
+  alkahest_check using ⟨[⟨(.var (nat_lit 0)), .zero⟩,
+        ⟨(.fn .log), (.var (nat_lit 0))⟩,
+        ⟨.inv, (.var (nat_lit 0))⟩],
+        [(.inv (.var (nat_lit 0)))],
+        [[([], Int.ofNat (nat_lit 1), nat_lit 1)]]⟩
+
+-- `d/dx tan x = 1 + tan² x`: `cos · cos⁻¹ = 1`, `tan = sin / cos`, `sin² + cos² = 1`
+example (x : ℝ) (h : Real.cos x ≠ 0) :
+    HasDerivAt (fun y => Real.tan y) (1 + Real.tan x ^ 2) x := by
+  alkahest_check using ⟨[⟨(.var (nat_lit 0)), .zero⟩,
+        ⟨(.fn .cos), (.var (nat_lit 0))⟩,
+        ⟨.inv, (.app .cos (.var (nat_lit 0)))⟩,
+        ⟨(.fn .tan), (.var (nat_lit 0))⟩,
+        ⟨(.fn .sin), (.var (nat_lit 0))⟩],
+        [(.inv (.app .cos (.var (nat_lit 0)))),
+        (.tan (.var (nat_lit 0))),
+        (.pyth (.var (nat_lit 0)))],
+        [[([(nat_lit 1, nat_lit 1), (nat_lit 2, nat_lit 1)], Int.ofNat (nat_lit 1), nat_lit 1),
+          ([], Int.ofNat (nat_lit 1), nat_lit 1)],
+        [([(nat_lit 2, nat_lit 1), (nat_lit 4, nat_lit 1)], Int.negSucc (nat_lit 0), nat_lit 1),
+          ([(nat_lit 3, nat_lit 1)], Int.negSucc (nat_lit 0), nat_lit 1)],
+        [([(nat_lit 2, nat_lit 2)], Int.negSucc (nat_lit 0), nat_lit 1)]]⟩
+
+/-! ## The trusted base: Lean's standard axioms only (no `Lean.ofReduceBool`) -/
+
+theorem tactic_axioms (x : ℝ) (h : Real.cos x ≠ 0) :
+    HasDerivAt (fun y => Real.tan y) (Real.cos x ^ 2)⁻¹ x := by
+  alkahest_check
+
+/-- info: 'tactic_axioms' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms tactic_axioms
+
 /-! ## Rejections -/
 
 -- (`fail_if_success` hides its body from the unused-variable linter)

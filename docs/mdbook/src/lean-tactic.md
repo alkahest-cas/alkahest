@@ -132,8 +132,8 @@ An LLM prover in the LeanDojo or LeanAgent style interacts with Lean one
 tactic at a time. `alkahest_check` fits that loop as a calculation step:
 
 1. When the goal is an equation of real expressions, a `HasDerivAt` or a
-   `deriv` equation, try `alkahest_check` first. It is cheap (tenths of a
-   second; see below) and needs nothing outside Lean.
+   `deriv` equation, try `alkahest_check` first. It is cheap (tens of
+   milliseconds; see below) and needs nothing outside Lean.
 2. If it fails with a missing side condition, the message names it in Lean
    syntax (`x ≠ 0`, `0 < x ^ 2 + 1`). Prove that fact as a lemma (`have h :
    x ≠ 0 := …`, often `positivity` or `by linarith`) and retry.
@@ -155,7 +155,19 @@ tactic either closes the goal with a kernel-checked proof or fails, and
 
 ## Check times
 
-<!-- filled from measured runs -->
+Measured with Lean's profiler on the two test files (`lean/test/TacticSmoke.lean`,
+`lean/test/TacticOracle.lean`) on one machine, Mathlib import excluded:
+
+| | goals | per goal, all-in | the tactic itself |
+|---|---|---|---|
+| offline (`alkahest_check`, `alkahest_check using w`) | 30 | about 30 ms | median 3 ms, max 10 ms |
+| online (oracle asked for every goal) | 15 | about 0.23 s | median 0.17 s, max 0.19 s |
+
+"All-in" is the file's elaboration time above an import-only file, divided by
+the number of goals: statement elaboration, reification, and the kernel's
+evaluation of the checker. The online figure is almost all the oracle
+process: starting Python and importing `alkahest` once per call. Importing
+`Alkahest.Tactic` (Mathlib included) takes about 15 s, as for any Mathlib file.
 
 ## Limitations
 
