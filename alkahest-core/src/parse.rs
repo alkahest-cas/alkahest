@@ -905,6 +905,7 @@ impl<'a> Parser<'a> {
                 | crate::pde::sum::KRONECKER_DELTA
                 | crate::pde::root_family::ROOT_OF_FAMILY
                 | crate::pde::integral::INTEGRAL
+                | crate::pde::many_body::PRODUCT
         ) {
             return self.parse_pde_head(name, offset);
         }
@@ -985,8 +986,11 @@ impl Parser<'_> {
         }
         self.expect(&Tok::RParen)?;
         let arity = match name {
-            crate::pde::sum::SUM | crate::pde::root_family::ROOT_OF_FAMILY => 4,
+            crate::pde::sum::SUM
+            | crate::pde::root_family::ROOT_OF_FAMILY
+            | crate::pde::many_body::PRODUCT => 4,
             crate::pde::integral::INTEGRAL if args.len() == 4 => 4,
+            crate::pde::sum::INDEXED if args.len() == 3 => 3,
             _ => 2,
         };
         if args.len() != arity {
@@ -998,7 +1002,15 @@ impl Parser<'_> {
         let pool = self.pool;
         let r = match name {
             crate::pde::sum::SUM => crate::pde::sum::sum(args[0], args[1], args[2], args[3], pool),
+            crate::pde::sum::INDEXED if args.len() == 3 => {
+                crate::pde::many_body::particle(args[0], args[1], Some(args[2]), pool)
+                    .map_err(|e| crate::pde::PdeError::MalformedIndexed(e.to_string()))
+            }
             crate::pde::sum::INDEXED => crate::pde::sum::indexed(args[0], args[1], pool),
+            crate::pde::many_body::PRODUCT => {
+                crate::pde::many_body::product(args[0], args[1], args[2], args[3], pool)
+                    .map_err(|e| crate::pde::PdeError::MalformedSum(e.to_string()))
+            }
             crate::pde::integral::INTEGRAL if args.len() == 4 => {
                 crate::pde::integral::integral(args[0], args[1], args[2], args[3], pool)
             }

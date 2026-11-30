@@ -696,7 +696,14 @@ def _apply_root_of(args: list, bound: dict, offset: int):
         raise ParseError(f"RootOf: {exc}", span=span) from exc
 
 
-_PDE_HEADS = {"Sum": 4, "Indexed": 2, "KroneckerDelta": 2, "RootOfFamily": 4, "Integral": (2, 4)}
+_PDE_HEADS = {
+    "Sum": 4,
+    "Indexed": (2, 3),
+    "KroneckerDelta": 2,
+    "RootOfFamily": 4,
+    "Integral": (2, 4),
+    "Product": 4,
+}
 
 
 def _apply_pde_head(name: str, args: list, offset: int):
@@ -716,16 +723,30 @@ def _apply_pde_head(name: str, args: list, offset: int):
             return _pde.Integral(*args)
         if name == "Sum":
             return _pde.Sum(*args)
+        if name == "Indexed" and len(args) == 3:
+            from alkahest.experimental import _many_body
+
+            return _many_body.particle(*args)
         if name == "Indexed":
             return _pde.Indexed(*args)
+        if name == "Product":
+            from alkahest.experimental import _many_body
+
+            return _many_body.Prod(*args)
         if name == "KroneckerDelta":
             return _pde.KroneckerDelta(*args)
         node = args[3]._node_exact()
         if node[0] != "integer":
             raise ParseError("RootOfFamily: the branch must be an integer", span=span)
         return _pde.RootOfFamily(args[0], args[1], args[2], node[1])
-    except _pde.PdeError as exc:
+    except (_pde.PdeError, _native_pair_sum_error()) as exc:
         raise ParseError(f"{name}: {exc}", span=span) from exc
+
+
+def _native_pair_sum_error():
+    from alkahest import alkahest as _native
+
+    return getattr(_native, "PairSumError", ParseError)
 
 
 def _declared_function(name: str, symbols) -> bool:

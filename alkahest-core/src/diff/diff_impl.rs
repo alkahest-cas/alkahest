@@ -508,7 +508,9 @@ fn diff_raw(
         // A `RootOf` is a number: its arguments are integer literals.
         ExprData::Func { name, .. } if name == crate::poly::root_of::ROOT_OF => Node::Const,
         // Indexed symbols are variables; `xᵢ` w.r.t. itself is 1.
-        ExprData::Func { name, args } if name == crate::pde::sum::INDEXED && args.len() == 2 => {
+        ExprData::Func { name, args }
+            if name == crate::pde::sum::INDEXED && (args.len() == 2 || args.len() == 3) =>
+        {
             if expr == var {
                 Node::IdentVar
             } else {

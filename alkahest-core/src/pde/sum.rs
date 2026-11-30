@@ -150,9 +150,37 @@ pub fn kronecker_delta(i: ExprId, j: ExprId, pool: &ExprPool) -> ExprId {
 /// `δᵢⱼ` for the same base, `0` otherwise.  Used by `diff`.
 pub(crate) fn indexed_derivative(expr: ExprId, var: ExprId, pool: &ExprPool) -> ExprId {
     match (indexed_parts(expr, pool), indexed_parts(var, pool)) {
-        (Some((b1, i)), Some((b2, j))) if b1 == b2 => kronecker_delta(i, j, pool),
+        (Some((b1, i)), Some((b2, j))) if b1 == b2 => return kronecker_delta(i, j, pool),
+        (Some(_), Some(_)) => return pool.integer(0),
+        _ => {}
+    }
+    // Two-index particle coordinates `x_{i,c}` (see `super::many_body`):
+    // `∂x_{i,c}/∂x_{j,d} = δᵢⱼ δ_cd`.
+    match (indexed3_parts(expr, pool), indexed3_parts(var, pool)) {
+        (Some((b1, i, c)), Some((b2, j, d))) if b1 == b2 => {
+            let dc = kronecker_delta(c, d, pool);
+            if dc == pool.integer(0) {
+                return dc;
+            }
+            let di = kronecker_delta(i, j, pool);
+            if dc == pool.integer(1) {
+                di
+            } else {
+                pool.mul(vec![di, dc])
+            }
+        }
         _ => pool.integer(0),
     }
+}
+
+/// `(base, i, c)` of a two-index `Indexed(x, i, c)` node.
+pub(crate) fn indexed3_parts(e: ExprId, pool: &ExprPool) -> Option<(ExprId, ExprId, ExprId)> {
+    pool.with(e, |d| match d {
+        ExprData::Func { name, args } if name == INDEXED && args.len() == 3 => {
+            Some((args[0], args[1], args[2]))
+        }
+        _ => None,
+    })
 }
 
 /// A symbol to rename the bound `k` to: same domain, named `k_1`, `k_2`, …,

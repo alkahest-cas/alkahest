@@ -773,6 +773,19 @@ fn latex_func(name: &str, args: &[ExprId], pool: &ExprPool) -> String {
         let (hi, _) = latex_r(args[3], pool);
         return format!(r"\sum_{{{k}={lo}}}^{{{hi}}} \left({body}\right)");
     }
+    if name == crate::pde::many_body::PRODUCT && args.len() == 4 {
+        let (body, _) = latex_r(args[0], pool);
+        let (k, _) = latex_r(args[1], pool);
+        let (lo, _) = latex_r(args[2], pool);
+        let (hi, _) = latex_r(args[3], pool);
+        return format!(r"\prod_{{{k}={lo}}}^{{{hi}}} \left({body}\right)");
+    }
+    if name == crate::pde::sum::INDEXED && args.len() == 3 {
+        let (b, _) = latex_r(args[0], pool);
+        let (i, _) = latex_r(args[1], pool);
+        let (c, _) = latex_r(args[2], pool);
+        return format!("{b}_{{{i},{c}}}");
+    }
     if name == crate::pde::sum::INDEXED && args.len() == 2 {
         let (b, _) = latex_r(args[0], pool);
         let (i, _) = latex_r(args[1], pool);

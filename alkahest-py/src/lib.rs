@@ -270,6 +270,7 @@ mod pde_m3;
 mod pde_m4;
 mod pde_m5;
 mod pde_m6;
+mod pde_many_body;
 mod pde_second_order;
 
 // ---------------------------------------------------------------------------
@@ -24228,6 +24229,7 @@ fn alkahest(m: &Bound<'_, PyModule>) -> PyResult<()> {
     pde_m5::register(m)?;
     pde_m6::register(m)?;
     pde_green_gaps::register(m)?;
+    pde_many_body::register(m)?;
     lattice::register(m)?;
     linprog::register(m)?;
     fex::register(m)?;
