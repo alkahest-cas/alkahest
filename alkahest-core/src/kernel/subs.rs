@@ -520,7 +520,10 @@ pub(crate) fn mentions_var(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
         if !seen.insert(node) {
             continue;
         }
-        if indexed_base.is_some() && indexed_base == indexed_base_of(node, pool) {
+        if indexed_base.is_some()
+            && indexed_base == indexed_base_of(node, pool)
+            && !distinct_literal_components(var, node, pool)
+        {
             // `x_i` may be `x_j`: an indexed symbol with the same base and a
             // different (possibly symbolic) index is a possible occurrence.
             return true;
@@ -584,6 +587,23 @@ fn is_func_binder_data(name: &str, args: &[ExprId], pool: &ExprPool) -> bool {
     (name == "Sum" || name == "Product" || name == "RootOfFamily" || name == "Integral")
         && args.len() == 4
         && pool.with(args[1], |d| matches!(d, ExprData::Symbol { .. }))
+}
+
+/// Whether `a` and `b` are particle coordinates `Indexed(x, i, c)` with
+/// distinct integer-literal components, so they can never coincide.
+fn distinct_literal_components(a: ExprId, b: ExprId, pool: &ExprPool) -> bool {
+    let comp = |e: ExprId| {
+        pool.with(e, |d| match d {
+            ExprData::Func { name, args } if name == "Indexed" && args.len() == 3 => {
+                pool.with(args[2], |c| match c {
+                    ExprData::Integer(n) => Some(n.0.clone()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+    };
+    matches!((comp(a), comp(b)), (Some(x), Some(y)) if x != y)
 }
 
 /// The base symbol of an `Indexed(x, i)` node.

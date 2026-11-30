@@ -160,7 +160,7 @@ print(akx.verify_many_body(psi_ring, V_ring, E_ring, x, N, concrete=(2, 3))["sta
 ```
 
 Here the three-body term is not zero. It is the constant
-`Σ_cyc cot(a−b) cot(a−c) = 1`, which contributes `−λ²κ² N(N−1)(N−2)/6` to
+`Σ_cyc cot(a−b) cot(a−c) = −1`, which contributes `−λ²κ² N(N−1)(N−2)/6` to
 `ΣΔψ/ψ`, and the half-angle normal form finds it.
 
 **N coupled oscillators** (Moshinsky's model, in `D = 3`). The confinement
@@ -183,12 +183,17 @@ print(P.verify(psi3, V3, E3, concrete=(2,))["status"])     # → exactly_verifie
 
 ## Domain and soundness
 
-* `ψ` enters only through `U = log ψ`. The functions `log |u|` and `log u`
-  differ by a locally constant `iπ`, so they have the same derivatives
-  wherever `u ≠ 0`. Every result therefore holds **away from coincident
-  points**. In one dimension that means each ordered sector
-  `x_{σ(1)} < … < x_{σ(N)}`, where `∏|x_i − x_j|^λ` is smooth and non-zero.
-  The verification dict states this under `domain`. Behaviour at the
+* `ψ` enters only through `U = log ψ`. For a **real** `u`, the functions
+  `log |u|` and `log u` differ by a locally constant `iπ`, so they have the
+  same derivatives wherever `u ≠ 0`. A `|·|` whose argument may be complex is
+  refused (`E-MB-006`), and coordinates are real. Every result therefore
+  holds **away from coincident points and from the zeros and singularities
+  of `ψ`**, where `Hψ/ψ` is defined. In one dimension, for a Jastrow product
+  `∏|x_i − x_j|^λ`, that means each ordered sector
+  `x_{σ(1)} < … < x_{σ(N)}`. The verification dict states this under
+  `domain`. Non-smooth heads (`floor`, `sign`, `Piecewise`, …) are refused
+  (`E-MB-003`), since their derivatives would hold only off a set that is not
+  reported. Behaviour at the
   coincidence hyperplanes (boundary conditions, self-adjointness for small
   `λ`) is not checked.
 * The concrete check `verify_many_body_concrete(ψ, V, E, x, N, n)` is

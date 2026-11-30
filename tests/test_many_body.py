@@ -2,7 +2,8 @@
 every N (``alkahest.experimental`` many-body layer, ``E-MB-001…049``).
 
 Every symbolic-N verdict is cross-checked three ways: the exact concrete-N
-checker at N = 2…5 (an independent expansion), a floating-point evaluation of
+checker (an independent expansion; N = 2…5 for Calogero–Moser, 2…4 for
+Calogero–Sutherland, 2, 3 for the oscillators), a floating-point evaluation of
 Hψ − Eψ from ψ itself — with ``|·|`` left in and fourth-order finite
 differences, so it shares nothing with the symbolic route — and negative
 controls (a wrong exponent or energy must not verify).

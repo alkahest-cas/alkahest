@@ -54,7 +54,7 @@
 //! Trigonometric summands (the Calogero–Sutherland ring, `1/sin²`) are
 //! decided after the exact substitution `t = tan(κ y / 2)` per coordinate,
 //! which makes `sin(κ (y_a − y_b))`, `cot`, `csc²` rational; three-body
-//! identities such as `Σ_cyc cot(a − b) cot(a − c) = 1` then fall to the
+//! identities such as `Σ_cyc cot(a − b) cot(a − c) = −1` then fall to the
 //! rational normal form.
 //!
 //! # Wavefunctions
@@ -63,7 +63,8 @@
 //! `Σ_m Δ_m ψ / ψ = Σ_m (Δ_m U + |∇_m U|²)`.  `log` of a product, power,
 //! `exp`, `Product` or `|u|` is expanded; `log |u|` is replaced by `log u`,
 //! which differs from it by a locally constant `iπ` and so has the same
-//! derivatives wherever `u ≠ 0`.  The results therefore hold **away from
+//! derivatives wherever `u ≠ 0` — for **real** `u` (a possibly complex
+//! argument of `|·|` is refused).  The results therefore hold **away from
 //! coincident points**, i.e. on each ordered sector `x_{σ(1)} < … < x_{σ(N)}`
 //! (for `D = 1`) — the domain on which a Jastrow product `∏ |x_i − x_j|^λ` is
 //! smooth.  `Hψ = Eψ ⟺ Hψ/ψ − E = 0` there, since `ψ ≠ 0`.
@@ -264,7 +265,7 @@ fn plus_one(i: ExprId, pool: &ExprPool) -> ExprId {
 ///
 /// # Errors
 ///
-/// `E-PDE-020` (as [`PairSumError::Malformed`]) for a malformed sum, or when
+/// `E-MB-002` ([`PairSumError::Malformed`]) for a malformed sum, or when
 /// `i == j`.
 pub fn pair_sum(
     body: ExprId,
@@ -337,10 +338,10 @@ fn expand_rec(expr: ExprId, pool: &ExprPool, memo: &mut HashMap<ExprId, ExprId>)
         let hi_v = int_literal(simplify(hi, pool).value, pool);
         match (lo_v, hi_v) {
             (Some(a), Some(b)) => {
-                if b - a > 100_000 {
+                let count = (i128::from(b) - i128::from(a) + 1).max(0);
+                if count > 100_000 {
                     return Err(PairSumError::ConcreteN(format!(
-                        "{} terms is more than the cap",
-                        b - a + 1
+                        "{count} terms is more than the cap of 100000"
                     )));
                 }
                 let mut fs = Vec::new();
@@ -1406,7 +1407,70 @@ fn permutations(p: usize) -> Vec<Vec<usize>> {
     out
 }
 
+/// Heads whose derivatives hold only off a set this layer does not track.
+const NONSMOOTH: &[&str] = &[
+    "floor",
+    "ceiling",
+    "ceil",
+    "round",
+    "frac",
+    "mod",
+    "sign",
+    "signum",
+    "Heaviside",
+    "heaviside",
+    "DiracDelta",
+    "min",
+    "max",
+    "Piecewise",
+];
+
+/// Refuse inputs this layer would mishandle: symbols named like its internal
+/// coordinates (`__mb_…`, which would alias them), conditional and logical
+/// nodes (whose branches the coordinate scan does not see), and non-smooth
+/// heads (whose derivatives hold only off a set that is not reported).
+fn check_input(e: ExprId, pool: &ExprPool) -> R<()> {
+    let mut stack = vec![e];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        match pool.get(n) {
+            ExprData::Symbol { name, .. } => {
+                if name.starts_with("__mb_") {
+                    return Err(PairSumError::Unsupported(format!(
+                        "the symbol {name} uses the prefix reserved for internal coordinates"
+                    )));
+                }
+            }
+            ExprData::Integer(_) | ExprData::Rational(_) | ExprData::Float(_) => {}
+            ExprData::Add(xs) | ExprData::Mul(xs) => stack.extend(xs),
+            ExprData::Pow { base, exp } => {
+                stack.push(base);
+                stack.push(exp);
+            }
+            ExprData::Func { name, args } => {
+                if NONSMOOTH.contains(&name.as_str()) {
+                    return Err(PairSumError::Unsupported(format!(
+                        "{name} is not smooth: its derivatives hold only off a set this layer does not track"
+                    )));
+                }
+                stack.extend(args);
+            }
+            _ => {
+                return Err(PairSumError::Unsupported(format!(
+                    "{}: conditional, logical and other special nodes are not supported",
+                    pool.display(n)
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
 fn to_form(ctx: &Ctx, e: ExprId, mode: SymMode) -> R<Form> {
+    check_input(e, ctx.pool)?;
     let e = expand_finite_raw(e, ctx.pool)?;
     conv(ctx, e, &mut Vec::new(), mode)
 }
@@ -1417,6 +1481,40 @@ fn to_form(ctx: &Ctx, e: ExprId, mode: SymMode) -> R<Form> {
 
 fn has_coords(ctx: &Ctx, e: ExprId) -> bool {
     mentions(e, ctx.sys.x, ctx.pool) || contains_binder(e, ctx.pool)
+}
+
+/// Whether every symbol of `u` outside the particle coordinates (which are
+/// real) has a real domain — so `u` is real.
+fn real_apart_from_coordinates(ctx: &Ctx, u: ExprId) -> bool {
+    let pool = ctx.pool;
+    let mut stack = vec![u];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        match pool.get(n) {
+            ExprData::Func { name, args }
+                if name == INDEXED && args.first() == Some(&ctx.sys.x) => {}
+            ExprData::Symbol { domain, .. } => {
+                if !matches!(
+                    domain,
+                    Domain::Real | Domain::Integer | Domain::Positive | Domain::NonNegative
+                ) {
+                    return false;
+                }
+            }
+            ExprData::Add(xs) | ExprData::Mul(xs) => stack.extend(xs),
+            ExprData::Func { args, .. } => stack.extend(args),
+            ExprData::Pow { base, exp } => {
+                stack.push(base);
+                stack.push(exp);
+            }
+            ExprData::Integer(_) | ExprData::Rational(_) | ExprData::Float(_) => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// `log ψ` up to locally constant terms, with products, powers, `exp`,
@@ -1448,7 +1546,17 @@ fn log_expr(ctx: &Ctx, e: ExprId) -> R<ExprId> {
             Ok(pool.mul(vec![exp, log_expr(ctx, base)?]))
         }
         ExprData::Func { name, args } if name == "exp" && args.len() == 1 => Ok(args[0]),
-        ExprData::Func { name, args } if name == "abs" && args.len() == 1 => log_expr(ctx, args[0]),
+        ExprData::Func { name, args } if name == "abs" && args.len() == 1 => {
+            // `log |u|` and `log u` have the same derivatives only for real
+            // `u`: refuse a possibly complex argument (`|exp(I x)|`).
+            if !real_apart_from_coordinates(ctx, args[0]) {
+                return Err(PairSumError::NotProductForm(format!(
+                    "{}: the argument of |·| may be complex; only real arguments are supported",
+                    pool.display(e)
+                )));
+            }
+            log_expr(ctx, args[0])
+        }
         _ if contains_binder(e, pool) => Err(PairSumError::NotProductForm(format!(
             "{}: ψ must be a product of powers, exponentials and Products",
             pool.display(e)
@@ -1804,7 +1912,7 @@ fn linear_multiples(
         let k = *kappa.get_or_insert(c);
         let ratio = simplify(pool.mul(vec![c, pool.pow(k, pool.integer(-1))]), pool).value;
         let n = int_literal(ratio, pool)?;
-        if n.abs() > MAX_MULTIPLE {
+        if n.unsigned_abs() > MAX_MULTIPLE.unsigned_abs() {
             return None;
         }
         out.push((v, n));
@@ -2269,7 +2377,7 @@ pub fn many_body_simplify(expr: ExprId, sys: &ParticleSystem, pool: &ExprPool) -
 }
 
 /// `∂ expr / ∂x_{m,c}` for a symbolic particle label `m` (`component` is
-/// 0-based and ignored for `dim = 1`), with the Kronecker-delta collapse:
+/// 0-based, so it must be `0` for `dim = 1`), with the Kronecker-delta collapse:
 /// the result is written with sums over `j ≠ m` split as `1 … m−1` and
 /// `m+1 … N`.
 ///
@@ -2422,7 +2530,8 @@ pub struct ManyBodyVerification {
 }
 
 const DOMAIN: &str = "every N ≥ 1, away from coincident points (each ordered sector \
-x_σ(1) < … < x_σ(N) when D = 1), where ψ ≠ 0";
+x_σ(1) < … < x_σ(N) when D = 1) and away from the zeros and singularities of ψ, \
+for real coordinates";
 
 fn kinetic(opts: &ManyBodyOptions, pool: &ExprPool) -> ExprId {
     opts.kinetic.unwrap_or_else(|| pool.rational(1, 2))
@@ -2450,6 +2559,9 @@ pub fn verify_many_body(
     pool: &ExprPool,
 ) -> R<ManyBodyVerification> {
     let ctx = Ctx::new(*sys, pool);
+    for e in [psi, potential, energy, kinetic(opts, pool)] {
+        check_input(e, pool)?;
+    }
     require_closed(&ctx, potential, "the potential")?;
     require_closed(&ctx, energy, "the energy")?;
     if mentions(energy, sys.x, pool) {
@@ -2525,8 +2637,13 @@ pub fn verify_many_body_concrete(
         )));
     }
     let ctx = Ctx::new(*sys, pool);
+    for e in [psi, potential, energy, kinetic(opts, pool)] {
+        check_input(e, pool)?;
+    }
     let mut nmap = HashMap::new();
     nmap.insert(sys.n, pool.integer(n));
+    // The kinetic coefficient may depend on N, like the energy.
+    let kin = crate::kernel::subs::subs(kinetic(opts, pool), &nmap, pool);
     let sub = |e: ExprId| -> R<ExprId> {
         let e = crate::kernel::subs::subs(e, &nmap, pool);
         expand_finite_raw(e, pool)
@@ -2571,7 +2688,7 @@ pub fn verify_many_body_concrete(
         lap.push(pool.pow(d1, pool.integer(2)));
     }
     let residual = pool.add(vec![
-        pool.mul(vec![pool.integer(-1), kinetic(opts, pool), pool.add(lap)]),
+        pool.mul(vec![pool.integer(-1), kin, pool.add(lap)]),
         v_s,
         pool.mul(vec![pool.integer(-1), e_n]),
     ]);

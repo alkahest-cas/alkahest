@@ -970,7 +970,7 @@ pub const REGISTRY: &[ErrorSpec] = &[
     ErrorSpec { code: "E-MB-006", class: "PairSumError", cause: Cause::Unsupported, remediation: Some("give the wavefunction as a product of powers, exponentials, Products and absolute values (a Jastrow form), so that log(psi) expands into body sums") },
     ErrorSpec { code: "E-MB-007", class: "PairSumError", cause: Cause::Unsupported, remediation: Some("a term with more than six distinct particle slots is outside the supported body order; reduce the order of the products of sums") },
     ErrorSpec { code: "E-MB-008", class: "PairSumError", cause: Cause::Unsupported, remediation: Some("a summand contains a function alkahest cannot differentiate; replace it by an explicit expression") },
-    ErrorSpec { code: "E-MB-009", class: "PairSumError", cause: Cause::UserInput,   remediation: Some("choose a concrete particle number between 1 and 12") },
+    ErrorSpec { code: "E-MB-009", class: "PairSumError", cause: Cause::UserInput,   remediation: Some("choose a concrete particle number between 1 and 12; when a Sum or Product with integer bounds has more than 100000 terms, substitute smaller bounds or keep the sum symbolic") },
     ErrorSpec { code: "E-MB-010", class: "PairSumError", cause: Cause::Unsupported, remediation: Some("a sum avoiding several free particle labels has no single nested-Sum rendering; bind all but one free label, or use many_body_zero_test, which needs no rendering") },
 ];
 

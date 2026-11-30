@@ -627,3 +627,60 @@ fn radial_pair_distances_are_exchange_symmetric() {
         );
     }
 }
+
+/// Review findings on #612 that were correctness issues.
+#[test]
+fn review_regressions() {
+    let s = setup();
+    let p = &s.pool;
+    let sys = s.sys(1);
+    let xi = s.xi(s.i);
+    let m = p.symbol("m", Domain::Integer);
+    // a user symbol named like an internal coordinate would alias it
+    let fake = p.symbol("__mb_m0_0", Domain::Real);
+    let e = p.add(vec![s.xi(m), s.neg(fake)]);
+    assert_eq!(
+        many_body_zero_test(e, &sys, p).unwrap_err().code(),
+        "E-MB-003"
+    );
+    // |exp(I x_i)| = 1: the abs shortcut must not apply to a complex argument
+    let iu = p.imaginary_unit();
+    let psi = product(
+        p.func("abs", vec![p.func("exp", vec![p.mul(vec![iu, xi])])]),
+        s.i,
+        s.one(),
+        s.n,
+        p,
+    )
+    .unwrap();
+    assert_eq!(
+        local_laplacian(psi, &sys, p).unwrap_err().code(),
+        "E-MB-006"
+    );
+    // non-smooth heads and conditionals are refused, not differentiated
+    let psi = p.func("exp", vec![s.ones(p.func("floor", vec![xi]))]);
+    assert_eq!(
+        local_laplacian(psi, &sys, p).unwrap_err().code(),
+        "E-MB-003"
+    );
+    // an N-dependent kinetic coefficient is specialised in the concrete check:
+    // ψ = exp(Σ x_i), V = 0, c = N gives Hψ/ψ = −c·N = −N²
+    let psi = p.func("exp", vec![s.ones(xi)]);
+    let e = s.neg(p.pow(s.n, p.integer(2)));
+    let opts = ManyBodyOptions::new()
+        .with_kinetic(s.n)
+        .with_concrete(vec![2, 3]);
+    let res = verify_many_body(psi, p.integer(0), e, &sys, &opts, p).unwrap();
+    assert_eq!(res.status, VerificationStatus::ExactlyVerified);
+    assert!(res
+        .concrete
+        .iter()
+        .all(|c| c.status == ZeroStatus::ProvedZero));
+    // distinct literal components never alias: d/dx_{1,2} of a sum whose
+    // bound is x_{1,1} is 0, not a refusal
+    let x11 = particle(s.x, s.one(), Some(p.integer(1)), p).unwrap();
+    let x12 = particle(s.x, s.one(), Some(p.integer(2)), p).unwrap();
+    let k = p.symbol("k", Domain::Integer);
+    let sm = super::super::sum::sum(s.one(), k, s.one(), x11, p).unwrap();
+    assert_eq!(crate::diff::diff(sm, x12, p).unwrap().value, p.integer(0));
+}
