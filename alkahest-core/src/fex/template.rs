@@ -9,6 +9,15 @@
 //! * A **leaf** slot computes `Σᵢ αᵢ φ(xᵢ) + β` over all `d` coordinates,
 //!   with `φ` from the unary table. It is evaluated as one contracted node,
 //!   never expanded into `d` DAG nodes. Its parameters are `α₀ … α_{d−1}, β`.
+//! * A **many-body leaf** (a template built with [`Template::many_body`],
+//!   for `N` particles in `D` dimensions, `d = N·D`, particle-major layout
+//!   `x = (x₁, …, x_N)`, `x_m ∈ ℝ^D`) pools one invariant over particles or
+//!   pairs: `α Σ_m φ(|x_m|) + β` (`R`), `α Σ_m φ(|x_m|²) + β` (`R2`),
+//!   `α Σ_{i<j} φ(r_ij) + β` (`P`) or `α Σ_{i<j} φ(r_ij²) + β` (`P2`), with
+//!   `r_ij = |x_i − x_j|` ([`LeafKind`]). One weight is shared by every
+//!   particle or pair, so the leaf is invariant under permutations of the
+//!   particles and under rotations and reflections (`R`, `R2`), or under the
+//!   whole Euclidean group E(D) (`P`, `P2`). Its parameters are `α, β`.
 //! * An **inner unary** slot computes `α·op(s) + β` (parameters `α, β`).
 //! * A **binary** slot computes `a op b` and has no parameters.
 //!
@@ -39,6 +48,83 @@ pub enum SlotKind {
     Binary,
 }
 
+/// What a leaf slot pools over (see the module documentation).
+///
+/// In a shape specification: `L` ([`LeafKind::Coords`]), `R`, `R2`, `P`,
+/// `P2`. The invariant kinds need a particle layout
+/// ([`Template::many_body`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum LeafKind {
+    /// `Σᵢ αᵢ φ(xᵢ) + β` over all `d` coordinates (`L`).
+    Coords,
+    /// `α Σ_m φ(|x_m|) + β` over the particles (`R`).
+    Radial,
+    /// `α Σ_m φ(|x_m|²) + β` over the particles (`R2`).
+    RadialSq,
+    /// `α Σ_{i<j} φ(|x_i − x_j|) + β` over the pairs (`P`).
+    Pair,
+    /// `α Σ_{i<j} φ(|x_i − x_j|²) + β` over the pairs (`P2`).
+    PairSq,
+}
+
+/// Every leaf kind, in a fixed order (indexes per-kind caches).
+pub(crate) const ALL_LEAF_KINDS: [LeafKind; 5] = [
+    LeafKind::Coords,
+    LeafKind::Radial,
+    LeafKind::RadialSq,
+    LeafKind::Pair,
+    LeafKind::PairSq,
+];
+
+impl LeafKind {
+    /// The shape-specification token: `L`, `R`, `R2`, `P` or `P2`.
+    pub fn token(self) -> &'static str {
+        match self {
+            LeafKind::Coords => "L",
+            LeafKind::Radial => "R",
+            LeafKind::RadialSq => "R2",
+            LeafKind::Pair => "P",
+            LeafKind::PairSq => "P2",
+        }
+    }
+
+    /// Parse a token (`L`, `R`, `R2`, `P`, `P2`, any case).
+    pub fn parse(token: &str) -> Option<LeafKind> {
+        Some(match token.trim().to_ascii_uppercase().as_str() {
+            "L" => LeafKind::Coords,
+            "R" => LeafKind::Radial,
+            "R2" => LeafKind::RadialSq,
+            "P" => LeafKind::Pair,
+            "P2" => LeafKind::PairSq,
+            _ => return None,
+        })
+    }
+
+    /// True for the pooled invariant kinds (everything but `Coords`).
+    pub fn is_invariant(self) -> bool {
+        self != LeafKind::Coords
+    }
+
+    /// True for the pair kinds `P`, `P2`.
+    pub fn is_pair(self) -> bool {
+        matches!(self, LeafKind::Pair | LeafKind::PairSq)
+    }
+
+    /// True when `φ` is applied to the squared distance (`R2`, `P2`).
+    pub fn is_squared(self) -> bool {
+        matches!(self, LeafKind::RadialSq | LeafKind::PairSq)
+    }
+
+    /// Position in `ALL_LEAF_KINDS`.
+    pub(crate) fn index(self) -> usize {
+        ALL_LEAF_KINDS
+            .iter()
+            .position(|&k| k == self)
+            .expect("every LeafKind is in ALL_LEAF_KINDS")
+    }
+}
+
 /// One slot of a template.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlotInfo {
@@ -62,11 +148,16 @@ pub(crate) struct PlanNode {
     pub(crate) b: usize,
     /// Offset of the slot's parameters.
     pub(crate) poff: usize,
+    /// What a leaf pools over (`Coords` for non-leaves).
+    pub(crate) leaf: LeafKind,
+    /// Number of leaf weights before the bias: `d` for `Coords`, `1` for
+    /// the invariant kinds (`0` for non-leaves).
+    pub(crate) nw: usize,
 }
 
 #[derive(Clone, Debug)]
 enum ShapeNode {
-    Leaf,
+    Leaf(LeafKind),
     Unary(Box<ShapeNode>),
     Binary(Box<ShapeNode>, Box<ShapeNode>),
 }
@@ -74,7 +165,7 @@ enum ShapeNode {
 impl ShapeNode {
     fn count(&self) -> usize {
         match self {
-            ShapeNode::Leaf => 1,
+            ShapeNode::Leaf(_) => 1,
             ShapeNode::Unary(c) => 1 + c.count(),
             ShapeNode::Binary(l, r) => 1 + l.count() + r.count(),
         }
@@ -82,7 +173,7 @@ impl ShapeNode {
 
     fn spec(&self, out: &mut String) {
         match self {
-            ShapeNode::Leaf => out.push('L'),
+            ShapeNode::Leaf(k) => out.push_str(k.token()),
             ShapeNode::Unary(c) => {
                 out.push_str("U(");
                 c.spec(out);
@@ -135,7 +226,19 @@ impl ShapeParser<'_> {
         })?;
         self.i += 1;
         match c.to_ascii_uppercase() {
-            b'L' => Ok(ShapeNode::Leaf),
+            b'L' => Ok(ShapeNode::Leaf(LeafKind::Coords)),
+            b'R' | b'P' => {
+                let sq = self.s.get(self.i) == Some(&b'2');
+                if sq {
+                    self.i += 1;
+                }
+                Ok(ShapeNode::Leaf(match (c.to_ascii_uppercase(), sq) {
+                    (b'R', false) => LeafKind::Radial,
+                    (b'R', true) => LeafKind::RadialSq,
+                    (_, false) => LeafKind::Pair,
+                    (_, true) => LeafKind::PairSq,
+                }))
+            }
             b'U' => {
                 self.expect(b'(')?;
                 let child = self.node(depth + 1)?;
@@ -152,7 +255,7 @@ impl ShapeParser<'_> {
             }
             other => Err(FexError::Shape {
                 detail: format!(
-                    "unexpected '{}' at position {}; use L, U(..) or B(..,..)",
+                    "unexpected '{}' at position {}; use L, R, R2, P, P2, U(..) or B(..,..)",
                     other as char,
                     self.i - 1
                 ),
@@ -189,6 +292,10 @@ pub struct Template {
     slots: Vec<SlotInfo>,
     pub(crate) plan: Vec<PlanNode>,
     n_params: usize,
+    /// `(N, D)` for a many-body template.
+    particles: Option<(usize, usize)>,
+    /// The leaf kind of each slot (`None` for inner slots).
+    slot_leaf: Vec<Option<LeafKind>>,
 }
 
 impl Template {
@@ -199,6 +306,62 @@ impl Template {
         unary: &[UnaryOp],
         binary: &[BinaryOp],
         dim: usize,
+    ) -> Result<Template, FexError> {
+        Template::build(shape, unary, binary, dim, None)
+    }
+
+    /// A many-body template for `n_particles` particles in `particle_dim`
+    /// dimensions: `d = N·D` coordinates in particle-major order
+    /// (`x[m·D + a]` is coordinate `a` of particle `m`). The shape may use
+    /// the invariant leaves `R`, `R2`, `P`, `P2` ([`LeafKind`]) as well as
+    /// `L`.
+    pub fn many_body(
+        shape: &str,
+        unary: &[UnaryOp],
+        binary: &[BinaryOp],
+        n_particles: usize,
+        particle_dim: usize,
+    ) -> Result<Template, FexError> {
+        if n_particles == 0 || particle_dim == 0 {
+            return Err(FexError::Dimension {
+                detail: format!(
+                    "a many-body template needs at least one particle and one dimension, got N = {n_particles}, D = {particle_dim}"
+                ),
+            });
+        }
+        let dim = n_particles
+            .checked_mul(particle_dim)
+            .ok_or_else(|| FexError::Dimension {
+                detail: "N·D overflows".into(),
+            })?;
+        Template::build(shape, unary, binary, dim, Some((n_particles, particle_dim)))
+    }
+
+    /// [`Template::many_body`] with operator names.
+    pub fn many_body_from_names(
+        shape: &str,
+        unary: &[&str],
+        binary: &[&str],
+        n_particles: usize,
+        particle_dim: usize,
+    ) -> Result<Template, FexError> {
+        let u = unary
+            .iter()
+            .map(|s| UnaryOp::parse(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        let b = binary
+            .iter()
+            .map(|s| BinaryOp::parse(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        Template::many_body(shape, &u, &b, n_particles, particle_dim)
+    }
+
+    fn build(
+        shape: &str,
+        unary: &[UnaryOp],
+        binary: &[BinaryOp],
+        dim: usize,
+        particles: Option<(usize, usize)>,
     ) -> Result<Template, FexError> {
         let text = shape_preset(shape).unwrap_or(shape);
         let mut p = ShapeParser {
@@ -231,18 +394,24 @@ impl Template {
             });
         }
         let mut has_binary = false;
-        fn scan(n: &ShapeNode, b: &mut bool) {
+        let mut has_invariant = false;
+        fn scan(n: &ShapeNode, b: &mut bool, inv: &mut bool) {
             match n {
-                ShapeNode::Leaf => {}
-                ShapeNode::Unary(c) => scan(c, b),
+                ShapeNode::Leaf(k) => *inv |= k.is_invariant(),
+                ShapeNode::Unary(c) => scan(c, b, inv),
                 ShapeNode::Binary(l, r) => {
                     *b = true;
-                    scan(l, b);
-                    scan(r, b);
+                    scan(l, b, inv);
+                    scan(r, b, inv);
                 }
             }
         }
-        scan(&root, &mut has_binary);
+        scan(&root, &mut has_binary, &mut has_invariant);
+        if has_invariant && particles.is_none() {
+            return Err(FexError::Shape {
+                detail: "the invariant leaves R, R2, P, P2 need a particle layout; build the template with many_body (particles = (N, D))".into(),
+            });
+        }
         if has_binary && binary.is_empty() {
             return Err(FexError::Shape {
                 detail: "the shape has binary slots but the binary table is empty".into(),
@@ -251,26 +420,37 @@ impl Template {
 
         // Slot numbering: in-order. Parameters follow slot order.
         let mut kinds: Vec<SlotKind> = Vec::new();
-        fn inorder(n: &ShapeNode, kinds: &mut Vec<SlotKind>) {
+        let mut slot_leaf: Vec<Option<LeafKind>> = Vec::new();
+        fn inorder(n: &ShapeNode, kinds: &mut Vec<SlotKind>, lk: &mut Vec<Option<LeafKind>>) {
             match n {
-                ShapeNode::Leaf => kinds.push(SlotKind::Leaf),
+                ShapeNode::Leaf(k) => {
+                    kinds.push(SlotKind::Leaf);
+                    lk.push(Some(*k));
+                }
                 ShapeNode::Unary(c) => {
-                    inorder(c, kinds);
+                    inorder(c, kinds, lk);
                     kinds.push(SlotKind::Unary);
+                    lk.push(None);
                 }
                 ShapeNode::Binary(l, r) => {
-                    inorder(l, kinds);
+                    inorder(l, kinds, lk);
                     kinds.push(SlotKind::Binary);
-                    inorder(r, kinds);
+                    lk.push(None);
+                    inorder(r, kinds, lk);
                 }
             }
         }
-        inorder(&root, &mut kinds);
+        inorder(&root, &mut kinds, &mut slot_leaf);
+        let n_weights = |lk: Option<LeafKind>| match lk {
+            Some(LeafKind::Coords) => dim,
+            Some(_) => 1,
+            None => 0,
+        };
         let mut slots = Vec::with_capacity(kinds.len());
         let mut off = 0;
-        for &k in &kinds {
+        for (s, &k) in kinds.iter().enumerate() {
             let n = match k {
-                SlotKind::Leaf => dim + 1,
+                SlotKind::Leaf => n_weights(slot_leaf[s]) + 1,
                 SlotKind::Unary => 2,
                 SlotKind::Binary => 0,
             };
@@ -292,7 +472,7 @@ impl Template {
             slots: &[SlotInfo],
         ) -> usize {
             match n {
-                ShapeNode::Leaf => {
+                ShapeNode::Leaf(k) => {
                     let slot = *next_slot;
                     *next_slot += 1;
                     plan.push(PlanNode {
@@ -301,6 +481,8 @@ impl Template {
                         a: usize::MAX,
                         b: usize::MAX,
                         poff: slots[slot].param_offset,
+                        leaf: *k,
+                        nw: slots[slot].n_params - 1,
                     });
                     plan.len() - 1
                 }
@@ -314,6 +496,8 @@ impl Template {
                         a,
                         b: usize::MAX,
                         poff: slots[slot].param_offset,
+                        leaf: LeafKind::Coords,
+                        nw: 0,
                     });
                     plan.len() - 1
                 }
@@ -328,6 +512,8 @@ impl Template {
                         a,
                         b,
                         poff: slots[slot].param_offset,
+                        leaf: LeafKind::Coords,
+                        nw: 0,
                     });
                     plan.len() - 1
                 }
@@ -345,6 +531,8 @@ impl Template {
             slots,
             plan,
             n_params: off,
+            particles,
+            slot_leaf,
         })
     }
 
@@ -374,6 +562,22 @@ impl Template {
     /// The dimension `d` (number of coordinates each leaf sums over).
     pub fn dim(&self) -> usize {
         self.dim
+    }
+
+    /// `(N, D)` for a many-body template ([`Template::many_body`]).
+    pub fn particles(&self) -> Option<(usize, usize)> {
+        self.particles
+    }
+
+    /// What leaf slot `slot` pools over (`None` for inner slots or an
+    /// out-of-range index).
+    pub fn leaf_kind(&self, slot: usize) -> Option<LeafKind> {
+        self.slot_leaf.get(slot).copied().flatten()
+    }
+
+    /// True when some leaf is a pooled invariant (`R`, `R2`, `P`, `P2`).
+    pub fn has_invariant_leaves(&self) -> bool {
+        self.slot_leaf.iter().flatten().any(|k| k.is_invariant())
     }
 
     /// The unary table.
@@ -473,7 +677,8 @@ impl Template {
             let n = t.plan[k];
             match n.kind {
                 SlotKind::Leaf => {
-                    out.push_str("L[");
+                    out.push_str(n.leaf.token());
+                    out.push('[');
                     out.push_str(t.unary_at(e, n.slot).name());
                     out.push(']');
                 }
@@ -567,6 +772,31 @@ impl Template {
         let mut vals: Vec<ExprId> = Vec::with_capacity(self.plan.len());
         for n in &self.plan {
             let v = match n.kind {
+                SlotKind::Leaf if n.leaf.is_invariant() => {
+                    let phi = self.unary_at(e, n.slot);
+                    let mut terms = Vec::with_capacity(2);
+                    if let Some(w) = params[n.poff] {
+                        let pooled: Vec<ExprId> = self
+                            .invariant_args(n.leaf, coords, pool)
+                            .into_iter()
+                            .map(|a| phi.apply_expr(a, pool))
+                            .collect();
+                        let s = match pooled.len() {
+                            0 => zero,
+                            1 => pooled[0],
+                            _ => pool.add(pooled),
+                        };
+                        terms.push(pool.mul(vec![w, s]));
+                    }
+                    if let Some(b) = params[n.poff + 1] {
+                        terms.push(b);
+                    }
+                    match terms.len() {
+                        0 => zero,
+                        1 => terms[0],
+                        _ => pool.add(terms),
+                    }
+                }
                 SlotKind::Leaf => {
                     let phi = self.unary_at(e, n.slot);
                     let mut terms = Vec::with_capacity(self.dim + 1);
@@ -597,5 +827,66 @@ impl Template {
             vals.push(v);
         }
         Ok(*vals.last().expect("a template has at least one node"))
+    }
+
+    /// The pooled invariants of a many-body leaf as expressions in
+    /// `coords`: `|x_m|` (written `(Σ_a x_{m,a}²)^{1/2}`) or `|x_m|²` per
+    /// particle; `r_ij` or `r_ij²` per pair `i < j`, pairs in lexicographic
+    /// order. Empty for `Coords` or a template without a particle layout.
+    pub fn invariant_args(
+        &self,
+        kind: LeafKind,
+        coords: &[ExprId],
+        pool: &ExprPool,
+    ) -> Vec<ExprId> {
+        let Some((np, pd)) = self.particles else {
+            return Vec::new();
+        };
+        if coords.len() != np * pd {
+            return Vec::new();
+        }
+        let two = pool.integer(2);
+        let half = pool.rational(1, 2);
+        let sq_norm = |parts: Vec<ExprId>| -> ExprId {
+            let sq: Vec<ExprId> = parts.into_iter().map(|p| pool.pow(p, two)).collect();
+            if sq.len() == 1 {
+                sq[0]
+            } else {
+                pool.add(sq)
+            }
+        };
+        let finish = |s: ExprId| -> ExprId {
+            if kind.is_squared() {
+                s
+            } else {
+                pool.pow(s, half)
+            }
+        };
+        let mut out = Vec::new();
+        match kind {
+            LeafKind::Coords => {}
+            LeafKind::Radial | LeafKind::RadialSq => {
+                for m in 0..np {
+                    out.push(finish(sq_norm(coords[m * pd..(m + 1) * pd].to_vec())));
+                }
+            }
+            LeafKind::Pair | LeafKind::PairSq => {
+                let neg = pool.integer(-1);
+                for i in 0..np {
+                    for j in i + 1..np {
+                        let parts = (0..pd)
+                            .map(|a| {
+                                pool.add(vec![
+                                    coords[i * pd + a],
+                                    pool.mul(vec![neg, coords[j * pd + a]]),
+                                ])
+                            })
+                            .collect();
+                        out.push(finish(sq_norm(parts)));
+                    }
+                }
+            }
+        }
+        out
     }
 }

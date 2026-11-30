@@ -70,7 +70,7 @@ and the committor or PIDE paper when you use `Problem.dirichlet` or
 
 | name | what it does |
 |---|---|
-| `Template` | the tree shape, the operator tables (`0 1 id sq cube quartic exp sin cos tanh log abs`, `+ * - /`) and the dimension; `Template.instantiate(e, θ)` gives an ordinary `Expr` |
+| `Template` | the tree shape, the operator tables (`0 1 id sq cube quartic exp sin cos tanh log abs`, `+ * - /`) and the dimension, or a particle layout with the many-body leaves `R`, `R2`, `P`, `P2` (below); `Template.instantiate(e, θ)` gives an ordinary `Expr` |
 | `Problem` | the PDE: `poisson`, the linear conservation law, cubic Schrödinger, the Rayleigh-quotient eigenproblem, `dirichlet` (Ritz energy), `pide` (integro-differential equations with Gaussian jumps), or any operator written in `Jet` symbols (`Problem.from_operator`) |
 | `Evaluator` | computes `u`, `∇u`, `Δu`, the residuals and the full Jacobian in `θ` for a batch of candidates and points in one parallel float64 pass (a fused Forward-Laplacian, O(d) per node); scoring a new candidate never compiles anything |
 | `fit` | Levenberg–Marquardt on the exact Jacobian, or Adam / BFGS |
@@ -153,3 +153,83 @@ but `finalize` verifies a solution against the exact integral
 it. On the paper's two high-dimensional examples `u = |x|²/d` is recovered at
 every `d` from 2 to 100 (eq. 32) and from 25 to 100 (eq. 33), and proved for
 every `d`.
+
+## Many-body leaves
+
+For `N` particles in `D` dimensions (`d = N·D` coordinates, particle-major:
+`x[m·D + a]` is coordinate `a` of particle `m`), a template built with
+`particles=(N, D)` may also use four pooled leaves. One weight is shared by
+every particle or pair, so each leaf is invariant under permutations of the
+particles and under rotations and reflections:
+
+| token | leaf | parameters |
+|---|---|---|
+| `R` | `α Σ_m φ(\|x_m\|) + β` | `α, β` |
+| `R2` | `α Σ_m φ(\|x_m\|²) + β` | `α, β` |
+| `P` | `α Σ_{i<j} φ(r_ij) + β`, `r_ij = \|x_i − x_j\|` | `α, β` |
+| `P2` | `α Σ_{i<j} φ(r_ij²) + β` | `α, β` |
+
+Trees combine them as usual: `B(P,R2)` with `+` under `u = e^v` is the
+Jastrow form `ψ = exp(Σ_{i<j} u(r_ij) + Σ_m w(|x_m|))`, `B(U(P),U(R2))`
+with `*` is a product of two such factors, and `L` leaves can sit beside
+them. The evaluator tabulates the jet `(S, ∇S, ΔS)` of each pooled
+invariant once per operator and point set, with
+`ΔΣ_{i<j} φ(r_ij) = Σ_{i<j} 2(φ''(r_ij) + (D−1)φ'(r_ij)/r_ij)`. The O(N²·D)
+pair sum is therefore paid once, and scoring a candidate costs O(N·D) per
+point, as for a coordinate leaf. A coincidence `r_ij = 0` makes the `P` and
+`R` jets non-finite, so the candidate scores `+inf`. `P2` and `R2` have no
+such division. `fex.TorchEvaluator` supports these leaves too.
+
+`fex.Problem.many_body(N, D, one_body=, pair=)` is
+`H = −½ Σ_m Δ_m + Σ_m V₁(|x_m|) + Σ_{i<j} V₂(r_ij)`, with `V₁` and `V₂` given
+as functions of the distance. With `form="log"` (the default) it is the
+equation for `v = log ψ`, `−½(Δv + |∇v|²) + V = E`, under the centred
+least-squares loss. With `form="rayleigh"` it is the Rayleigh quotient of
+`2H`.
+
+That equation is also solved by growing or singular functions. For
+example, Calogero–Moser with `λ → 1 − λ` gives a solution that is singular
+at coincidences. `fex.solve_many_body` therefore refits the best skeleton
+from sign-flipped starts and keeps the lowest-energy solution that decays
+outwards and is not singular at coincidences. That choice is a heuristic
+on sample points, not a proof of normalisability.
+
+`fex.finalize_many_body` snaps the parameters to exact constants
+(rationals, the constants of `snap_candidates`, and quadratic surds
+`p + q√m` found by LLL). It then **derives** the energy exactly: it proves
+that `−½(Δv + |∇v|²) + V` reduces to a constant at the fitted `N`. The
+residual is assembled summand by summand, expanded, grouped by the
+particles each term involves and simplified group by group, so the cost
+grows like `N³`. This is an exact proof at the fitted `N`; nothing is
+sampled.
+
+<!-- doc-check: needs numpy -->
+```python
+import numpy as np
+from alkahest import fex
+
+# Calogero–Moser: H = −½Σ∂ᵢ² + ½Σxᵢ² + λ(λ−1)Σ_{i<j}(xᵢ−xⱼ)⁻², λ = 2
+n = 5
+prob = fex.Problem.many_body(n, 1, one_body=lambda r: r**2 / 2, pair=lambda r: 2 / r**2)
+tpl = fex.Template.many_body("B(P,R2)", n, 1)
+rng = np.random.default_rng(0)
+pts = fex.sample_particles(400, n, 1, min_distance=0.05, rng=rng)
+res = fex.solve_many_body(tpl, prob, pts, epochs=30, batch=32, rng=rng)
+out = fex.finalize_many_body(res, prob, template=tpl, points=pts)
+out["energy"]                     # 45/2  (= ωN/2 + ωλN(N−1)/2)
+out["verification"]["status"]     # 'exactly_verified'
+```
+
+The pair-leaf Jastrow form and the energy formula are those of F. Calogero,
+*Solution of the one-dimensional N-body problems with quadratic and/or
+inversely quadratic pair potentials*, J. Math. Phys. 12, 419 (1971). For
+`N` coupled oscillators (`V₂ = k r²/2`, the Moshinsky model generalised)
+the same pipeline recovers
+`log ψ = −ω/2 Σ|x_m|² − (Ω−ω)/(2N) Σ r_ij²` with `Ω = √(ω² + kN)` and
+`E₀ = D/2 (ω + (N−1)Ω)`, an exact quadratic surd, at every `N` from 2 to 10
+(`benchmarks/fex/bench_many_body.py`).
+
+For a sampler, `Evaluator.value_jacobian(e, θ, points)` gives `∂u/∂θ` at
+arbitrary points. `Evaluator.jet_vjp(e, θ, points, seeds)` gives
+`Σ_p seeds_p · ∂(u, Δu, ∇u)_p/∂θ`, for example the gradient of a mean local
+energy.

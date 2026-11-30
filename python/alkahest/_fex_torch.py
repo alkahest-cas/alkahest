@@ -11,6 +11,12 @@ with the same fused Forward-Laplacian recursion as the Rust interpreter:
   ``(g(s), g'(s)∇s, g''(s)|∇s|² + g'(s)Δs)``; binary slots use the sum and
   product rules (``Δ(ab) = aΔb + bΔa + 2∇a·∇b``).
 
+Many-body leaves (``R``, ``R2``, ``P``, ``P2``, see
+:class:`~alkahest.fex.Template`) are ``α S + β`` with the pooled invariant's
+jet ``(S, ΔS, ∇S)`` tabulated once per operator and point set (the pair sum
+is one vectorised ``(points, pairs, D)`` pass, in chunks); their Gram terms
+with other leaves are ``∇S_ℓ·∇S_m`` and ``φ'_ℓ(x) ⊙ ∇S_m`` tables.
+
 Each slot's operator is chosen per candidate by its opcode, so one compiled
 graph scores any mix of skeletons, and the parameter gradient of the loss
 comes from autograd over the batch (candidates are independent). It runs
@@ -125,6 +131,10 @@ class TorchEvaluator:
             raise _err(f"loss {problem.loss!r} is not supported on the torch evaluator")
         if spec.get("second_order") is not None:
             raise _err("a non-diagonal second-order form is not supported on the torch evaluator")
+        self.leaf_kinds = list(getattr(template, "leaf_kinds", None) or [])
+        self.particles = getattr(template, "particles", None)
+        if any(k not in (None, "L") for k in self.leaf_kinds) and problem.time is not None:
+            raise _err("many-body leaves need a problem without a time coordinate")
         self.template = template
         self.problem = problem
         self.device = torch.device(device)
@@ -206,6 +216,19 @@ class TorchEvaluator:
             self._tables[key] = self.expr_op["a"] * self._table(k, "int")[1]
         return self._tables[key]
 
+    def _inv_coeff_table(self, kind: str, k: int) -> Any:
+        """``Σᵢ aᵢ(x_p) ∂ᵢS(x_p)`` for a many-body leaf (interior points)."""
+        key = ("invcoeff", kind, k)
+        if key not in self._tables:
+            g = self._inv_table(kind, k, "int")[2]
+            self._tables[key] = (self.expr_op["a"] * g).sum(-1, keepdim=True)
+        return self._tables[key]
+
+    def _kind(self, slot: int) -> str:
+        if slot < len(self.leaf_kinds) and self.leaf_kinds[slot] is not None:
+            return self.leaf_kinds[slot]
+        return "L"
+
     # -- forward ------------------------------------------------------------
 
     def _groups(self, ops: Any) -> tuple[list, Any]:
@@ -249,12 +272,43 @@ class TorchEvaluator:
             self._group_cache[ck] = hit
         return hit[1]
 
-    def _pair_table(self, k: int, k2: int, boundary: Any) -> Any:
-        key = ("pair", min(k, k2), max(k, k2), _block_name(boundary))
+    def _pair_table(self, k: int, k2: int, boundary: Any, kind: str = "L", kind2: str = "L") -> Any:
+        if kind == "L" and kind2 == "L":
+            key = ("pair", min(k, k2), max(k, k2), _block_name(boundary))
+            if key not in self._tables:
+                t1 = self._table(k, boundary)[1]
+                t2 = self._table(k2, boundary)[1]
+                self._tables[key] = t1 * t2 * self.mask
+            return self._tables[key]
+        # A many-body leaf's "φ'" is ∇S (no time coordinate, so no mask).
+        key = ("mbpair", (kind, k), (kind2, k2), _block_name(boundary))
         if key not in self._tables:
-            t1 = self._table(k, boundary)[1]
-            t2 = self._table(k2, boundary)[1]
-            self._tables[key] = t1 * t2 * self.mask
+            g1 = (
+                self._table(k, boundary)[1]
+                if kind == "L"
+                else self._inv_table(kind, k, boundary)[2]
+            )
+            g2 = (
+                self._table(k2, boundary)[1]
+                if kind2 == "L"
+                else self._inv_table(kind2, k2, boundary)[2]
+            )
+            t = g1 * g2
+            if kind != "L" and kind2 != "L":
+                t = t.sum(-1, keepdim=True)
+            self._tables[key] = t
+        return self._tables[key]
+
+    def _inv_table(self, kind: str, k: int, boundary: Any) -> tuple[Any, Any, Any]:
+        """``(S, ΔS, ∇S)`` of the pooled invariant ``kind`` with operator
+        ``k`` at every point of the block: shapes ``(n, 1)``, ``(n, 1)``,
+        ``(n, d)``."""
+        block = _block_name(boundary)
+        key = ("inv", kind, k, block)
+        if key not in self._tables:
+            self._tables[key] = _invariant_jets(
+                self.torch, self._blocks[block], self.particles, kind, _UNARY[self.unary[k]]
+            )
         return self._tables[key]
 
     def _forward(self, e: Any, th: Any, boundary: Any, order: int):
@@ -278,10 +332,13 @@ class TorchEvaluator:
             if key not in gram:
                 ww = W[key[0]] * W[key[1]]
                 pair = self._pair_column(e, key)
+                k1, k2 = self._kind(key[0]), self._kind(key[1])
                 gram[key] = self._grouped_mm(
                     pair,
                     ww,
-                    lambda p: self._pair_table(p // len(self.unary), p % len(self.unary), boundary),
+                    lambda p: self._pair_table(
+                        p // len(self.unary), p % len(self.unary), boundary, k1, k2
+                    ),
                 )
             return gram[key]
 
@@ -305,7 +362,23 @@ class TorchEvaluator:
             node = self.tree[s]
             o = self.offs[s]
             ops = self._column(e, s)
-            if node["kind"] == "leaf":
+            if node["kind"] == "leaf" and self._kind(s) != "L":
+                kind = self._kind(s)
+                w = th[:, o : o + 1]
+                W[s] = w
+                u = self._grouped_mm(
+                    ops, w, lambda k, kind=kind: self._inv_table(kind, k, boundary)[0]
+                )
+                u = u + th[:, o + 1][:, None]
+                lap = (
+                    self._grouped_mm(
+                        ops, w, lambda k, kind=kind: self._inv_table(kind, k, boundary)[1]
+                    )
+                    if order >= 2
+                    else None
+                )
+                vals[s] = (u, lap, {s: torch.ones_like(u)} if order else {})
+            elif node["kind"] == "leaf":
                 w = th[:, o : o + d]
                 W[s] = w
                 u = self._grouped_mm(ops, w, lambda k: self._table(k, boundary)[0])
@@ -323,12 +396,14 @@ class TorchEvaluator:
                 fv = torch.zeros_like(su)
                 d1 = torch.zeros_like(su)
                 d2 = torch.zeros_like(su)
-                for k, _idx in self._groups(ops)[0]:
-                    sel = (ops == k)[:, None]
-                    v0, v1, v2 = _UNARY[self.unary[int(k)]](su)
-                    fv = torch.where(sel, v0, fv)
-                    d1 = torch.where(sel, v1, d1)
-                    d2 = torch.where(sel, v2, d2)
+                for k, idx in self._groups(ops)[0]:
+                    # Only the candidates that hold op k: evaluating it on the
+                    # others (an exp overflowing where a log is selected)
+                    # would send 0·∞ = NaN into their gradients.
+                    v0, v1, v2 = _UNARY[self.unary[int(k)]](su[idx])
+                    fv = fv.index_copy(0, idx, v0)
+                    d1 = d1.index_copy(0, idx, v1)
+                    d2 = d2.index_copy(0, idx, v2)
                 u = a * fv + b
                 c = scale(sc, a * d1)
                 lap = a * (d2 * dot(sc, sc) + d1 * sl) if order >= 2 else None
@@ -425,7 +500,13 @@ class TorchEvaluator:
         r = op["F0"](env)
         if op["a"] is not None:
             for leaf, cl in c.items():
-                r = r + cl * self._grouped_mm(self._column(e, leaf), W[leaf], self._coeff_table)
+                kind = self._kind(leaf)
+                tab = (
+                    self._coeff_table
+                    if kind == "L"
+                    else (lambda k, kind=kind: self._inv_coeff_table(kind, k))
+                )
+                r = r + cl * self._grouped_mm(self._column(e, leaf), W[leaf], tab)
         if op["b"] is not None:
             r = r + op["b"](env) * dot(c, c)
         for block, cu, clap in self.nonlocal_terms:
@@ -524,6 +605,47 @@ class TorchEvaluator:
                     FitResult([int(v) for v in en[j]], bt[j], float(bl[j]), max_iter, max_iter + 1)
                 )
         return results
+
+
+def _invariant_jets(torch: Any, x: Any, particles: Any, kind: str, phi: Any) -> tuple:
+    """``(S, ΔS, ∇S)`` of a pooled invariant at every row of ``x`` (``n × N·D``):
+    ``(n, 1)``, ``(n, 1)``, ``(n, N·D)``; the pair sum is vectorised over a
+    chunk of points at a time, as ``(points, pairs, D)`` tensors."""
+    n_p, dd = particles
+    n = x.shape[0]
+    pairs = kind in ("P", "P2")
+    sq = kind in ("R2", "P2")
+    if pairs:
+        iu = torch.triu_indices(n_p, n_p, 1, device=x.device)
+        n_terms = iu.shape[1]
+    else:
+        n_terms = n_p
+    chunk = max(1, int(4_000_000 // max(1, n_terms * dd)))
+    S, L, G = [], [], []
+    for p0 in range(0, n, chunk):
+        xs = x[p0 : p0 + chunk].reshape(-1, n_p, dd)
+        delta = xs[:, iu[0], :] - xs[:, iu[1], :] if pairs else xs
+        s = (delta * delta).sum(-1)
+        if sq:
+            f0, f1, f2 = phi(s)
+            lap = 4 * s * f2 + 2 * dd * f1
+            g = (2 * f1)[..., None] * delta
+        else:
+            r = torch.sqrt(s)
+            f0, f1, f2 = phi(r)
+            lap = f2 + ((dd - 1) * f1 / r if dd > 1 else 0.0)
+            g = (f1 / r)[..., None] * delta
+        if pairs:
+            lap = 2 * lap
+            grad = torch.zeros_like(xs)
+            grad.index_add_(1, iu[0], g)
+            grad.index_add_(1, iu[1], -g)
+        else:
+            grad = g
+        S.append(f0.sum(-1, keepdim=True))
+        L.append(lap.sum(-1, keepdim=True))
+        G.append(grad.reshape(xs.shape[0], n_p * dd))
+    return torch.cat(S), torch.cat(L), torch.cat(G)
 
 
 def _block_name(b: Any) -> str:

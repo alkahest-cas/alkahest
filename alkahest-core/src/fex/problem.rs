@@ -568,6 +568,7 @@ pub struct Problem {
     pub(crate) loss: LossKind,
     pub(crate) second_order: Option<SecondOrderForm>,
     pub(crate) nonlocal: Vec<NonlocalTerm>,
+    pub(crate) particles: Option<(usize, usize)>,
 }
 
 impl Problem {
@@ -602,6 +603,7 @@ impl Problem {
             loss: LossKind::LeastSquares,
             second_order: None,
             nonlocal: Vec::new(),
+            particles: None,
         })
     }
 
@@ -653,6 +655,35 @@ impl Problem {
         }
         self.nonlocal = terms;
         Ok(self)
+    }
+
+    /// Declare the coordinates as `n_particles` particles in
+    /// `particle_dim` dimensions, particle-major (`x[m·D + a]`), so that an
+    /// evaluator checks a many-body template against it. `N·D` must be the
+    /// dimension.
+    pub fn with_particles(
+        mut self,
+        n_particles: usize,
+        particle_dim: usize,
+    ) -> Result<Problem, FexError> {
+        if n_particles == 0
+            || particle_dim == 0
+            || n_particles.checked_mul(particle_dim) != Some(self.dim)
+        {
+            return Err(FexError::Dimension {
+                detail: format!(
+                    "N = {n_particles} particles in D = {particle_dim} dimensions do not make dimension {}",
+                    self.dim
+                ),
+            });
+        }
+        self.particles = Some((n_particles, particle_dim));
+        Ok(self)
+    }
+
+    /// `(N, D)` when the problem declares a particle layout.
+    pub fn particles(&self) -> Option<(usize, usize)> {
+        self.particles
     }
 
     /// The nonlocal terms (empty for a local PDE).

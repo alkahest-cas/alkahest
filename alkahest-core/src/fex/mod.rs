@@ -10,7 +10,9 @@
 //! * [`Template`] — the template IR (R1): tree shape, operator tables
 //!   ([`UnaryOp`], [`BinaryOp`]), leaves `Σᵢ αᵢ φ(xᵢ) + β` contracted over
 //!   the `d` coordinates, and [`Template::instantiate`] to an ordinary
-//!   Alkahest expression;
+//!   Alkahest expression; with a particle layout ([`Template::many_body`]),
+//!   the pooled permutation- and rotation-invariant leaves `R`, `R2`, `P`,
+//!   `P2` ([`LeafKind`]) over particles and pairs;
 //! * [`canonical_key`], [`DedupCache`], [`redundant_params`],
 //!   [`same_function`] — canonicalisation and deduplication (R5);
 //! * [`Evaluator`] — the template interpreter (R2–R4): fused exact
@@ -41,6 +43,8 @@ mod template;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_many_body;
 
 pub use canon::{
     canonical_key, canonical_skeletons, redundant_params, same_function, DedupCache, DedupEntry,
@@ -53,4 +57,4 @@ pub use problem::{
     CompiledOperatorHandle, CoordFn, JetSymbols, LinearOperator, LossKind, NonlocalTerm,
     PdeOperator, Problem, ScalarField, SecondOrderForm,
 };
-pub use template::{shape_preset, SlotInfo, SlotKind, Template, MAX_TEMPLATE_NODES};
+pub use template::{shape_preset, LeafKind, SlotInfo, SlotKind, Template, MAX_TEMPLATE_NODES};

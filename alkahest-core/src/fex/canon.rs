@@ -41,14 +41,14 @@ use crate::simplify::zero::{zero_test, ZeroStatus};
 
 use super::error::FexError;
 use super::ops::{BinaryOp, UnaryOp};
-use super::template::{SlotKind, Template};
+use super::template::{LeafKind, SlotKind, Template};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Term {
     /// A free constant.
     C,
-    /// A leaf with a non-constant `φ`.
-    Leaf(UnaryOp),
+    /// A leaf with a non-constant `φ` (and what it pools over).
+    Leaf(LeafKind, UnaryOp),
     /// `α·op(T) + β`.
     Un(UnaryOp, Box<Term>),
     /// A sum, flattened and sorted.
@@ -64,7 +64,7 @@ enum Term {
 impl Term {
     fn scale_closed(&self) -> bool {
         match self {
-            Term::C | Term::Leaf(_) | Term::Un(..) => true,
+            Term::C | Term::Leaf(..) | Term::Un(..) => true,
             Term::Sum(v) => v.iter().all(Term::scale_closed),
             Term::Diff(a, b) => a.scale_closed() && b.scale_closed(),
             Term::Prod(v) => v.iter().any(Term::scale_closed),
@@ -74,7 +74,7 @@ impl Term {
 
     fn shift_closed(&self) -> bool {
         match self {
-            Term::C | Term::Leaf(_) | Term::Un(..) => true,
+            Term::C | Term::Leaf(..) | Term::Un(..) => true,
             Term::Sum(v) => v.iter().any(Term::shift_closed),
             Term::Diff(a, b) => a.shift_closed() || b.shift_closed(),
             Term::Prod(_) | Term::Quot(..) => false,
@@ -84,8 +84,8 @@ impl Term {
     fn write(&self, out: &mut String) {
         match self {
             Term::C => out.push('c'),
-            Term::Leaf(phi) => {
-                let _ = write!(out, "L[{}]", phi.name());
+            Term::Leaf(kind, phi) => {
+                let _ = write!(out, "{}[{}]", kind.token(), phi.name());
             }
             Term::Un(op, t) => {
                 out.push_str(op.name());
@@ -124,11 +124,11 @@ impl Term {
     }
 }
 
-fn leaf(phi: UnaryOp) -> Term {
+fn leaf(kind: LeafKind, phi: UnaryOp) -> Term {
     if phi.is_constant() {
         Term::C
     } else {
-        Term::Leaf(phi)
+        Term::Leaf(kind, phi)
     }
 }
 
@@ -165,7 +165,7 @@ fn sum(terms: Vec<Term>) -> Term {
             out.push(t);
             continue;
         }
-        if matches!(t, Term::Leaf(_)) && out.contains(&t) {
+        if matches!(t, Term::Leaf(..)) && out.contains(&t) {
             continue;
         }
         out.push(t);
@@ -228,7 +228,7 @@ fn term_of(t: &Template, e: &[usize]) -> Vec<Term> {
     let mut vals: Vec<Term> = Vec::with_capacity(t.plan.len());
     for n in &t.plan {
         let v = match n.kind {
-            SlotKind::Leaf => leaf(t.unary_at(e, n.slot)),
+            SlotKind::Leaf => leaf(n.leaf, t.unary_at(e, n.slot)),
             SlotKind::Unary => unary(t.unary_at(e, n.slot), vals[n.a].clone()),
             SlotKind::Binary => {
                 let (a, b) = (vals[n.a].clone(), vals[n.b].clone());
@@ -259,7 +259,6 @@ pub fn canonical_key(t: &Template, e: &[usize]) -> Result<String, FexError> {
 /// `Some(v)` when `θ_k` may be fixed at `v`.
 pub fn redundant_params(t: &Template, e: &[usize]) -> Result<Vec<Option<f64>>, FexError> {
     t.check_opcodes(e)?;
-    let dim = t.dim();
     let mut fixed: Vec<Option<f64>> = vec![None; t.n_params()];
     let vals = term_of(t, e);
     // Is plan node k (as built) a bare leaf or unary node, i.e. an affine
@@ -271,7 +270,7 @@ pub fn redundant_params(t: &Template, e: &[usize]) -> Result<Vec<Option<f64>>, F
                 let phi = t.unary_at(e, n.slot);
                 if phi.is_constant() {
                     // Σαᵢ·c + β: only β matters.
-                    for i in 0..dim {
+                    for i in 0..n.nw {
                         fixed[n.poff + i] = Some(0.0);
                     }
                 }
@@ -299,7 +298,7 @@ pub fn redundant_params(t: &Template, e: &[usize]) -> Result<Vec<Option<f64>>, F
                     let rb = &t.plan[n.b];
                     let lb = &t.plan[n.a];
                     let beta = |m: &super::template::PlanNode| match m.kind {
-                        SlotKind::Leaf => m.poff + dim,
+                        SlotKind::Leaf => m.poff + m.nw,
                         _ => m.poff + 1,
                     };
                     let right_const = vals[n.b] == Term::C;
