@@ -10,7 +10,9 @@
 //! * [`Template`] — the template IR (R1): tree shape, operator tables
 //!   ([`UnaryOp`], [`BinaryOp`]), leaves `Σᵢ αᵢ φ(xᵢ) + β` contracted over
 //!   the `d` coordinates, and [`Template::instantiate`] to an ordinary
-//!   Alkahest expression;
+//!   Alkahest expression; with a particle layout ([`Template::many_body`]),
+//!   the pooled permutation- and rotation-invariant leaves `R`, `R2`, `P`,
+//!   `P2` ([`LeafKind`]) over particles and pairs;
 //! * [`canonical_key`], [`DedupCache`], [`redundant_params`],
 //!   [`same_function`] — canonicalisation and deduplication (R5);
 //! * [`Evaluator`] — the template interpreter (R2–R4): fused exact
