@@ -107,17 +107,26 @@ __all__ = [
     "PAPER_UNARY",
     "BidiagonalDiffusion",  # noqa: F822 (module __getattr__, from _fex_pide)
     "Evaluator",
+    "FexAnsatz",  # noqa: F822 (module __getattr__, from _fex_vmc)
     "FexError",
     "FitResult",
+    "FixedFactor",  # noqa: F822 (module __getattr__, from _fex_vmc)
     "GaussianJump",  # noqa: F822 (module __getattr__, from _fex_pide)
     "Jet",
+    "PadeJastrow",  # noqa: F822 (module __getattr__, from _fex_vmc)
     "Problem",
+    "ProductAnsatz",  # noqa: F822 (module __getattr__, from _fex_vmc)
     "RadialDrift",  # noqa: F822 (module __getattr__, from _fex_pide)
+    "Sampler",  # noqa: F822 (module __getattr__, from _fex_vmc)
     "SearchResult",
     "Template",
     "TorchEvaluator",  # noqa: F822 (module __getattr__: torch is imported on first use)
+    "VMCEstimate",  # noqa: F822 (module __getattr__, from _fex_vmc)
+    "VMCFit",  # noqa: F822 (module __getattr__, from _fex_vmc)
     "analyze",
     "canonical_key",
+    "cusp_coefficient",  # noqa: F822 (module __getattr__, from _fex_vmc)
+    "cusp_conditions",  # noqa: F822 (module __getattr__, from _fex_vmc)
     "family_symbols",
     "finalize",
     "finalize_many_body",
@@ -126,7 +135,9 @@ __all__ = [
     "group_weights",  # noqa: F822 (module __getattr__, from _fex_pide)
     "lift_candidate",
     "lift_many_body",
+    "local_energy",  # noqa: F822 (module __getattr__, from _fex_vmc)
     "many_body_energy",
+    "reblock",  # noqa: F822 (module __getattr__, from _fex_vmc)
     "recovery_metric",
     "reduce_problem",
     "sample_box",
@@ -139,6 +150,10 @@ __all__ = [
     "solve_many_body",
     "taylor_moment",  # noqa: F822 (module __getattr__, from _fex_pide)
     "transform_problem",
+    "vmc_energy",  # noqa: F822 (module __getattr__, from _fex_vmc)
+    "vmc_fit",  # noqa: F822 (module __getattr__, from _fex_vmc)
+    "vmc_optimize",  # noqa: F822 (module __getattr__, from _fex_vmc)
+    "vmc_search",  # noqa: F822 (module __getattr__, from _fex_vmc)
 ]
 
 #: The FEX paper's unary table, in the reference implementation's order.
@@ -2170,6 +2185,28 @@ def solve(
 # ---------------------------------------------------------------------------
 
 
+#: Variational Monte Carlo names, imported from ``_fex_vmc`` on first use.
+_VMC_NAMES = frozenset(
+    {
+        "FexAnsatz",
+        "FixedFactor",
+        "PadeJastrow",
+        "ProductAnsatz",
+        "Sampler",
+        "VMCEstimate",
+        "VMCFit",
+        "cusp_coefficient",
+        "cusp_conditions",
+        "local_energy",
+        "reblock",
+        "vmc_energy",
+        "vmc_fit",
+        "vmc_optimize",
+        "vmc_search",
+    }
+)
+
+
 def __getattr__(name: str) -> Any:
     # The torch evaluator is imported on first use (torch is optional).
     if name == "TorchEvaluator":
@@ -2180,6 +2217,10 @@ def __getattr__(name: str) -> Any:
         from . import _fex_pide
 
         return getattr(_fex_pide, name)
+    if name in _VMC_NAMES:
+        from . import _fex_vmc
+
+        return getattr(_fex_vmc, name)
     raise AttributeError(f"module 'alkahest.fex' has no attribute {name!r}")
 
 

@@ -4,7 +4,10 @@
 //! (`E-FEX-012` … `E-FEX-014`, raised from Python's `analyze` /
 //! `transform_problem` / `reduce_problem`, `search` / `solve` and
 //! `TorchEvaluator`), and malformed partial integro-differential problems
-//! (`E-FEX-015`).
+//! (`E-FEX-015`), and the variational Monte Carlo layer and its Kato cusp
+//! checks (`E-MB-150` … `E-MB-155`, raised from Python's `alkahest.fex.vmc_*`
+//! and `cusp_*`; the `E-MB` family is shared by the many-body modules and
+//! `150`–`199` is this layer's range).
 //!
 //! Every variant names what the caller passed and what was expected. None of
 //! them is a numerical failure of a candidate: a candidate whose value
@@ -115,6 +118,38 @@ pub enum FexError {
         /// What is wrong.
         detail: String,
     },
+    /// `E-MB-150`: malformed variational Monte Carlo options (raised from
+    /// Python's `alkahest.fex.vmc_*`).
+    VmcOptions {
+        /// What is wrong.
+        detail: String,
+    },
+    /// `E-MB-151`: a VMC trial wavefunction that does not fit the problem.
+    VmcAnsatz {
+        /// What is wrong.
+        detail: String,
+    },
+    /// `E-MB-152`: the Metropolis / Langevin sampler cannot start or never
+    /// accepts a move.
+    VmcSampler {
+        /// What is wrong.
+        detail: String,
+    },
+    /// `E-MB-153`: the local energy `Hψ/ψ` is not finite on the samples.
+    VmcLocalEnergy {
+        /// What is wrong.
+        detail: String,
+    },
+    /// `E-MB-154`: a malformed Kato cusp specification.
+    Cusp {
+        /// What is wrong.
+        detail: String,
+    },
+    /// `E-MB-155`: the VMC optimiser produced a non-finite step.
+    VmcOptimizer {
+        /// What is wrong.
+        detail: String,
+    },
 }
 
 impl fmt::Display for FexError {
@@ -140,6 +175,12 @@ impl fmt::Display for FexError {
             FexError::SearchOptions { detail } => write!(f, "FEX search options: {detail}"),
             FexError::Backend { detail } => write!(f, "FEX evaluator backend: {detail}"),
             FexError::Nonlocal { detail } => write!(f, "FEX nonlocal (PIDE) term: {detail}"),
+            FexError::VmcOptions { detail } => write!(f, "VMC options: {detail}"),
+            FexError::VmcAnsatz { detail } => write!(f, "VMC trial wavefunction: {detail}"),
+            FexError::VmcSampler { detail } => write!(f, "VMC sampler: {detail}"),
+            FexError::VmcLocalEnergy { detail } => write!(f, "VMC local energy: {detail}"),
+            FexError::Cusp { detail } => write!(f, "cusp condition: {detail}"),
+            FexError::VmcOptimizer { detail } => write!(f, "VMC optimiser: {detail}"),
         }
     }
 }
@@ -164,6 +205,12 @@ impl AlkahestError for FexError {
             FexError::SearchOptions { .. } => "E-FEX-013",
             FexError::Backend { .. } => "E-FEX-014",
             FexError::Nonlocal { .. } => "E-FEX-015",
+            FexError::VmcOptions { .. } => "E-MB-150",
+            FexError::VmcAnsatz { .. } => "E-MB-151",
+            FexError::VmcSampler { .. } => "E-MB-152",
+            FexError::VmcLocalEnergy { .. } => "E-MB-153",
+            FexError::Cusp { .. } => "E-MB-154",
+            FexError::VmcOptimizer { .. } => "E-MB-155",
         }
     }
 
@@ -213,6 +260,24 @@ impl AlkahestError for FexError {
             }
             FexError::Backend { .. } => {
                 "install PyTorch (with CUDA for device='cuda'); the GPU evaluator covers the built-in problems and expression operators of the form F0(u, lap, x) + sum a_i(x) u_i + b(u, lap, x) |grad u|^2 (least-squares, centred, normalised and Rayleigh losses, without a non-diagonal second-order form); anything else runs on alkahest.fex.Evaluator"
+            }
+            FexError::VmcOptions { .. } => {
+                "give positive integers for walkers, burn_in, steps and thin, a positive step size, a target acceptance in (0, 1), a method of 'metropolis' or 'langevin', a loss of 'energy', 'variance' or a variance weight in [0, 1], and an optimiser of 'sr', 'adam' or 'sgd'"
+            }
+            FexError::VmcAnsatz { .. } => {
+                "build the ansatz from a template with the problem's particle layout (Template.many_body(shape, N, D)) and a fex.Problem.many_body problem; pass Template.n_params parameters; fixed factors take (B, N, D) points"
+            }
+            FexError::VmcSampler { .. } => {
+                "start the walkers where psi is finite and non-zero (pass x0= or a different init_scale), check that the trial wavefunction is normalisable (log psi must fall at infinity), or lower the step size"
+            }
+            FexError::VmcLocalEnergy { .. } => {
+                "check the candidate: a local energy that is not finite away from coalescence points means psi has a node or singularity the Hamiltonian does not explain; at Coulomb coalescences enforce the Kato cusp (fex.cusp_coefficient)"
+            }
+            FexError::Cusp { .. } => {
+                "give pairs as (i, j) with 0 <= i < j < N, spins as one +1 / -1 per particle, nuclei as (position, Z) with D coordinates, and a particle dimension D >= 2 (the cusp conditions are for D >= 2)"
+            }
+            FexError::VmcOptimizer { .. } => {
+                "lower the learning rate, raise sr_shift, use more walkers, or pin the parameters the wavefunction does not depend on"
             }
         })
     }

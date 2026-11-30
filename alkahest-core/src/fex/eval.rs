@@ -1678,19 +1678,39 @@ impl Evaluator {
         let blk = Block::new(points.to_vec(), n, Vec::new(), Vec::new(), 1.0);
         blk.prewarm(&self.template);
         let tabs = self.tables(&blk, &ops, &self.ql);
-        let mut s = self.scratch();
         let st = self.stride;
         let root = (self.template.plan.len() - 1) * st;
+        // Points are independent: evaluate them in parallel chunks (the
+        // per-point hook of a Monte Carlo sampler calls this once per step
+        // for every walker).
+        let chunks: Vec<(usize, usize)> = (0..n)
+            .step_by(CHUNK)
+            .map(|p0| (p0, (p0 + CHUNK).min(n)))
+            .collect();
+        let parts = map_tasks(chunks, |(p0, p1)| {
+            let mut s = self.scratch();
+            let mut part = Jets {
+                u: Vec::with_capacity(p1 - p0),
+                grad: Vec::with_capacity((p1 - p0) * dim),
+                lap: Vec::with_capacity(p1 - p0),
+            };
+            for p in p0..p1 {
+                self.forward(&ops, &tabs, theta, p, 2, &self.ql, &mut s);
+                part.u.push(s.jets[root]);
+                part.lap.push(s.jets[root + 1]);
+                part.grad.extend_from_slice(&s.jets[root + 2..root + st]);
+            }
+            part
+        });
         let mut out = Jets {
             u: Vec::with_capacity(n),
             grad: Vec::with_capacity(n * dim),
             lap: Vec::with_capacity(n),
         };
-        for p in 0..n {
-            self.forward(&ops, &tabs, theta, p, 2, &self.ql, &mut s);
-            out.u.push(s.jets[root]);
-            out.lap.push(s.jets[root + 1]);
-            out.grad.extend_from_slice(&s.jets[root + 2..root + st]);
+        for part in parts {
+            out.u.extend_from_slice(&part.u);
+            out.grad.extend_from_slice(&part.grad);
+            out.lap.extend_from_slice(&part.lap);
         }
         Ok(out)
     }
