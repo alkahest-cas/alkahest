@@ -1492,7 +1492,7 @@ fn reduce_unused(ctx: &Ctx, marks: &[ExprId], slots: usize, f: ExprId) -> (usize
 /// simplification when it is not rational in them.
 fn canon(ctx: &Ctx, f: ExprId) -> ExprId {
     let pool = ctx.pool;
-    let s = simplify(f, pool).value;
+    let s = simplify(canon_atoms(f, pool, &mut HashMap::new()), pool).value;
     let vars: Vec<ExprId> = super::jet::symbols_of(s, pool)
         .into_iter()
         .filter(|&v| {
@@ -1506,7 +1506,7 @@ fn canon(ctx: &Ctx, f: ExprId) -> ExprId {
         return s;
     }
     match crate::poly::cancel::cancel(s, vars, pool) {
-        Ok(c) => simplify(c, pool).value,
+        Ok(c) => simplify(canon_atoms(c, pool, &mut HashMap::new()), pool).value,
         Err(_) => s,
     }
 }
@@ -1598,11 +1598,119 @@ fn coordinate_pairs(ctx: &Ctx, form: &Form) -> Vec<(ExprId, ExprId)> {
     out
 }
 
+/// Whether every symbol of `e` is real (so `|u|^(2k) = u^(2k)`).
+fn all_real(e: ExprId, pool: &ExprPool) -> bool {
+    super::jet::symbols_of(e, pool).into_iter().all(|v| {
+        pool.with(v, |d| {
+            matches!(
+                d,
+                ExprData::Symbol {
+                    domain: Domain::Real | Domain::Integer | Domain::Positive | Domain::NonNegative,
+                    ..
+                }
+            )
+        })
+    })
+}
+
+/// `e` with exchange-invariant atoms written canonically, so that a summand
+/// and its image under a relabelling of particles become the same node:
+///
+/// * `|u|` → `|c|` with `c` the canonical one of `±u` (expanded; `|u| = |−u|`);
+/// * `|u|^(2k)` → `u^(2k)` for real `u` (coordinates are real);
+/// * a half-integer power `B^(k/2)` becomes `sqrt(B)^k`, so a radial
+///   distance `√(Σ_c (x_{i,c} − x_{j,c})²)` and its powers are one atom
+///   whichever of `B^(1/2)`, `sqrt(B)` they were written with.
+///
+/// Every rewrite is an identity on real coordinates.
+fn canon_atoms(e: ExprId, pool: &ExprPool, memo: &mut HashMap<ExprId, ExprId>) -> ExprId {
+    if let Some(&d) = memo.get(&e) {
+        return d;
+    }
+    let out = match pool.get(e) {
+        ExprData::Add(xs) => {
+            let v: Vec<ExprId> = xs.iter().map(|&x| canon_atoms(x, pool, memo)).collect();
+            if v == xs {
+                e
+            } else {
+                pool.add(v)
+            }
+        }
+        ExprData::Mul(xs) => {
+            let v: Vec<ExprId> = xs.iter().map(|&x| canon_atoms(x, pool, memo)).collect();
+            if v == xs {
+                e
+            } else {
+                pool.mul(v)
+            }
+        }
+        ExprData::Func { name, args } if name == "abs" && args.len() == 1 => {
+            let u = canon_atoms(args[0], pool, memo);
+            let pos = simplify_expanded(u, pool).value;
+            let neg = simplify_expanded(pool.mul(vec![pool.integer(-1), u]), pool).value;
+            pool.func("abs", vec![pos.min(neg)])
+        }
+        ExprData::Func { name, args } => {
+            let v: Vec<ExprId> = args.iter().map(|&x| canon_atoms(x, pool, memo)).collect();
+            if v == args {
+                e
+            } else {
+                pool.func(name, v)
+            }
+        }
+        ExprData::Pow { base, exp } => {
+            let b = canon_atoms(base, pool, memo);
+            match int_literal(exp, pool) {
+                Some(k) if k % 2 == 0 => {
+                    let inner = pool.with(b, |d| match d {
+                        ExprData::Func { name, args } if name == "abs" && args.len() == 1 => {
+                            Some(args[0])
+                        }
+                        _ => None,
+                    });
+                    match inner {
+                        Some(u) if all_real(u, pool) => pool.pow(u, exp),
+                        _ => pool.pow(b, exp),
+                    }
+                }
+                Some(_) => pool.pow(b, exp),
+                None => {
+                    // `B^(k/2)` → `sqrt(B)^k`: one root atom for every
+                    // half-integer power, which the normal form needs to
+                    // combine `r`, `1/r` and `1/r³` (radial distances).
+                    let half = pool.with(exp, |d| match d {
+                        ExprData::Rational(q) if *q.0.denom() == 2 => q.0.numer().to_i64(),
+                        _ => None,
+                    });
+                    match half {
+                        Some(k) => pool.pow(pool.func("sqrt", vec![b]), pool.integer(k)),
+                        None => pool.pow(b, exp),
+                    }
+                }
+            }
+        }
+        _ => e,
+    };
+    memo.insert(e, out);
+    out
+}
+
+fn canon_form(form: &Form, pool: &ExprPool) -> Form {
+    let mut memo = HashMap::new();
+    form.iter()
+        .map(|t| Term {
+            f: canon_atoms(t.f, pool, &mut memo),
+            ..t.clone()
+        })
+        .collect()
+}
+
 /// Decide whether `form` is identically zero for every `N`:
 /// `(status, method, normalised form)`.  `ProvedZero` is a proof;
 /// anything else is `Unknown` (never a refutation).
 fn decide(ctx: &Ctx, form: &Form) -> R<(ZeroStatus, &'static str, Form)> {
     let pool = ctx.pool;
+    let form = &canon_form(form, pool);
     let coords = coordinate_pairs(ctx, form);
     let fs: Vec<ExprId> = form.iter().map(|t| t.f).collect();
     let plan = trig_plan(&fs, &coords, pool);
@@ -2468,6 +2576,7 @@ pub fn verify_many_body_concrete(
         pool.mul(vec![pool.integer(-1), e_n]),
     ]);
     let residual = simplify(residual, pool).value;
+    let residual = simplify(canon_atoms(residual, pool, &mut HashMap::new()), pool).value;
     let decided = match trig_plan(&[residual], &coords, pool) {
         Some(p) => apply_trig_plan(&p, residual, pool),
         None => residual,

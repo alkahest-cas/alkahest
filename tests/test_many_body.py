@@ -302,3 +302,28 @@ def test_refusals(S):
         akx.verify_many_body_concrete(S.x, S.x, S.x, S.x, S.N, 0)
     assert "E-MB-009" in code(e)
     assert issubclass(akx.PairSumError, ak.AlkahestError) if hasattr(ak, "AlkahestError") else True
+
+
+def test_absolute_and_radial_pair_distances_are_exchange_symmetric(S):
+    """Regression: |x_i − x_j|^-2 was refused as not exchange-symmetric
+    (E-MB-004) while (x_i − x_j)^-2 was accepted."""
+    xi, xj = S.X(S.i), S.X(S.j)
+    a = akx.pair_sum(ak.abs(xi - xj) ** -2, S.i, S.j, S.N)
+    b = akx.pair_sum((xi - xj) ** -2, S.i, S.j, S.N)
+    assert akx.many_body_is_zero(a - b, S.x, S.N)["proved"]
+    psi, _, E0 = calogero(S)
+    V = S.om**2 / 2 * akx.Sum(xi**2, S.i, 1, S.N) + S.lam * (S.lam - 1) * a
+    r = akx.verify_many_body(psi, V, E0, S.x, S.N, concrete=(2, 3))
+    assert r["status"] == "exactly_verified"
+    # D = 3: |x_i − x_j| = sqrt(Σ_k (x_ik − x_jk)²), written in either order
+    P = akx.ParticleSystem(S.x, S.N, 3)
+
+    def rij(p, q):
+        return ak.sqrt(sum((P.coord(p, c) - P.coord(q, c)) ** 2 for c in (1, 2, 3)))
+
+    d = akx.pair_sum(1 / rij(S.i, S.j), S.i, S.j, S.N) - akx.pair_sum(
+        1 / rij(S.j, S.i), S.i, S.j, S.N
+    )
+    assert P.is_zero(d)["proved"]
+    lap = P.laplacian(akx.pair_sum(rij(S.i, S.j), S.i, S.j, S.N))
+    assert P.is_zero(lap - 4 * akx.pair_sum(rij(S.i, S.j) ** -1, S.i, S.j, S.N))["proved"]

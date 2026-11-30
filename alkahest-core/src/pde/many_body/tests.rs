@@ -518,3 +518,112 @@ fn concrete_checks_at_four_and_five_particles_are_exact() {
         assert_eq!(c.status, ZeroStatus::ProvedNonzero, "N = {n}");
     }
 }
+
+/// Regression: `|x_i − x_j|^k` was refused as not exchange-symmetric
+/// (`E-MB-004`) while `(x_i − x_j)^k` was accepted.
+#[test]
+fn absolute_pair_distances_are_exchange_symmetric() {
+    let s = setup();
+    let p = &s.pool;
+    let sys = s.sys(1);
+    let r = s.sub(s.xi(s.i), s.xi(s.j));
+    let ar = p.func("abs", vec![r]);
+    for k in [-2i64, -1, 1, 3] {
+        let e = s.pairs(p.pow(ar, p.integer(k)));
+        many_body_simplify(e, &sys, p).unwrap_or_else(|err| panic!("|r|^{k}: {err}"));
+    }
+    // |r|^-2 and r^-2 are the same pair sum for every N
+    let d = s.sub(
+        s.pairs(p.pow(ar, p.integer(-2))),
+        s.pairs(p.pow(r, p.integer(-2))),
+    );
+    assert_eq!(
+        many_body_zero_test(d, &sys, p).unwrap().status,
+        ZeroStatus::ProvedZero
+    );
+    // ... but |r| is not r
+    let d = s.sub(s.pairs(ar), s.pairs(p.pow(r, p.integer(2))));
+    assert_eq!(
+        many_body_zero_test(d, &sys, p).unwrap().status,
+        ZeroStatus::Unknown
+    );
+    // Calogero–Moser with the coupling written g/|x_i − x_j|²
+    let lam = p.symbol("lambda", Domain::Positive);
+    let om = p.symbol("omega", Domain::Positive);
+    let (psi, _, e0) = calogero(&s, lam, om);
+    let g = p.mul(vec![lam, p.add(vec![lam, p.integer(-1)])]);
+    let xi = s.xi(s.i);
+    let v = p.add(vec![
+        p.mul(vec![
+            s.half(),
+            p.pow(om, p.integer(2)),
+            s.ones(p.pow(xi, p.integer(2))),
+        ]),
+        p.mul(vec![g, s.pairs(p.pow(ar, p.integer(-2)))]),
+    ]);
+    let opts = ManyBodyOptions::new().with_concrete(vec![2, 3]);
+    let res = verify_many_body(psi, v, e0, &sys, &opts, p).unwrap();
+    assert_eq!(res.status, VerificationStatus::ExactlyVerified);
+}
+
+/// The D-dimensional distance `√(Σ_c (x_{i,c} − x_{j,c})²)`, in either order,
+/// written with `sqrt` or as a power `^(1/2)`.
+#[test]
+fn radial_pair_distances_are_exchange_symmetric() {
+    for as_power in [false, true] {
+        let s = setup();
+        let p = &s.pool;
+        let sys = s.sys(3);
+        let c = |k: ExprId, a: i64| particle(s.x, k, Some(p.integer(a)), p).unwrap();
+        let rij = |a: ExprId, b: ExprId| {
+            let r2 = p.add(
+                (1..=3)
+                    .map(|q| p.pow(s.sub(c(a, q), c(b, q)), p.integer(2)))
+                    .collect(),
+            );
+            if as_power {
+                p.pow(r2, p.rational(1, 2))
+            } else {
+                p.func("sqrt", vec![r2])
+            }
+        };
+        for k in [-2i64, -1, 1] {
+            let e = s.pairs(p.pow(rij(s.i, s.j), p.integer(k)));
+            many_body_simplify(e, &sys, p).unwrap_or_else(|err| panic!("r^{k}: {err}"));
+        }
+        // written with j first: the same pair sum
+        let d = s.sub(
+            s.pairs(p.pow(rij(s.i, s.j), p.integer(-1))),
+            s.pairs(p.pow(rij(s.j, s.i), p.integer(-1))),
+        );
+        assert_eq!(
+            many_body_zero_test(d, &sys, p).unwrap().status,
+            ZeroStatus::ProvedZero,
+            "power form: {as_power}"
+        );
+        // Δ Σ_{i<j} r_ij = 4 Σ_{i<j} 1/r_ij in three dimensions
+        let lap = many_body_laplacian(s.pairs(rij(s.i, s.j)), &sys, p).unwrap();
+        let want = p.mul(vec![
+            p.integer(4),
+            s.pairs(p.pow(rij(s.j, s.i), p.integer(-1))),
+        ]);
+        assert_eq!(
+            many_body_zero_test(s.sub(lap, want), &sys, p)
+                .unwrap()
+                .status,
+            ZeroStatus::ProvedZero,
+            "power form: {as_power}"
+        );
+        // and a wrong coefficient is not proved
+        let bad = p.mul(vec![
+            p.integer(3),
+            s.pairs(p.pow(rij(s.i, s.j), p.integer(-1))),
+        ]);
+        assert_eq!(
+            many_body_zero_test(s.sub(lap, bad), &sys, p)
+                .unwrap()
+                .status,
+            ZeroStatus::Unknown
+        );
+    }
+}
