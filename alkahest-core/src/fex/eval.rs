@@ -8,6 +8,8 @@
 //! structure):
 //!
 //! * leaf `v = Σᵢ αᵢ φ(xᵢ) + β`: `∂ᵢv = αᵢ φ′(xᵢ)`, `Δv = Σ_{i spatial} αᵢ φ″(xᵢ)`;
+//! * many-body leaf `v = α S + β` with `S` a pooled invariant (below):
+//!   `∇v = α ∇S`, `Δv = α ΔS`;
 //! * unary `h = α g(s) + β`: `∇h = α g′(s) ∇s`,
 //!   `Δh = α (g″(s) |∇s|² + g′(s) Δs)`;
 //! * binary nodes by the product / quotient rules for jets.
@@ -16,6 +18,28 @@
 //! `F(u, ∇u, Δu, x) − f(x)` is formed at the root, and one **reverse** sweep
 //! over the same nodes gives the whole row `∂r/∂θ` of the Jacobian (mixed
 //! `∂θ∂x` derivatives included, which is why unary nodes need `g‴`).
+//!
+//! # Many-body leaves
+//!
+//! For `N` particles in `D` dimensions, with `r = |x_i − x_j|` (or
+//! `ρ = |x_m|`) and `s = r²`, one pair (or particle) contributes
+//!
+//! | leaf | `∇_{x_i}` (and `∇_{x_j} = −∇_{x_i}`) | `Δ` over both particles |
+//! |---|---|---|
+//! | `P`: `φ(r)` | `φ′(r) (x_i − x_j)/r` | `2 (φ″(r) + (D−1) φ′(r)/r)` |
+//! | `P2`: `φ(s)` | `2 φ′(s) (x_i − x_j)` | `2 (4 s φ″(s) + 2D φ′(s))` |
+//! | `R`: `φ(ρ)` | `φ′(ρ) x_m/ρ` | `φ″(ρ) + (D−1) φ′(ρ)/ρ` |
+//! | `R2`: `φ(s)` | `2 φ′(s) x_m` | `4 s φ″(s) + 2D φ′(s)` |
+//!
+//! (`Δ_{x_i} f(|x_i − x_j|) = f″ + (D−1) f′/r` is the radial Laplacian in
+//! `ℝ^D`; the pair term is the same for `x_j`, hence the factor 2.) The
+//! jet `(S, ΔS, ∇S)` of a pooled invariant does not depend on `θ`, so it is
+//! tabulated once per operator and point set — the O(N²·D) pair sum is paid
+//! once, not per candidate — and a many-body leaf then costs O(N·D) per
+//! point, like a coordinate leaf. At a coincidence `r = 0` (or `ρ = 0`) the
+//! `P`/`R` jets divide by zero: the table holds a non-finite value and the
+//! candidate scores `+∞`, as for any other singularity. The `P2`/`R2`
+//! leaves have no such division.
 //!
 //! # Why an interpreter
 //!
@@ -39,7 +63,7 @@ use std::sync::OnceLock;
 use super::error::FexError;
 use super::ops::{BinaryOp, UnaryOp, ALL_UNARY};
 use super::problem::{LossKind, NonlocalTerm, PdeOperator, Problem, SecondOrderForm};
-use super::template::{SlotKind, Template};
+use super::template::{LeafKind, SlotKind, Template, ALL_LEAF_KINDS};
 
 /// Rows per parallel work item.
 const CHUNK: usize = 128;
@@ -47,16 +71,156 @@ const CHUNK: usize = 128;
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum NodeOp {
     Leaf(UnaryOp),
+    /// A pooled many-body leaf `α S + β`.
+    Inv(LeafKind, UnaryOp),
     Unary(UnaryOp),
     Bin(BinaryOp),
 }
 
 /// `φ, φ′, φ″` (the last masked to spatial coordinates) at every point and
-/// coordinate, row-major `n × d`.
+/// coordinate, row-major `n × d` — or, for a many-body leaf, the jet
+/// `(S, ΔS, ∇S)` of its pooled invariant at every point, row-major
+/// `n × (d + 2)` in `jet` (and `f0, f1, f2` empty).
 struct LeafTable {
     f0: Vec<f64>,
     f1: Vec<f64>,
     f2: Vec<f64>,
+    jet: Vec<f64>,
+}
+
+/// Points per work item when tabulating many-body leaves in parallel.
+const INV_CHUNK: usize = 64;
+
+/// Add the jet `(S, ΔS, ∇S)` of the pooled invariant `kind` with operator
+/// `phi` at one point `x` (`N·D` coordinates, particle-major) to `out`
+/// (`d + 2` entries, zeroed by the caller).
+pub(crate) fn invariant_jet(
+    kind: LeafKind,
+    phi: UnaryOp,
+    x: &[f64],
+    np: usize,
+    pd: usize,
+    out: &mut [f64],
+) {
+    let dd = pd as f64;
+    let (head, grad) = out.split_at_mut(2);
+    match kind {
+        LeafKind::Coords => {}
+        LeafKind::RadialSq => {
+            for m in 0..np {
+                let xm = &x[m * pd..(m + 1) * pd];
+                let s: f64 = xm.iter().map(|v| v * v).sum();
+                let f = phi.eval4(s);
+                head[0] += f[0];
+                head[1] += 4.0 * s * f[2] + 2.0 * dd * f[1];
+                let g = 2.0 * f[1];
+                for a in 0..pd {
+                    grad[m * pd + a] += g * xm[a];
+                }
+            }
+        }
+        LeafKind::Radial => {
+            for m in 0..np {
+                let xm = &x[m * pd..(m + 1) * pd];
+                let rho = xm.iter().map(|v| v * v).sum::<f64>().sqrt();
+                let f = phi.eval4(rho);
+                let inv = 1.0 / rho;
+                head[0] += f[0];
+                head[1] += f[2] + if pd > 1 { (dd - 1.0) * f[1] * inv } else { 0.0 };
+                let g = f[1] * inv;
+                for a in 0..pd {
+                    grad[m * pd + a] += g * xm[a];
+                }
+            }
+        }
+        LeafKind::PairSq | LeafKind::Pair => {
+            let sq = kind == LeafKind::PairSq;
+            for i in 0..np {
+                for j in i + 1..np {
+                    let mut s = 0.0;
+                    for a in 0..pd {
+                        let d = x[i * pd + a] - x[j * pd + a];
+                        s += d * d;
+                    }
+                    let (g, lap, f0) = if sq {
+                        let f = phi.eval4(s);
+                        (2.0 * f[1], 2.0 * (4.0 * s * f[2] + 2.0 * dd * f[1]), f[0])
+                    } else {
+                        let r = s.sqrt();
+                        let f = phi.eval4(r);
+                        let inv = 1.0 / r;
+                        let lap = if pd > 1 {
+                            2.0 * (f[2] + (dd - 1.0) * f[1] * inv)
+                        } else {
+                            2.0 * f[2]
+                        };
+                        (f[1] * inv, lap, f[0])
+                    };
+                    head[0] += f0;
+                    head[1] += lap;
+                    for a in 0..pd {
+                        let gd = g * (x[i * pd + a] - x[j * pd + a]);
+                        grad[i * pd + a] += gd;
+                        grad[j * pd + a] -= gd;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The number of terms a many-body leaf pools (`Σ 1`).
+fn invariant_count(kind: LeafKind, np: usize) -> f64 {
+    if kind.is_pair() {
+        (np * np.saturating_sub(1) / 2) as f64
+    } else {
+        np as f64
+    }
+}
+
+/// Tabulate a many-body leaf over all points of `x` (`n` points). With
+/// `parallel`, the points are split into chunks across threads; only use
+/// it outside a parallel task (a table is filled inside a `OnceLock`).
+fn invariant_table(
+    kind: LeafKind,
+    phi: UnaryOp,
+    x: &[f64],
+    n: usize,
+    np: usize,
+    pd: usize,
+    parallel: bool,
+) -> LeafTable {
+    let dim = np * pd;
+    let st = dim + 2;
+    let fill = |p0: usize, p1: usize| -> Vec<f64> {
+        let mut out = vec![0.0; (p1 - p0) * st];
+        for p in p0..p1 {
+            invariant_jet(
+                kind,
+                phi,
+                &x[p * dim..(p + 1) * dim],
+                np,
+                pd,
+                &mut out[(p - p0) * st..(p - p0 + 1) * st],
+            );
+        }
+        out
+    };
+    let jet = if parallel && n > INV_CHUNK {
+        let chunks: Vec<(usize, usize)> = (0..n)
+            .step_by(INV_CHUNK)
+            .map(|p0| (p0, (p0 + INV_CHUNK).min(n)))
+            .collect();
+        map_tasks(chunks, |(p0, p1)| fill(p0, p1)).concat()
+    } else {
+        fill(0, n)
+    };
+    LeafTable {
+        f0: Vec::new(),
+        f1: Vec::new(),
+        f2: Vec::new(),
+        jet,
+    }
 }
 
 struct Block {
@@ -69,6 +233,8 @@ struct Block {
     /// Row weight: `1/√n` (interior), `√(λ/n)` (boundary).
     weight: f64,
     tables: Vec<OnceLock<LeafTable>>,
+    /// Many-body leaf tables, indexed `kind · |𝕌| + op`.
+    inv_tables: Vec<OnceLock<LeafTable>>,
 }
 
 impl Block {
@@ -80,6 +246,47 @@ impl Block {
             pot,
             weight,
             tables: (0..ALL_UNARY.len()).map(|_| OnceLock::new()).collect(),
+            inv_tables: (0..ALL_UNARY.len() * ALL_LEAF_KINDS.len())
+                .map(|_| OnceLock::new())
+                .collect(),
+        }
+    }
+
+    fn inv_slot(&self, kind: LeafKind, op: UnaryOp) -> &OnceLock<LeafTable> {
+        &self.inv_tables[kind.index() * ALL_UNARY.len() + op.index()]
+    }
+
+    /// The many-body table of `(kind, op)`, built (sequentially) on first
+    /// use; [`Block::prewarm`] fills it in parallel ahead of time.
+    fn inv_table(&self, kind: LeafKind, op: UnaryOp, np: usize, pd: usize) -> &LeafTable {
+        self.inv_slot(kind, op)
+            .get_or_init(|| invariant_table(kind, op, &self.x, self.n, np, pd, false))
+    }
+
+    /// Fill the many-body tables `(kind, op)` for every invariant leaf kind
+    /// of `t` and every non-constant operator of its unary table, in
+    /// parallel over points. Call outside any parallel task.
+    fn prewarm(&self, t: &Template) {
+        let Some((np, pd)) = t.particles() else {
+            return;
+        };
+        let mut kinds: Vec<LeafKind> = (0..t.n_slots())
+            .filter_map(|s| t.leaf_kind(s))
+            .filter(|k| k.is_invariant())
+            .collect();
+        kinds.sort();
+        kinds.dedup();
+        for kind in kinds {
+            for &op in t.unary_table() {
+                if op.is_constant() {
+                    continue;
+                }
+                let slot = self.inv_slot(kind, op);
+                if slot.get().is_none() {
+                    let tab = invariant_table(kind, op, &self.x, self.n, np, pd, true);
+                    let _ = slot.set(tab);
+                }
+            }
         }
     }
 
@@ -90,6 +297,7 @@ impl Block {
                 f0: Vec::with_capacity(len),
                 f1: Vec::with_capacity(len),
                 f2: Vec::with_capacity(len),
+                jet: Vec::new(),
             };
             for p in 0..self.n {
                 for (i, &m) in mask.iter().enumerate() {
@@ -193,6 +401,7 @@ impl Evaluator {
                 ),
             });
         }
+        Evaluator::check_many_body(template, problem)?;
         if interior.len() % dim != 0 || boundary.len() % dim != 0 {
             return Err(FexError::Points {
                 detail: format!("point arrays must have {dim} columns"),
@@ -254,7 +463,7 @@ impl Evaluator {
             .collect();
         let ql = SecondOrderForm::diagonal(mask.clone());
         let qm = problem.second_order.clone().unwrap_or_else(|| ql.clone());
-        Ok(Evaluator {
+        let ev = Evaluator {
             template: template.clone(),
             problem: problem.clone(),
             int: Block::new(interior.to_vec(), ni, rhs, pot, wi),
@@ -265,7 +474,53 @@ impl Evaluator {
             ql,
             nl,
             stride: dim + 2,
-        })
+        };
+        ev.prewarm_all();
+        Ok(ev)
+    }
+
+    /// Refuse a many-body template on a problem it cannot be evaluated on:
+    /// a different particle layout, a time coordinate or a second-order
+    /// form other than the Laplacian (a pooled invariant's jet is the full
+    /// Laplacian over all `N·D` coordinates).
+    fn check_many_body(template: &Template, problem: &Problem) -> Result<(), FexError> {
+        if let (Some(a), Some(b)) = (template.particles(), problem.particles()) {
+            if a != b {
+                return Err(FexError::Dimension {
+                    detail: format!(
+                        "template particle layout (N, D) = {a:?}, problem layout {b:?}"
+                    ),
+                });
+            }
+        }
+        if !template.has_invariant_leaves() {
+            return Ok(());
+        }
+        if problem.time().is_some() {
+            return Err(FexError::Dimension {
+                detail: "many-body leaves (R, R2, P, P2) need a problem without a time coordinate"
+                    .into(),
+            });
+        }
+        if let Some(q) = problem.second_order() {
+            if !q.off.is_empty() || q.diag.iter().any(|&v| v != 1.0) {
+                return Err(FexError::Dimension {
+                    detail: "many-body leaves (R, R2, P, P2) need the plain Laplacian, not a general second-order form".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn prewarm_all(&self) {
+        if !self.template.has_invariant_leaves() {
+            return;
+        }
+        self.int.prewarm(&self.template);
+        self.bd.prewarm(&self.template);
+        for (blk, _, _) in &self.nl {
+            blk.prewarm(&self.template);
+        }
     }
 
     /// The template.
@@ -317,6 +572,9 @@ impl Evaluator {
             .plan
             .iter()
             .map(|n| match n.kind {
+                SlotKind::Leaf if n.leaf.is_invariant() => {
+                    NodeOp::Inv(n.leaf, self.template.unary_at(e, n.slot))
+                }
                 SlotKind::Leaf => NodeOp::Leaf(self.template.unary_at(e, n.slot)),
                 SlotKind::Unary => NodeOp::Unary(self.template.unary_at(e, n.slot)),
                 SlotKind::Binary => NodeOp::Bin(self.template.binary_at(e, n.slot)),
@@ -334,6 +592,13 @@ impl Evaluator {
         ops.iter()
             .map(|op| match op {
                 NodeOp::Leaf(phi) if !phi.is_constant() => Some(blk.table(*phi, dim, &q.diag)),
+                NodeOp::Inv(kind, phi) if !phi.is_constant() => {
+                    let (np, pd) = self
+                        .template
+                        .particles()
+                        .expect("a template with many-body leaves has a particle layout");
+                    Some(blk.inv_table(*kind, *phi, np, pd))
+                }
                 _ => None,
             })
             .collect()
@@ -384,6 +649,30 @@ impl Evaluator {
                                 }
                                 out[1] = if order >= 2 { dot(w, &t.f2[r]) } else { 0.0 };
                             }
+                        }
+                    }
+                }
+                NodeOp::Inv(kind, phi) => {
+                    let w = th[node.poff];
+                    let beta = th[node.poff + 1];
+                    if phi.is_constant() {
+                        out[0] = if phi == UnaryOp::One {
+                            beta + w * invariant_count(kind, self.np())
+                        } else {
+                            beta
+                        };
+                        if order >= 1 {
+                            out[1..].fill(0.0);
+                        }
+                    } else {
+                        let t = tabs[k].expect("table resolved for a non-constant leaf");
+                        let row = &t.jet[p * st..(p + 1) * st];
+                        out[0] = w * row[0] + beta;
+                        if order >= 1 {
+                            for i in 0..dim {
+                                out[2 + i] = w * row[2 + i];
+                            }
+                            out[1] = if order >= 2 { w * row[1] } else { 0.0 };
                         }
                     }
                 }
@@ -515,6 +804,24 @@ impl Evaluator {
                                 }
                             }
                         }
+                    }
+                }
+                NodeOp::Inv(kind, phi) => {
+                    let po = node.poff;
+                    out[po + 1] += vb;
+                    if phi == UnaryOp::One {
+                        out[po] += vb * invariant_count(kind, self.np());
+                    } else if !phi.is_constant() {
+                        let t = tabs[k].expect("table resolved for a non-constant leaf");
+                        let row = &t.jet[p * st..(p + 1) * st];
+                        let mut g = vb * row[0];
+                        if order >= 1 {
+                            g += dot(&ad[2..], &row[2..]);
+                            if order >= 2 {
+                                g += lb * row[1];
+                            }
+                        }
+                        out[po] += g;
                     }
                 }
                 NodeOp::Unary(_) => {
@@ -1369,6 +1676,7 @@ impl Evaluator {
         }
         let n = points.len() / dim;
         let blk = Block::new(points.to_vec(), n, Vec::new(), Vec::new(), 1.0);
+        blk.prewarm(&self.template);
         let tabs = self.tables(&blk, &ops, &self.ql);
         let mut s = self.scratch();
         let st = self.stride;
@@ -1427,6 +1735,128 @@ impl Evaluator {
                 &mut out[comp * np..(comp + 1) * np],
             );
         }
+        Ok(out)
+    }
+
+    /// `N` of a many-body template (`0` otherwise).
+    fn np(&self) -> usize {
+        self.template.particles().map_or(0, |(n, _)| n)
+    }
+
+    /// Check a point batch for the per-point hooks; returns the number of
+    /// points.
+    fn check_points(&self, points: &[f64]) -> Result<usize, FexError> {
+        let dim = self.template.dim();
+        if points.len() % dim != 0 {
+            return Err(FexError::Points {
+                detail: format!("point array must have {dim} columns"),
+            });
+        }
+        Ok(points.len() / dim)
+    }
+
+    /// Vector–Jacobian product of the jets at arbitrary points:
+    /// `Σ_p seeds_p · ∂(u, Δu, ∇u)_p/∂θ` (length `n_params`).
+    ///
+    /// `seeds` is row-major `n × (d + 2)` in the jet layout
+    /// `(u, Δu, ∂₀u, …, ∂_{d−1}u)`. This is the per-point hook a sampler
+    /// needs: with `v = log ψ` and the local energy
+    /// `E_L = −½(Δv + |∇v|²) + V`, the seeds `(0, −½, −∇v)` give
+    /// `Σ_p ∂E_L(x_p)/∂θ`, and the seeds `(1, 0, 0…)` give `Σ_p ∂v/∂θ`.
+    /// The points are evaluated in parallel chunks; the pooled invariants
+    /// of many-body leaves are tabulated once for the batch.
+    pub fn jet_vjp_at(
+        &self,
+        e: &[usize],
+        theta: &[f64],
+        points: &[f64],
+        seeds: &[f64],
+    ) -> Result<Vec<f64>, FexError> {
+        let ops = self.resolve(e)?;
+        self.template.check_params(theta)?;
+        let n = self.check_points(points)?;
+        let st = self.stride;
+        if seeds.len() != n * st {
+            return Err(FexError::Points {
+                detail: format!(
+                    "seeds have {} entries, need n_points · (dim + 2) = {}",
+                    seeds.len(),
+                    n * st
+                ),
+            });
+        }
+        let blk = Block::new(points.to_vec(), n, Vec::new(), Vec::new(), 1.0);
+        blk.prewarm(&self.template);
+        let tabs = self.tables(&blk, &ops, &self.ql);
+        let np = self.template.n_params();
+        let nodes = self.template.plan.len();
+        let root = (nodes - 1) * st;
+        let chunks: Vec<(usize, usize)> = (0..n)
+            .step_by(CHUNK)
+            .map(|p0| (p0, (p0 + CHUNK).min(n)))
+            .collect();
+        let parts = map_tasks(chunks, |(p0, p1)| {
+            let mut s = self.scratch();
+            let mut g = vec![0.0; np];
+            for p in p0..p1 {
+                let sd = &seeds[p * st..(p + 1) * st];
+                let ord = if sd[1] != 0.0 {
+                    2
+                } else if sd[2..].iter().any(|&v| v != 0.0) {
+                    1
+                } else {
+                    0
+                };
+                self.forward(&ops, &tabs, theta, p, ord, &self.ql, &mut s);
+                s.adj[..nodes * st].fill(0.0);
+                s.adj[root..root + st].copy_from_slice(sd);
+                self.backward(&ops, &tabs, theta, p, ord, &self.ql, &mut s, &mut g);
+            }
+            g
+        });
+        let mut out = vec![0.0; np];
+        for g in parts {
+            for (a, b) in out.iter_mut().zip(&g) {
+                *a += b;
+            }
+        }
+        Ok(out)
+    }
+
+    /// `∂u/∂θ` at arbitrary points: a row-major `n × n_params` matrix (the
+    /// log-derivatives `O_k = ∂ log ψ/∂θ_k` of a sampler when `u = log ψ`).
+    pub fn value_jacobian_at(
+        &self,
+        e: &[usize],
+        theta: &[f64],
+        points: &[f64],
+    ) -> Result<Vec<f64>, FexError> {
+        let ops = self.resolve(e)?;
+        self.template.check_params(theta)?;
+        let n = self.check_points(points)?;
+        let blk = Block::new(points.to_vec(), n, Vec::new(), Vec::new(), 1.0);
+        blk.prewarm(&self.template);
+        let tabs = self.tables(&blk, &ops, &self.ql);
+        let np = self.template.n_params();
+        let st = self.stride;
+        let nodes = self.template.plan.len();
+        let root = (nodes - 1) * st;
+        let mut out = vec![0.0; n * np];
+        let tasks: Vec<(usize, &mut [f64])> = out
+            .chunks_mut(CHUNK * np)
+            .enumerate()
+            .map(|(c, rows)| (c * CHUNK, rows))
+            .collect();
+        map_tasks(tasks, |(p0, rows)| {
+            let mut s = self.scratch();
+            for (k, row) in rows.chunks_mut(np).enumerate() {
+                let p = p0 + k;
+                self.forward(&ops, &tabs, theta, p, 0, &self.ql, &mut s);
+                s.adj[..nodes * st].fill(0.0);
+                s.adj[root] = 1.0;
+                self.backward(&ops, &tabs, theta, p, 0, &self.ql, &mut s, row);
+            }
+        });
         Ok(out)
     }
 }

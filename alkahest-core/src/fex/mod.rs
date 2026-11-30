@@ -41,6 +41,8 @@ mod template;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_many_body;
 
 pub use canon::{
     canonical_key, canonical_skeletons, redundant_params, same_function, DedupCache, DedupEntry,
@@ -53,4 +55,4 @@ pub use problem::{
     CompiledOperatorHandle, CoordFn, JetSymbols, LinearOperator, LossKind, NonlocalTerm,
     PdeOperator, Problem, ScalarField, SecondOrderForm,
 };
-pub use template::{shape_preset, SlotInfo, SlotKind, Template, MAX_TEMPLATE_NODES};
+pub use template::{shape_preset, LeafKind, SlotInfo, SlotKind, Template, MAX_TEMPLATE_NODES};

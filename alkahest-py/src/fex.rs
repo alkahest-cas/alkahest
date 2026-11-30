@@ -185,12 +185,48 @@ pub struct PyFexTemplate {
 
 #[pymethods]
 impl PyFexTemplate {
+    /// `particles = (N, D)` builds a many-body template (`dim` must then be
+    /// `N·D`); its shape may use the pooled leaves `R`, `R2`, `P`, `P2`.
     #[new]
-    fn new(shape: &str, unary: Vec<String>, binary: Vec<String>, dim: usize) -> PyResult<Self> {
+    #[pyo3(signature = (shape, unary, binary, dim, particles = None))]
+    fn new(
+        shape: &str,
+        unary: Vec<String>,
+        binary: Vec<String>,
+        dim: usize,
+        particles: Option<(usize, usize)>,
+    ) -> PyResult<Self> {
         let u: Vec<&str> = unary.iter().map(String::as_str).collect();
         let b: Vec<&str> = binary.iter().map(String::as_str).collect();
-        let t = Template::from_names(shape, &u, &b, dim).map_err(fex_err)?;
+        let t = match particles {
+            None => Template::from_names(shape, &u, &b, dim),
+            Some((n, d)) => {
+                if n.checked_mul(d) != Some(dim) {
+                    return Err(fex_err(FexError::Dimension {
+                        detail: format!(
+                            "N = {n} particles in D = {d} dimensions do not make dimension {dim}"
+                        ),
+                    }));
+                }
+                Template::many_body_from_names(shape, &u, &b, n, d)
+            }
+        }
+        .map_err(fex_err)?;
         Ok(PyFexTemplate { inner: Arc::new(t) })
+    }
+
+    #[getter]
+    fn particles(&self) -> Option<(usize, usize)> {
+        self.inner.particles()
+    }
+
+    /// Per slot: the leaf token (`"L"`, `"R"`, `"R2"`, `"P"`, `"P2"`) or
+    /// `None` for an inner slot.
+    #[getter]
+    fn leaf_kinds(&self) -> Vec<Option<&'static str>> {
+        (0..self.inner.n_slots())
+            .map(|s| self.inner.leaf_kind(s).map(|k| k.token()))
+            .collect()
     }
 
     #[getter]
@@ -416,7 +452,7 @@ impl PyFexProblem {
         dim, kind, *, rhs = None, bc = None, potential = None, coords = None,
         grad_coeffs = None, linear = None, operator = None, u = None, lap = None,
         grad = None, ut = None, time = None, bc_weight = 100.0, loss = "least_squares",
-        power = 3.0, nonlocal_terms = None, second_order = None
+        power = 3.0, nonlocal_terms = None, second_order = None, particles = None
     ))]
     fn new(
         py: Python<'_>,
@@ -439,6 +475,7 @@ impl PyFexProblem {
         power: f64,
         nonlocal_terms: Option<Vec<NonlocalSpec>>,
         second_order: Option<SecondOrderSpec>,
+        particles: Option<(usize, usize)>,
     ) -> PyResult<Self> {
         let pool: Option<Py<PyExprPool>> = coords
             .as_ref()
@@ -544,6 +581,9 @@ impl PyFexProblem {
                 .collect();
             p = p.with_nonlocal(terms).map_err(fex_err)?;
         }
+        if let Some((n, d)) = particles {
+            p = p.with_particles(n, d).map_err(fex_err)?;
+        }
         Ok(PyFexProblem { inner: Arc::new(p) })
     }
 
@@ -575,6 +615,11 @@ impl PyFexProblem {
             PdeOperator::Linear(_) => "linear",
             _ => "compiled",
         }
+    }
+
+    #[getter]
+    fn particles(&self) -> Option<(usize, usize)> {
+        self.inner.particles()
     }
 
     #[getter]
@@ -771,6 +816,51 @@ impl PyFexEvaluator {
             write_f64(u, n, "u")?.copy_from_slice(&jets.u);
             write_f64(grad, jets.grad.len(), "grad")?.copy_from_slice(&jets.grad);
             write_f64(lap, n, "lap")?.copy_from_slice(&jets.lap);
+        }
+        Ok(())
+    }
+
+    /// `Σ_p seeds_p · ∂(u, Δu, ∇u)_p/∂θ` at the given points (`seeds` is
+    /// `n × (d + 2)` in the jet layout), written into `out` (P).
+    fn jet_vjp_into(
+        &self,
+        py: Python<'_>,
+        e: Vec<usize>,
+        theta: Vec<f64>,
+        points: &Bound<'_, PyAny>,
+        seeds: &Bound<'_, PyAny>,
+        out: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let (x, _) = read_f64(points, "points")?;
+        let (sd, _) = read_f64(seeds, "seeds")?;
+        let ev = self.inner.clone();
+        let g = py
+            .detach(move || ev.jet_vjp_at(&e, &theta, &x, &sd))
+            .map_err(fex_err)?;
+        // SAFETY: the output array is alive for this call.
+        unsafe {
+            write_f64(out, g.len(), "out")?.copy_from_slice(&g);
+        }
+        Ok(())
+    }
+
+    /// `∂u/∂θ` at the given points, written into `out` (n × P).
+    fn value_jacobian_into(
+        &self,
+        py: Python<'_>,
+        e: Vec<usize>,
+        theta: Vec<f64>,
+        points: &Bound<'_, PyAny>,
+        out: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let (x, _) = read_f64(points, "points")?;
+        let ev = self.inner.clone();
+        let j = py
+            .detach(move || ev.value_jacobian_at(&e, &theta, &x))
+            .map_err(fex_err)?;
+        // SAFETY: the output array is alive for this call.
+        unsafe {
+            write_f64(out, j.len(), "out")?.copy_from_slice(&j);
         }
         Ok(())
     }
