@@ -185,9 +185,10 @@ struct Parser {
     depth: usize,
 }
 
-/// Nesting deeper than this is refused (the recursive parser and the
-/// recursive normaliser both walk the tree).
-const MAX_DEPTH: usize = 2_000;
+/// Nesting deeper than this is refused: the recursive parser, the recursive
+/// normaliser and `Drop` all walk the tree, and must fit a 2 MiB thread stack
+/// in a debug build. Reified goals are far shallower.
+const MAX_DEPTH: usize = 256;
 
 impl Parser {
     fn next(&mut self) -> Option<Tok> {
@@ -396,6 +397,8 @@ mod tests {
         assert_eq!(parse_cond("(.gt (.var 0))"), Err(WITHHELD_QUERY_UNPARSABLE));
         let deep = format!("{}(.var 0){}", "(.neg ".repeat(5000), ")".repeat(5000));
         assert!(parse_aexpr(&deep).is_err());
+        let ok = format!("{}(.var 0){}", "(.neg ".repeat(200), ")".repeat(200));
+        assert!(parse_aexpr(&ok).is_ok());
     }
 
     #[test]
