@@ -13,18 +13,20 @@ a result has.
   an expression AST plus a witness (an atom table, the relations used, the
   cofactors). A checker written in Lean, [`Alkahest.Kernel`](./lean-kernel.md),
   decides it with `decide +kernel`, and a soundness theorem proved once in the
-  library (`integral_sound`, `ode_sound`, `pde_sound`) turns `check = true`
-  into the statement. The checker computes derivatives itself, so nothing
-  Alkahest computed is trusted: a wrong witness makes the check fail. This is
-  the default for indefinite integrals, for `dsolve` solutions
-  (`experimental.dsolve_certificate`) and for the PDE residuals of
-  `fex.finalize`.
+  library (`integral_sound`, `defint_sound`, `ode_sound`, `pde_sound`) turns
+  `check = true` into the statement. The checker computes derivatives itself,
+  so nothing Alkahest computed is trusted: a wrong witness makes the check
+  fail. This is the default for indefinite and definite integrals, for
+  `dsolve` solutions (`experimental.dsolve_certificate`) and for the PDE
+  residuals of `fex.finalize`. For a definite integral the checker also proves
+  every side condition on all of `[a, b]` with rational interval enclosures
+  ([Definite integrals](./lean-kernel.md#definite-integrals)).
 * **Tactic proofs (`"tactic"`).** A Mathlib proof script built node by node
   (`HasDerivAt` lemmas, `linear_combination`, `simp`, interval FTC, …). Integrals
   whose answer the kernel does not encode (`RootSum`, elliptic functions,
-  constants of unproved sign) fall back to it, and derivatives,
-  definite integrals, limits, sums, resultants and rewrite logs use it
-  throughout.
+  constants of unproved sign) fall back to it, as do definite integrals the
+  interval decider cannot handle; derivatives, limits, sums, resultants and
+  rewrite logs use it throughout.
 
 All 240 indefinite-integral certificates emitted over three corpora (272
 integrands) take the kernel path; with the published 3.15.0 wheel it was 218 of
@@ -154,6 +156,7 @@ these corpora:
 | `tests/lean_tendsto_corpus.py` | `Filter.Tendsto` limits |
 | `tests/lean_gosper_corpus.py` | Gosper `Finset.sum` telescopes and `∏ k = n!` |
 | `tests/lean_integrate_corpus.py` | indefinite integrals, twice: the default mode and `--mode tactic` |
+| `tests/lean_definite_corpus.py` | definite integrals, twice: the default mode (`defint_sound`) and `--mode tactic` |
 | `tests/lean_ode_corpus.py` | `dsolve` solutions through the kernel |
 | `tests/lean_fex_corpus.py` | `fex.finalize` PDE residuals through the kernel |
 | `tests/lean_corpus_sample.py`, `tests/lean_sos_corpus.py` | the textbook-gate pool and SOS certificates |
@@ -303,7 +306,14 @@ The strict CI corpus currently covers:
   (`log(x²)`, `log(sqrt(x²−1)+x)`) stay withheld. `∫ x log x` stays
   withheld: `d/dx` of its antiderivative has an n-ary inverse cancellation
   (`x² · x⁻¹ · ½`) that the two-factor `field_simp` encoding does not close.
-- Definite integrals `∫ x in a..b, f x = F b - F a` of the same base family
+- Definite integrals `∫ x in a..b, f x = F b - F a` through the kernel
+  (`defint_sound`) whenever the indefinite antiderivative is in the kernel's
+  fragment and every side condition can be proved on `[a, b]` by the interval
+  decider: rational, `π`-multiple or other constant endpoints; symbolic
+  endpoints when no condition depends on `x`. Improper integrals and interior
+  or endpoint singularities are refused (`withheld_improper_integral`,
+  `withheld_interval_singularity`). Otherwise the tactic emitter covers
+  definite integrals of the same base family
   (`sin`, `cos`, `exp`, `xⁿ`), **plus finite sums and numeric-literal constant
   multiples of those terms** (`∫ (sin x + cos x)`, `∫ 3·cos x`, `∫ -exp x`,
   `∫ (x² + sin x + 3·cos x)`, …), certified via Mathlib's interval-FTC lemma

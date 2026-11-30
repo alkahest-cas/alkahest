@@ -34,8 +34,8 @@ mod piecewise;
 mod zeilberger;
 pub use hasderiv::{emit_integration_hasderiv_cert, IntegrationCertWithheld};
 pub use kernel::{
-    emit_integration_kernel_cert, emit_ode_solution_kernel_cert, emit_pde_kernel_cert,
-    KernelCheckMode,
+    emit_definite_kernel_cert, emit_integration_kernel_cert, emit_ode_solution_kernel_cert,
+    emit_pde_kernel_cert, KernelCheckMode,
 };
 pub use zeilberger::emit_zeilberger_cert;
 
@@ -4390,6 +4390,8 @@ fn expr_to_lean_opts(expr: ExprId, pool: &ExprPool, neg_form: bool) -> String {
         },
         ExprData::Float(f) if !f.inner.is_finite() => UNREPRESENTABLE.to_string(),
         ExprData::Float(f) => format!("({} : ℝ)", f.inner),
+        // `Real.pi` is `protected`: a bare `pi` does not resolve even under `open Real`.
+        ExprData::Symbol { name, .. } if name == "pi" => "Real.pi".to_string(),
         // Bare names leave metavariables in goals like `(x ^ (1 : ℕ) = x)` (`HPow ?m ℕ ?m`).
         ExprData::Symbol { name, .. } => format!("({name} : ℝ)"),
         ExprData::Add(args) => {

@@ -177,10 +177,12 @@ def render_markdown(ledger: dict) -> str:
         "that verdict into the `HasDerivAt` statement. The kernel knows the elementary "
         "functions, rational powers and the special functions `erf`, `erfc`, `erfi`, "
         "`Si`, `Ci`, `Shi`, `Chi`, `Ei`, `li`, `Li₂` and the Fresnel integrals (defined "
-        "in `Alkahest.Kernel.Special` by their integrals). Integrals it does not encode "
-        "(`RootSum`, elliptic and other special functions) fall back to a "
-        "`HasDerivAt` tactic proof, and the other operations on this page (derivatives, "
-        "definite integrals, limits, sums, rewrites) use their tactic emitters. "
+        "in `Alkahest.Kernel.Special` by their integrals). Definite integrals go the "
+        "same way through `defint_sound`, which also proves every side condition on "
+        "the whole interval. Integrals it does not encode (`RootSum`, elliptic and "
+        "other special functions, conditions it cannot prove on `[a, b]`) fall back to "
+        "a tactic proof, and the other operations on this page (derivatives, limits, "
+        "sums, rewrites) use their tactic emitters. "
         '`certificate_status["path"]` names the checker of each result (`"kernel"`, '
         '`"kernel_native"` or `"tactic"`); see '
         "[The reflective certificate kernel](./lean-kernel.md)."

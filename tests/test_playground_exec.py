@@ -58,7 +58,9 @@ def test_definite_integral_with_certificate():
     res = ok("integrate x^2 from 0 to 1")
     assert res["text"] == "1/3"
     assert "certificate" in res
-    assert res["certificate"].startswith("import Mathlib")
+    # The reflective kernel certificate imports `Alkahest.Kernel`; the tactic
+    # fallback imports Mathlib.
+    assert res["certificate"].startswith(("import Alkahest.Kernel", "import Mathlib"))
 
 
 def test_derivative_product():

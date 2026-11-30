@@ -11,10 +11,12 @@ the mathematical statement. The same kernel checks `dsolve` solutions
 (`alkahest.experimental.dsolve_certificate`, below) and the PDE residuals of
 `alkahest.fex.finalize` ([PDE residuals](#pde-residuals-fex-solutions)).
 
-Not every certificate takes this path. Answers the kernel does not encode fall
-back to the `HasDerivAt` tactic emitter, and the other certified operations
-(derivatives, definite integrals, limits, sums, resultants, rewrites) have
-tactic emitters only. `certificate_status["path"]` says which checker a
+Definite integrals take the same path through `defint_sound`
+([Definite integrals](#definite-integrals)). Not every certificate does: answers
+the kernel does not encode fall back to the `HasDerivAt` tactic emitter (or, for
+a definite integral, the tactic interval-FTC proof), and the other certified
+operations (derivatives, limits, sums, resultants, rewrites) have tactic
+emitters only. `certificate_status["path"]` says which checker a
 result's certificate uses.
 
 ```lean
@@ -156,6 +158,14 @@ certificate does not compile. The checker and its soundness theorems
 proved in Lean, and CI rejects any `sorry`, `admit` or `axiom` in
 `Alkahest.Kernel`.
 
+A definite-integral certificate adds the subdivision `pts` to that list of
+untrusted data, and the trusted Mathlib definitions grow by `intervalIntegral`
+(the `∫ x in a..b` of the statement). `defint_sound` itself is proved from
+Mathlib's `intervalIntegral.integral_eq_sub_of_hasDerivAt`, and the interval
+decider's enclosures from Mathlib's bounds on `exp`, `log`, `√`, `sin`, `cos`,
+`rpow` and `π` (`Real.add_one_le_exp`, `Real.mul_le_sin`, `Real.pi_gt_d6`, …)
+and from the defining integrals of `erf` and `erfi` in `Alkahest.Kernel.Special`.
+
 The opt-in `kernel_native` mode (below) closes the same certificate with
 `native_decide`, which adds Lean's compiler and `Lean.ofReduceBool` to that
 list. The default never uses it.
@@ -210,9 +220,9 @@ constants of unproved sign, atoms whose arguments differ only through an
 irrational scaling such as `fresnels(x·√(2/π))`), `integrate`'s certificate
 falls back to the `HasDerivAt` tactic emitter,
 and `certificate_status["kernel_detail"]` gives the reason
-(`withheld_special_function`, `withheld_unsupported_node`, …). Definite
-integrals are certified through Mathlib's interval FTC
-(`intervalIntegral.integral_eq_sub_of_hasDerivAt`) by the tactic emitter.
+(`withheld_special_function`, `withheld_unsupported_node`, …). A definite
+integral the kernel withholds falls back to the tactic interval-FTC emitter in
+the same way.
 
 ### How often each path is taken
 
@@ -269,6 +279,120 @@ lake env lean -DwarningAsError=true -DautoImplicit=false my_certificate.lean
 A certificate that compiles with no errors is checked. Before trusting it, read
 its theorem statement, and check that the file contains no `sorry`, `admit`,
 `axiom` or `native_decide` (the last appears only in `kernel_native` mode).
+
+## Definite integrals
+
+`Alkahest.Kernel.DefInt` adds `checkDefInt P X F f A B w pts`. Its soundness
+theorem is
+
+```lean
+theorem defint_sound (h : checkDefInt P X F f A B w pts = true) (ps : List ℝ)
+    (hP : HoldsAll (0 :: ps) P) :
+    ∫ x in A.eval (0 :: ps)..B.eval (0 :: ps), f.eval (x :: ps) =
+      F.eval (B.eval (0 :: ps) :: ps) - F.eval (A.eval (0 :: ps) :: ps)
+```
+
+The checker accepts when
+
+1. `checkIntegral (P ++ X) F f w` accepts, so `F' = f` wherever the conditions
+   `P ++ X` hold;
+2. the differentiability conditions of `f` itself follow from `P ++ X`, so `f`
+   is continuous there and hence interval-integrable;
+3. the endpoints `A`, `B` and the conditions `P` do not mention `x`. `P` are
+   hypotheses on the parameters and become binders of the theorem;
+4. every condition in `X` holds at **every** point between `A` and `B`. This is
+   the interval decider. It computes rational enclosures of both endpoints, so
+   `π`-multiples, `√2` and the like work as well as rationals. The witness
+   subdivision `pts = [p₀, …, pₙ]` must cover an interval containing both
+   enclosures, and on each piece `[pᵢ, pᵢ₊₁]` every condition is decided by a
+   rational interval enclosure of its expression (`encl`).
+
+The enclosures use interval arithmetic for `+ − · /`, exact even powers, and
+proved bounds for the elementary functions. `exp` uses `(1 + t/n)ⁿ ≤ eᵗ ≤
+(1 − t/n)⁻ⁿ` and `log` uses `1 − 1/t ≤ log t ≤ t − 1`, both with monotonicity;
+`√` uses Newton steps (AM–GM) and `π ∈ [3.141592, 3.141593]`. `sin` and `cos`
+use Jordan's inequality on `[0, π/2]`, the reflections `sin (π − t)` and
+`cos (π − t)`, and `1 − t²/2 ≤ cos t` around `0`, `π/2` and `π`; `atan`, `asin`,
+`acos` and `tanh` get their ranges. On intervals in `[0, ∞)`, `erf`, `erfc` and
+`erfi` are bounded through their defining integrals and monotonicity
+(`2l·e^{-l²}/√π ≤ erf t ≤ 2u/√π`, with `√π ∈ [1.7724, 1.7725]`), and the
+rational-power atom `t^(1/q)` lies between `min t 1` and `max t 1`. The other
+special functions (`Si`, `Ci`, `Ei`, `li`, `Li₂`, Fresnel, …) have no enclosure,
+so a condition that contains one is refused. All of it is `ℚ` arithmetic, which
+`decide +kernel` evaluates. When `X` is empty (no condition depends on `x`),
+nothing about the interval is needed, so symbolic endpoints work too:
+`∫₀ʸ cos x dx = sin y − sin 0`.
+
+```lean
+theorem alkahest_definite_integral :
+    ∫ x in ((1 : ℝ))..((2 : ℝ)), ((x : ℝ))⁻¹ = Real.log |(2 : ℝ)| - Real.log |(1 : ℝ)| :=
+  defint_sound (P := [])
+    (X := [(.ne (.var (nat_lit 0)))])
+    …
+    (pts := [(Int.ofNat (nat_lit 1), nat_lit 1), (Int.ofNat (nat_lit 2), nat_lit 1)])
+    (by decide +kernel) [] trivial
+```
+
+The Rust side (`alkahest-core/src/lean/kernel/defint.rs`) mirrors `encl`
+exactly. It bisects the interval at short dyadic points until every condition is
+decided (up to 256 pieces), and it takes the antiderivative from `integrate`,
+but only when the certificate is requested. The statement is
+`∫ x in a..b, f = F b − F a` with `F` written at the endpoints, the same form
+the tactic emitter proves.
+
+What the kernel refuses, with the reason in `certificate_status["kernel_detail"]`:
+
+* an infinite endpoint: `withheld_improper_integral`;
+* a side condition that fails at a point of `[a, b]`, such as a pole or a `log`
+  or `√` argument that reaches `0`: `withheld_interval_singularity`. That
+  includes integrable endpoint singularities such as `∫₀¹ √x`, because `F` must
+  be differentiable on the closed interval;
+* a condition that holds but that the enclosures cannot prove within the budget
+  (`sinh`/`cosh`/`arsinh` or a special function other than `erf`/`erfc`/`erfi`
+  inside a condition, `erf` of an argument that can be negative, `cos x ≠ 0`
+  outside `[-π, π]`): `withheld_interval_undecided`;
+* a condition that mixes `x` with a parameter, or a symbolic endpoint while some
+  condition depends on `x`: `withheld_interval_parametric`.
+
+The tactic emitter is tried next in each case. Improper integrals and
+integrands with interior singularities are not certified at all.
+
+### Coverage and cost
+
+Each corpus was run in the default `"auto"` mode and in `"tactic"` mode, which
+is what every release before this one did for definite integrals. "Test
+suites" means every distinct definite `integrate(f, x, a, b)` call that returns
+a result in the 19 test files that exercise definite integrals, 240 integrals in
+all. Many of them have no possible certificate: improper integrals,
+special-function values, floating-point bounds and piecewise integrands.
+
+| corpus | integrals | tactic only | auto: kernel | auto: tactic |
+|---|---|---|---|---|
+| `tests/lean_definite_corpus.py` | 51 | 12 | 49 | 0 |
+| definite integrals in the test suites | 240 | 11 | 70 | 0 |
+| `tests/lean_corpus.py` (definite entries) | 12 | 12 | 12 | 0 |
+
+Every integral the tactic emitter certifies is now certified by the kernel. All
+kernel certificates compile, and `#print axioms` on samples lists only
+`propext`, `Classical.choice` and `Quot.sound`.
+
+Check time, measured as with the indefinite certificates above (Lean's
+profiler, every category except `import`), on the integrals both paths
+certify:
+
+| | kernel | tactic |
+|---|---|---|
+| `lean_definite_corpus.py`, 12 shared: median | 0.28 s | 0.67 s |
+| `lean_definite_corpus.py`, 12 shared: max | 0.49 s | 1.12 s |
+| test suites, 11 shared: median | 0.26 s | 0.38 s |
+
+The kernel certificate is faster on every shared integral: worst-case ratio
+0.84 on the corpus. On the test-suite set, two of the first files timed under
+machine load came out marginally slower, and three re-runs of each measured
+0.26 s against 0.32–0.35 s for the tactic proof. Over the kernel
+certificates the median is 0.3 s. Subdivisions of up to 39 pieces cost a few
+seconds (`∫ √(cot x)` on `[1/5, 3/2]`: 6.3 s). The slowest certificate, 47 s,
+is spent in the antiderivative identity, not in the interval decider.
 
 ## ODE solutions
 
@@ -338,8 +462,9 @@ at every point of `ℝ^d`; boundary conditions are not part of it.
 
 ## Next steps
 
-* Definite integrals, derivatives and sums through the kernel; today they use
-  the tactic emitters.
+* Derivatives and sums through the kernel; today they use the tactic emitters.
+  Improper definite integrals (a limit at the endpoint) and integrable endpoint
+  singularities for the definite-integral checker.
 * PDE certificates for `verify_pde_solution` through `checkPde`, and for
   symbolic `d` (FEX's `Sum` forms), which needs a kernel notion of an
   `n`-fold sum.

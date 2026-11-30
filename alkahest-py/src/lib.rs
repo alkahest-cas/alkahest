@@ -3847,11 +3847,13 @@ static LEAN_CERT_MODE: AtomicUsize = AtomicUsize::new(0);
 
 const LEAN_CERT_MODES: [&str; 3] = ["auto", "kernel_native", "tactic"];
 
-/// Select how indefinite-integration Lean certificates are produced.
+/// Select how integration Lean certificates are produced.
 ///
 /// ``"auto"`` (the default) emits a reflective certificate checked by the
 /// ``Alkahest.Kernel`` library with ``decide +kernel`` and falls back to the
 /// ``HasDerivAt`` tactic emitter for shapes the kernel does not encode.
+/// Definite integrals follow the same mode: the kernel's ``defint_sound``
+/// first, then the tactic interval-FTC certificate.
 /// ``"kernel_native"`` checks the same certificate with ``native_decide``
 /// (faster on huge certificates; adds Lean's compiler to the trusted base).
 /// ``"tactic"`` uses only the tactic emitter. ``certificate_status["path"]``
@@ -3920,6 +3922,38 @@ impl PyDerivedResult {
             }
         }
         let src = alkahest_core::emit_integration_cert(self.raw.value, integrand, var, pool);
+        if src.is_empty() || src.contains("sorry") || src.contains("admit") {
+            return (None, None, kernel_detail);
+        }
+        (Some(src), Some("tactic"), kernel_detail)
+    }
+
+    /// A definite-integral certificate `∫ x in a..b, f = F b - F a`, with the
+    /// same `(source, path, kernel_detail)` contract as
+    /// [`Self::integration_certificate`]: the reflective kernel first (unless
+    /// the mode is `"tactic"`), then the interval-FTC tactic emitter.
+    fn definite_certificate(
+        &self,
+        (integrand, var, lower, upper): (ExprId, ExprId, ExprId, ExprId),
+        pool: &alkahest_core::ExprPool,
+    ) -> IntegrationCert {
+        let mode = LEAN_CERT_MODE.load(Ordering::Relaxed);
+        let mut kernel_detail = None;
+        if mode < 2 {
+            let (km, path) = if mode == 1 {
+                (alkahest_core::KernelCheckMode::Native, "kernel_native")
+            } else {
+                (alkahest_core::KernelCheckMode::Kernel, "kernel")
+            };
+            match alkahest_core::emit_definite_kernel_cert(integrand, var, lower, upper, pool, km) {
+                Ok(src) if !src.contains("sorry") && !src.contains("admit") => {
+                    return (Some(src), Some(path), None);
+                }
+                Ok(_) => kernel_detail = Some("withheld_unsupported_node"),
+                Err(e) => kernel_detail = Some(e),
+            }
+        }
+        let src = alkahest_core::emit_definite_integration_cert(integrand, var, lower, upper, pool);
         if src.is_empty() || src.contains("sorry") || src.contains("admit") {
             return (None, None, kernel_detail);
         }
@@ -4156,20 +4190,12 @@ impl PyDerivedResult {
         }
         // Definite integrals certify the sound interval-FTC equation
         // `∫ x in a..b, f x = F b - F a` (never emitted as a false rewrite).
-        if let Some((integrand, var, lower, upper)) = self.definite_integration_input {
+        if let Some(input) = self.definite_integration_input {
             let pool_py = self.value.pool.clone_ref(py);
             let pool = pool_py.borrow(py);
-            let src = alkahest_core::emit_definite_integration_cert(
-                integrand,
-                var,
-                lower,
-                upper,
-                &pool.inner,
-            );
-            if src.is_empty() || src.contains("sorry") || src.contains("admit") {
-                return None;
-            }
-            return Some(src);
+            // The reflective kernel (`defint_sound`) first, then the tactic
+            // interval-FTC emitter.
+            return self.definite_certificate(input, &pool.inner).0;
         }
         // Limits certify via Filter.Tendsto. There is no rewrite log — check
         // this *before* the empty-log early return.
@@ -4299,7 +4325,7 @@ impl PyDerivedResult {
             _ => None,
         };
         status.set_item("detail", detail).unwrap();
-        // Indefinite integrals: which emitter produced the certificate
+        // Indefinite and definite integrals: which emitter produced the certificate
         // (`"kernel"`, `"kernel_native"`, `"tactic"`; `None` when withheld)
         // and, when the reflective kernel was tried and withheld, its reason.
         let (path, kernel_detail) = match self.integration_verification_input {
@@ -4309,7 +4335,15 @@ impl PyDerivedResult {
                 let (_, path, kd) = self.integration_certificate(integrand, var, &pool.inner);
                 (path, kd)
             }
-            None => (certifiable.then_some("tactic"), None),
+            None => match self.definite_integration_input {
+                Some(input) => {
+                    let pool_py = self.value.pool.clone_ref(py);
+                    let pool = pool_py.borrow(py);
+                    let (_, path, kd) = self.definite_certificate(input, &pool.inner);
+                    (path, kd)
+                }
+                None => (certifiable.then_some("tactic"), None),
+            },
         };
         status.set_item("path", path).unwrap();
         status.set_item("kernel_detail", kernel_detail).unwrap();

@@ -113,11 +113,24 @@ def _diff_inv_first_cos_exp(_pool):
 
 
 def _int_def_arctan_sq_first(_pool):
-    """`∫₀¹ (x² + 1)⁻¹` — the `x²`-first intern order of `1 + x²`."""
+    """`∫₀¹ (x² + 1)⁻¹` — the `x²`-first intern order of `1 + x²`.
+
+    The default mode certifies it through the kernel (`defint_sound`), whose
+    statement prints the integrand as interned; the tactic emitter's spelling is
+    pinned in ``"tactic"`` mode.
+    """
     pool = alkahest.ExprPool()
     x = pool.symbol("x")
     result = alkahest.integrate(1 / (1 + x**2), x, pool.integer(0), pool.integer(1))
-    return _require_goal(result, "((((x : ℝ)) ^ (2 : ℕ) + (1 : ℝ)))⁻¹", "int_def_arctan_sq_first")
+    previous = alkahest.lean_certificate_mode()
+    alkahest.set_lean_certificate_mode("tactic")
+    try:
+        _require_goal(result, "((((x : ℝ)) ^ (2 : ℕ) + (1 : ℝ)))⁻¹", "int_def_arctan_sq_first")
+    finally:
+        alkahest.set_lean_certificate_mode(previous)
+    return _require_goal(
+        result, "((((x : ℝ) ^ (2 : ℕ)) + (1 : ℝ)))⁻¹", "int_def_arctan_sq_first (kernel)"
+    )
 
 
 def _diff_piecewise_square_neg(pool):
