@@ -1,0 +1,682 @@
+"""Many-body problems for ``alkahest.fex``: Hamiltonians ``−½ΣΔ_m + V₁ + V₂``,
+their energies, and the exact closed form of a fitted ground state.
+
+**Experimental**, like the rest of :mod:`alkahest.fex`.
+
+The templates are ordinary :class:`~alkahest.fex.Template` objects with a
+particle layout (``particles=(N, D)``) and the pooled leaves ``R``, ``R2``,
+``P``, ``P2``; the fused evaluator handles them (see the Rust module
+``alkahest_core::fex``). This module adds:
+
+* :func:`many_body_problem` (``fex.Problem.many_body``): the log form
+  ``−½(Δv + |∇v|²) + V = E`` for ``v = log ψ`` with the centred loss, or the
+  Rayleigh quotient of ``2H``;
+* :func:`many_body_energy` (``fex.many_body_energy``): the energy of a fitted
+  candidate, as a sample mean with its spread — a statistical estimate, not
+  a bound;
+* :func:`finalize_many_body` (``fex.finalize_many_body``): snaps the
+  parameters and the energy to exact constants under a loss gate, verifies
+  the log-form residual exactly at the fitted ``N`` (a symbolic zero test;
+  nothing is sampled), and reports the pooled structure of ``v`` (which
+  leaves, with which exact weights) for the symbolic-``N`` lift.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from typing import Any
+
+import numpy as np
+
+import alkahest as _ak
+
+__all__ = ["finalize_many_body", "many_body_energy", "many_body_problem"]
+
+
+def _simp(e: Any) -> Any:
+    r = _ak.simplify(e)
+    return getattr(r, "value", r)
+
+
+def _is_expr(v: Any) -> bool:
+    return type(v).__name__ == "Expr"
+
+
+def _of_r(f: Any, r: Any) -> Any:
+    """A callable of the distance, a number, an expression in ``r``, or None."""
+    if f is None:
+        return None
+    return f(r) if callable(f) else f
+
+
+def _sq_norm(parts: list[Any]) -> Any:
+    out = parts[0] ** 2
+    for p in parts[1:]:
+        out = out + p**2
+    return out
+
+
+def particle_distances(x: list[Any], n: int, dd: int) -> tuple[list[Any], list[Any]]:
+    """``|x_m|²`` per particle and ``r_ij²`` per pair ``i < j`` (lexicographic),
+    as expressions in the coordinate symbols ``x`` (particle-major)."""
+    rad = [_sq_norm([x[m * dd + a] for a in range(dd)]) for m in range(n)]
+    pairs = [
+        _sq_norm([x[i * dd + a] - x[j * dd + a] for a in range(dd)])
+        for i in range(n)
+        for j in range(i + 1, n)
+    ]
+    return rad, pairs
+
+
+def many_body_problem(
+    cls: Any,
+    n_particles: int,
+    particle_dim: int,
+    *,
+    one_body: Any = None,
+    pair: Any = None,
+    potential: Any = None,
+    form: str = "log",
+    exact: Any = None,
+) -> Any:
+    """See :meth:`alkahest.fex.Problem.many_body`."""
+    from . import fex as _fex
+
+    n, dd = int(n_particles), int(particle_dim)
+    if n < 1 or dd < 1:
+        raise ValueError("n_particles and particle_dim must be at least 1")
+    if form not in ("log", "rayleigh"):
+        raise ValueError(f"unknown form {form!r}; use 'log' or 'rayleigh'")
+    jet = _fex.Jet(n * dd)
+    pool = jet.pool
+    x = jet.x
+    r = pool.symbol("r")
+    v1 = _of_r(one_body, r)
+    v2 = _of_r(pair, r)
+    rad, prs = particle_distances(x, n, dd)
+    terms: list[Any] = []
+    for f, ss in ((v1, rad), (v2, prs)):
+        if f is None:
+            continue
+        if not _is_expr(f):
+            if float(f) != 0.0:
+                terms.extend(pool.integer(0) + f for _ in ss)
+            continue
+        for s in ss:
+            terms.append(_simp(_ak.subs(f, {r: _ak.sqrt(s)})))
+    extra = potential(x) if callable(potential) else potential
+    if extra is not None:
+        terms.append(extra)
+    V = terms[0] if terms else pool.integer(0)
+    for t in terms[1:]:
+        V = V + t
+    mb = {
+        "n": n,
+        "D": dd,
+        "r": r,
+        "one_body": v1,
+        "pair": v2,
+        "extra": extra,
+        "potential": V,
+        "form": form,
+        "energy_scale": 1.0 if form == "log" else 0.5,
+    }
+    if form == "log":
+        grad2 = jet.grad[0] ** 2
+        for g in jet.grad[1:]:
+            grad2 = grad2 + g**2
+        op = -(jet.lap + grad2) / 2 + V
+        prob = cls._make(
+            n * dd,
+            "expr",
+            jet,
+            0.0,
+            None,
+            None,
+            exact,
+            operator=op,
+            u=jet.u,
+            lap=jet.lap,
+            grad=jet.grad,
+            ut=None,
+            time=None,
+            bc_weight=0.0,
+            loss="centered",
+            power=3.0,
+            particles=(n, dd),
+        )
+    else:
+        prob = cls._make(
+            n * dd,
+            "poisson",
+            jet,
+            None,
+            None,
+            2 * V,
+            exact,
+            loss="rayleigh",
+            bc_weight=0.0,
+            particles=(n, dd),
+        )
+    prob.spec["many_body"] = mb
+    return prob
+
+
+def _mb_spec(problem: Any) -> dict:
+    mb = (getattr(problem, "spec", None) or {}).get("many_body")
+    if mb is None:
+        from .alkahest import FexError
+
+        exc = FexError(
+            "[E-FEX-009] not a many-body problem\n"
+            "Remediation: build the problem with fex.Problem.many_body"
+        )
+        exc.code = "E-FEX-009"
+        raise exc
+    return mb
+
+
+def _potential_values(problem: Any, pts: np.ndarray) -> np.ndarray:
+    mb = _mb_spec(problem)
+    V = mb["potential"]
+    if not _is_expr(V):
+        return np.full(pts.shape[0], float(V))
+    f = _ak.compile_expr(V, list(problem.x))
+    return np.asarray(
+        _ak.numpy_eval(f, *[pts[:, i].copy() for i in range(pts.shape[1])]), dtype=np.float64
+    ).ravel()
+
+
+def many_body_energy(evaluator: Any, e: Any, theta: Any, points: Any = None) -> dict:
+    """See :func:`alkahest.fex.many_body_energy`."""
+    problem = evaluator.problem
+    mb = _mb_spec(problem)
+    pts = evaluator.points if points is None else np.asarray(points, dtype=np.float64)
+    pts = pts.reshape(-1, evaluator.template.dim)
+    u, g, lap = evaluator.jets(e, theta, pts)
+    V = _potential_values(problem, pts)
+    if mb["form"] == "log":
+        el = -0.5 * (lap + (g * g).sum(axis=1)) + V
+        ok = np.isfinite(el)
+        if not ok.all():
+            return {"energy": math.inf, "std": math.inf, "n": int(ok.sum())}
+        return {"energy": float(el.mean()), "std": float(el.std()), "n": len(el)}
+    num = ((g * g).sum(axis=1) + 2 * V * u * u).mean()
+    den = (u * u).mean()
+    return {"energy": float(0.5 * num / den), "std": math.nan, "n": len(u)}
+
+
+# ---------------------------------------------------------------------------
+# finalize
+# ---------------------------------------------------------------------------
+
+
+class QuadraticConst:
+    """``(p + q·√m)/1`` with rationals ``p, q`` and a square-free ``m > 1``:
+    a real root of an integer quadratic ``a + b c + d c² = 0``."""
+
+    def __init__(self, p: Any, q: Any, m: int) -> None:
+        self.p, self.q, self.m = p, q, m
+
+    def value(self) -> float:
+        return float(self.p) + float(self.q) * math.sqrt(self.m)
+
+    def to_expr(self, pool: Any) -> Any:
+        from ._fex_finalize import _qexpr
+
+        return _qexpr(self.p, pool) + _qexpr(self.q, pool) * _ak.sqrt(pool.integer(self.m))
+
+    def __str__(self) -> str:
+        return f"{self.p} + {self.q}*sqrt({self.m})"
+
+
+def _squarefree(n: int) -> tuple[int, int]:
+    """``n = k²·m`` with ``m`` square-free; returns ``(k, m)``."""
+    k, m, f = 1, n, 2
+    while f * f <= m:
+        while m % (f * f) == 0:
+            m //= f * f
+            k *= f
+        f += 1
+    return k, m
+
+
+def _snap_quadratic(value: float, max_coeff: int = 10_000, rel_tol: float = 1e-11) -> Any:
+    """A quadratic surd ``p + q√m`` near ``value``, found as a small integer
+    relation ``a + b·value + d·value² = 0`` by LLL; accepted only within
+    ``rel_tol`` (the relation's coefficients are bounded by ``max_coeff``,
+    so a chance match at that tolerance is unlikely). ``None`` otherwise."""
+    from fractions import Fraction
+
+    from .lattice import lll_reduce_rows
+
+    if not math.isfinite(value) or value == 0.0:
+        return None
+    K = 10**13
+    rows = [
+        [1, 0, 0, K],
+        [0, 1, 0, round(K * value)],
+        [0, 0, 1, round(K * value * value)],
+    ]
+    try:
+        red = lll_reduce_rows(rows)
+    except Exception:
+        return None
+    for a, b, d, _ in red:
+        if d == 0 or max(abs(a), abs(b), abs(d)) > max_coeff:
+            continue
+        disc = b * b - 4 * a * d
+        if disc <= 0:
+            continue
+        k, m = _squarefree(disc)
+        if m == 1:
+            continue
+        for sign in (1, -1):
+            p = Fraction(-b, 2 * d)
+            q = Fraction(sign * k, 2 * d)
+            c = QuadraticConst(p, q, m)
+            if abs(c.value() - value) <= rel_tol * max(1.0, abs(value)):
+                return c
+    return None
+
+
+def _snap(value: float, max_den: int, rel_tol: float) -> Any:
+    """The simplest exact constant near ``value`` (``Const``, or a
+    :class:`QuadraticConst`), or None."""
+    from ._fex_finalize import Const, _exact_float, snap_candidates
+
+    if value == 0.0:
+        return Const.rational(0)
+    ex = _exact_float(value)
+    if ex is not None:
+        return ex
+    cands = snap_candidates(value, max_den=max_den, rel_tol=rel_tol)
+    if cands and cands[0][0].is_rational():
+        return cands[0][0]
+    quad = _snap_quadratic(value)
+    if quad is not None:
+        return quad
+    return cands[0][0] if cands else None
+
+
+def _snap_options(value: float, max_den: int, rel_tol: float) -> list:
+    """Every exact candidate near ``value``, simplest first (the first is
+    :func:`_snap`'s choice)."""
+    from ._fex_finalize import snap_candidates
+
+    out = []
+    first = _snap(value, max_den, rel_tol)
+    if first is not None:
+        out.append(first)
+    for c, _how in snap_candidates(value, max_den=max_den, rel_tol=rel_tol)[:6]:
+        if str(c) not in {str(o) for o in out}:
+            out.append(c)
+    quad = _snap_quadratic(value)
+    if quad is not None and str(quad) not in {str(o) for o in out}:
+        out.append(quad)
+    return out
+
+
+def _residual_rows(ev: Any, e: list[int], th: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    r, j = ev.residual_and_jacobian(e, th)
+    return r, j
+
+
+def finalize_many_body(
+    result: Any,
+    problem: Any,
+    *,
+    template: Any = None,
+    points: Any = None,
+    max_den: int = 1000,
+    snap_tol: float = 1e-7,
+    loss_gate: float | None = None,
+    verify: bool = True,
+    verify_max_terms: int = 20000,
+) -> dict:
+    """Exact closed form of a fitted ``form="log"`` many-body candidate.
+
+    1. Parameters the loss does not see (a zero column of the residual
+       Jacobian, e.g. the additive constant of ``v = log ψ``) are set to 0.
+    2. Every other parameter is snapped to the simplest exact constant
+       within ``snap_tol`` (rationals with denominator ``≤ max_den``, and
+       the constants of :func:`alkahest.fex.snap_candidates`); the snapped
+       candidate is kept only if its loss stays within the gate
+       (``max(1e-20, 100·loss₀)`` unless ``loss_gate`` is given).
+    3. The energy (the mean local energy) is snapped the same way.
+    4. With ``verify``, the residual ``−½(Δv + |∇v|²) + V − E`` is formed
+       exactly at the fitted ``N`` and decided by Alkahest's zero test
+       (``status``: ``exactly_verified``, ``refuted`` or ``unverified``;
+       nothing is sampled). Expressions with more than
+       ``verify_max_terms`` terms after expansion are not attempted.
+
+    Returns ``{"exact", "expr", "energy", "energy_float", "loss",
+    "loss_initial", "params", "leaves", "verification", "log",
+    "seconds"}``; ``leaves`` lists each many-body leaf as
+    ``(slot, token, phi, weight)`` with the exact weight — the pooled
+    structure the symbolic-``N`` lift reads.
+    """
+    from . import fex as _fex
+    from ._fex_finalize import Const
+
+    t0 = time.perf_counter()
+    mb = _mb_spec(problem)
+    if mb["form"] != "log":
+        raise ValueError("finalize_many_body needs a form='log' problem")
+    tpl = template if template is not None else getattr(result, "template", None)
+    if tpl is None:
+        raise ValueError("pass template= (the result does not carry one)")
+    pts = points if points is not None else getattr(result, "points", None)
+    if pts is None:
+        raise ValueError("pass points= (the result does not carry them)")
+    pts = np.asarray(pts, dtype=np.float64).reshape(-1, tpl.dim)
+    e = [int(v) for v in result.e]
+    th0 = np.asarray(result.theta, dtype=np.float64).copy()
+    ev = _fex.Evaluator(tpl, problem, pts)
+    log: list[str] = []
+    loss0 = float(ev.loss(e, th0))
+    gate = loss_gate if loss_gate is not None else max(1e-20, 100.0 * loss0)
+    # 1. invisible parameters -> 0
+    th = th0.copy()
+    _r, J = _residual_rows(ev, e, th)
+    col = np.sqrt((J * J).sum(axis=0))
+    scale = max(float(col.max()), 1e-300)
+    free = [k for k in range(len(th)) if col[k] <= 1e-12 * scale]
+    for k in free:
+        th[k] = 0.0
+    if free:
+        log.append(f"parameters {free} do not change the loss: set to 0")
+    # 2. snap the rest, all at once, then one at a time on failure
+    exact: dict[int, Any] = {k: Const.rational(0) for k in free}
+    for k in range(len(th)):
+        if k in exact:
+            continue
+        c = _snap(float(th[k]), max_den, snap_tol)
+        if c is not None:
+            exact[k] = c
+    trial = th.copy()
+    for k, c in exact.items():
+        trial[k] = c.value()
+    lt = float(ev.loss(e, trial))
+    if lt <= gate:
+        th = trial
+        log.append(f"snapped every parameter (loss {lt:.3g})")
+    else:
+        log.append(f"joint snap rejected (loss {lt:.3g} > gate {gate:.3g}); snapping one at a time")
+        keep: dict[int, Any] = {k: Const.rational(0) for k in free}
+        for k in range(len(th)):
+            if k in keep:
+                continue
+            for c in _snap_options(float(th[k]), max_den, snap_tol):
+                t2 = th.copy()
+                for kk, cc in keep.items():
+                    t2[kk] = cc.value()
+                t2[k] = c.value()
+                if float(ev.loss(e, t2)) <= gate:
+                    keep[k] = c
+                    break
+        exact = keep
+        for k, c in exact.items():
+            th[k] = c.value()
+    all_exact = len(exact) == len(th)
+    loss = float(ev.loss(e, th))
+    en = many_body_energy(ev, e, th)
+    # The energy is a sample mean (exact to rounding for an eigenfunction):
+    # snap it at a tighter tolerance; the exact residual check decides it.
+    e_exact = _snap(en["energy"], max_den, snap_tol * 1e-3) if math.isfinite(en["energy"]) else None
+    jet = problem.jet
+    pool = jet.pool
+    x = list(jet.x)
+    params = [
+        exact[k].to_expr(pool) if k in exact else pool.integer(0) + float(th[k])
+        for k in range(len(th))
+    ]
+    expr = _simp(tpl.instantiate_symbolic(e, params, x))
+    kinds = tpl.leaf_kinds
+    offs = tpl.param_offsets
+    leaves = []
+    for s, kd in enumerate(kinds):
+        if kd is not None and kd != "L":
+            w = exact.get(offs[s])
+            leaves.append((s, kd, tpl.unary[e[s]], str(w) if w is not None else float(th[offs[s]])))
+    out: dict[str, Any] = {
+        "exact": bool(all_exact and e_exact is not None),
+        "expr": expr,
+        "energy": e_exact.to_expr(pool) if e_exact is not None else None,
+        "energy_float": en["energy"],
+        "energy_std": en["std"],
+        "loss": loss,
+        "loss_initial": loss0,
+        "params": [str(exact[k]) if k in exact else float(th[k]) for k in range(len(th))],
+        "leaves": leaves,
+        "verification": {"status": "not_attempted"},
+        "log": log,
+    }
+    if verify and out["exact"]:
+        out["verification"] = verify_log_form(expr, problem, out["energy"], verify_max_terms)
+    out["seconds"] = time.perf_counter() - t0
+    return out
+
+
+def exact_expr(v: Any, pool: Any, notes: list | None = None) -> Any:
+    """``v`` with each float constant replaced by the exact constant it stands
+    for (``2.0`` → ``2``, ``0.785…`` → ``π/4``), accepted only to near machine
+    precision; raises ``ValueError`` when a float has no exact form."""
+    from ._fex_finalize import _exact_float, _number_value, _rebuild
+
+    if v is None or not _is_expr(v):
+        if isinstance(v, float):
+            c = _exact_float(v)
+            if c is None:
+                raise ValueError(f"constant {v!r}")
+            return c.to_expr(pool)
+        return v
+
+    def f(node: Any, _kids: list) -> Any:
+        nv = _number_value(node)
+        if isinstance(nv, float):
+            c = _exact_float(nv)
+            if c is None:
+                raise ValueError(f"constant {nv!r}")
+            if notes is not None:
+                notes.append(f"{nv!r} read as {c}")
+            return c.to_expr(pool)
+        return None
+
+    return _rebuild(v, f)
+
+
+def log_form_residual(v: Any, problem: Any, energy: Any) -> Any:
+    """``−½(Δv + |∇v|²) + V − E`` as an expression in the coordinates, with
+    the potential's float constants read as the exact constants they stand
+    for."""
+    mb = _mb_spec(problem)
+    x = list(problem.x)
+    grads = [_ak.diff(v, xi) for xi in x]
+    grads = [getattr(g, "value", g) for g in grads]
+    lap = None
+    g2 = None
+    for xi, g in zip(x, grads):
+        h = _ak.diff(g, xi)
+        h = getattr(h, "value", h)
+        lap = h if lap is None else lap + h
+        g2 = g * g if g2 is None else g2 + g * g
+    return -(lap + g2) / 2 + exact_expr(mb["potential"], problem.jet.pool) - energy
+
+
+def verify_log_form(v: Any, problem: Any, energy: Any, max_terms: int = 20000) -> dict:
+    """Decide ``−½(Δv + |∇v|²) + V − E ≡ 0`` exactly at the problem's ``N``.
+
+    The residual is put over a common denominator per term and expanded; a
+    zero is a proof, a nonzero polynomial a refutation. No sampling."""
+    from ._fex_finalize import _decide_zero
+
+    t0 = time.perf_counter()
+    try:
+        res = log_form_residual(v, problem, energy)
+    except ValueError as exc:
+        return {
+            "status": "unverified",
+            "verified": False,
+            "method": f"the potential has no exact form: {exc}",
+            "n": _mb_spec(problem)["n"],
+            "seconds": time.perf_counter() - t0,
+        }
+    verdict = None
+    method = "zero_test"
+    try:
+        verdict = _decide_zero(res)
+    except Exception as exc:  # pragma: no cover - defensive
+        method = f"zero_test failed: {exc}"
+    if verdict is None:
+        try:
+            num = _ak.expand(_ak.together(res)) if hasattr(_ak, "together") else None
+            if num is not None:
+                verdict = _decide_zero(num)
+                method = "together+expand"
+        except Exception:
+            pass
+    status = {True: "exactly_verified", False: "refuted", None: "unverified"}[verdict]
+    return {
+        "status": status,
+        "verified": verdict is True,
+        "method": method,
+        "n": _mb_spec(problem)["n"],
+        "seconds": time.perf_counter() - t0,
+        "max_terms": max_terms,
+    }
+
+
+# ---------------------------------------------------------------------------
+# choosing the physical solution
+# ---------------------------------------------------------------------------
+
+
+def physical_check(evaluator: Any, e: Any, theta: Any, points: Any = None) -> dict:
+    """Whether ``ψ = e^v`` looks like a bound state: ``v`` falls when every
+    particle is pushed outwards (``x → 30x → 300x``), and does not grow when two
+    particles are brought together (``r_12 = 10⁻², 10⁻⁴, 10⁻⁶``).
+
+    The log-form equation is also solved by growing and singular functions
+    (Calogero–Moser with ``λ → 1 − λ``, the sign-flipped modes of coupled
+    oscillators), all with zero residual. This check only *selects* among
+    exact solutions; it is a heuristic on sample points, not a proof of
+    normalisability."""
+    tpl = evaluator.template
+    n, dd = tpl.particles
+    pts = evaluator.points if points is None else np.asarray(points, dtype=np.float64)
+    pts = pts[:32].reshape(-1, tpl.dim)
+    v0 = evaluator.jets(e, theta, pts)[0]
+    v1 = evaluator.jets(e, theta, 30.0 * pts)[0]
+    v2 = evaluator.jets(e, theta, 300.0 * pts)[0]
+    decays = bool(
+        np.all(np.isfinite(v1)) and np.all(np.isfinite(v2)) and np.all(v2 < v1) and np.all(v1 < v0)
+    )
+    regular = True
+    if n > 1:
+        series = []
+        for eps in (1e-2, 1e-4, 1e-6):
+            q = pts.reshape(-1, n, dd).copy()
+            unit = np.zeros(dd)
+            unit[0] = 1.0
+            q[:, 1, :] = q[:, 0, :] + eps * unit
+            series.append(evaluator.jets(e, theta, q.reshape(len(pts), -1))[0])
+        s = np.array(series)
+        regular = bool(np.all(np.isfinite(s)) and np.all(s[2] <= s[0] + 1e-9))
+    return {"physical": decays and regular, "decays": decays, "regular": regular}
+
+
+def select_physical(
+    evaluator: Any,
+    e: Any,
+    theta: Any,
+    *,
+    target_loss: float = 1e-20,
+    restarts: int = 16,
+    rng: Any = None,
+) -> dict:
+    """Refit skeleton ``e`` from sign-flipped and random starts, collect the
+    exact solutions (loss ``≤ target_loss``), and return the physical one
+    (:func:`physical_check`) of lowest energy: ``{"theta", "loss", "energy",
+    "physical", "solutions"}`` (``physical`` False when none passes; then
+    the lowest-loss solution is returned)."""
+    rng = rng if rng is not None else np.random.default_rng(0)
+    tpl = evaluator.template
+    th = np.asarray(theta, dtype=np.float64)
+    starts = [th.copy()]
+    weights = [tpl.param_offsets[s] for s, k in enumerate(tpl.slot_kinds) if k != "binary"]
+    weights = weights[:4]
+    for mask in range(1, 2 ** len(weights)):
+        t2 = th.copy()
+        for b, k in enumerate(weights):
+            if mask >> b & 1:
+                t2[k] = -t2[k]
+        starts.append(t2)
+    starts.extend(tpl.init_params(restarts, rng, scale=0.5))
+    es = np.tile(np.asarray(e, dtype=np.int64), (len(starts), 1))
+    fits = evaluator.fit(es, np.array(starts), method="lm", max_iter=200)
+    sols: list[dict] = []
+    for f in fits:
+        if not f.loss <= target_loss:
+            continue
+        en = many_body_energy(evaluator, e, f.theta)["energy"]
+        # Parameters the loss does not see (the additive constant of v)
+        # differ between fits of the same solution: compare energies.
+        if any(abs(en - s["energy"]) <= 1e-8 * max(1.0, abs(en)) for s in sols):
+            continue
+        chk = physical_check(evaluator, e, f.theta)
+        sols.append({"theta": f.theta, "loss": f.loss, "energy": en, **chk})
+    phys = [s for s in sols if s["physical"]]
+    if phys:
+        best = min(phys, key=lambda s: s["energy"])
+    elif sols:
+        best = min(sols, key=lambda s: s["loss"])
+    else:
+        return {
+            "theta": th,
+            "loss": float(evaluator.loss(e, th)),
+            "energy": math.nan,
+            "physical": False,
+            "solutions": [],
+        }
+    return {
+        "theta": best["theta"],
+        "loss": best["loss"],
+        "energy": best["energy"],
+        "physical": best["physical"],
+        "solutions": [
+            {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in s.items()}
+            for s in sols
+        ],
+    }
+
+
+def solve_many_body(
+    template: Any,
+    problem: Any,
+    points: Any,
+    *,
+    target_loss: float = 1e-20,
+    rng: Any = None,
+    **search_kw: Any,
+) -> Any:
+    """:func:`alkahest.fex.search` on a many-body problem, then
+    :func:`select_physical` on the best skeleton. Returns the
+    :class:`~alkahest.fex.SearchResult` with ``theta`` / ``loss`` replaced by
+    the physical solution and ``attempts`` holding the selection record."""
+    from . import fex as _fex
+
+    rng = rng if rng is not None else np.random.default_rng(0)
+    t0 = time.perf_counter()
+    res = _fex.search(template, problem, points, target_loss=target_loss, rng=rng, **search_kw)
+    if res.loss <= target_loss:
+        ev = _fex.Evaluator(template, problem, points)
+        sel = select_physical(ev, res.e, res.theta, target_loss=target_loss, rng=rng)
+        res.theta = np.asarray(sel["theta"])
+        res.loss = float(sel["loss"])
+        res.attempts = [{"selection": sel}]
+    res.seconds = time.perf_counter() - t0
+    res.template = template
+    res.points = np.asarray(points, dtype=np.float64)
+    return res

@@ -521,7 +521,9 @@ def _parse_shape(shape: str) -> _Node:
         nonlocal pos
         c = s[pos].upper()
         pos += 1
-        if c == "L":
+        if c in "LRP":
+            if c != "L" and pos < len(s) and s[pos] == "2":
+                pos += 1
             n = _Node("leaf", counter[0])
             counter[0] += 1
             return n
@@ -1219,6 +1221,17 @@ def finalize(
             "E-FEX-009",
             f"the candidate has {len(e)} opcodes and {len(theta)} parameters; the "
             f"template needs {tpl.n_slots} and {tpl.n_params}",
+        )
+    if any(k not in (None, "L") for k in (getattr(tpl, "leaf_kinds", None) or [])):
+        # Many-body leaves (R, R2, P, P2) have their own pipeline.
+        if (problem.spec.get("many_body") or {}).get("form") == "log":
+            from ._fex_many_body import finalize_many_body
+
+            return finalize_many_body(result, problem, template=tpl, points=points)
+        raise _err(
+            "E-FEX-009",
+            "a template with many-body leaves (R, R2, P, P2) is finalised by "
+            "fex.finalize_many_body on a Problem.many_body(form='log') problem",
         )
     kind = _problem_kind(problem)
     spec = problem.spec

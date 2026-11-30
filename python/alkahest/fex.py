@@ -30,7 +30,11 @@ dominates the cost of a search. This module makes it fast and exact:
 
 * :class:`Template` — the tree shape, operator tables and dimension;
   :meth:`Template.instantiate` turns a candidate into an ordinary
-  :class:`~alkahest.Expr`.
+  :class:`~alkahest.Expr`. With ``particles=(N, D)`` a template may also
+  use the permutation- and rotation-invariant many-body leaves ``R``,
+  ``R2`` (``Σ_m φ(|x_m|)``, ``Σ_m φ(|x_m|²)``) and ``P``, ``P2``
+  (``Σ_{i<j} φ(r_ij)``, ``Σ_{i<j} φ(r_ij²)``); see
+  :meth:`Problem.many_body`.
 * :class:`Problem` — the PDE: Poisson, linear conservation law (transport),
   cubic Schrödinger, Rayleigh-quotient eigenproblem, or any operator written
   as an expression in the jet symbols of a :class:`Jet`.
@@ -98,6 +102,7 @@ except ImportError as _exc:
 from .alkahest import ExprPool, FexError, _FexEvaluator, _FexProblem, _FexTemplate
 
 __all__ = [
+    "MANY_BODY_UNARY",
     "PAPER_BINARY",
     "PAPER_UNARY",
     "BidiagonalDiffusion",  # noqa: F822 (module __getattr__, from _fex_pide)
@@ -115,18 +120,22 @@ __all__ = [
     "canonical_key",
     "family_symbols",
     "finalize",
+    "finalize_many_body",
     "fit",
     "gaussian_expectation",  # noqa: F822 (module __getattr__, from _fex_pide)
     "group_weights",  # noqa: F822 (module __getattr__, from _fex_pide)
     "lift_candidate",
+    "many_body_energy",
     "recovery_metric",
     "reduce_problem",
     "sample_box",
     "sample_box_boundary",
     "sample_initial_slice",
+    "sample_particles",
     "search",
     "snap_candidates",
     "solve",
+    "solve_many_body",
     "taylor_moment",  # noqa: F822 (module __getattr__, from _fex_pide)
     "transform_problem",
 ]
@@ -135,6 +144,11 @@ __all__ = [
 PAPER_UNARY = ["0", "1", "id", "sq", "cube", "quartic", "exp", "sin", "cos"]
 #: The FEX paper's binary table, in the reference implementation's order.
 PAPER_BINARY = ["+", "*", "-"]
+
+#: A unary table for many-body templates: ``log`` for power-law (Jastrow)
+#: pair factors ``r^λ = e^{λ log r}``, ``id`` / ``sq`` for Gaussians and
+#: polynomial terms, ``exp`` / ``tanh`` for bounded correlations.
+MANY_BODY_UNARY = ["0", "id", "sq", "exp", "log", "tanh"]
 
 _DEPTH_PRESETS = {1: "depth1", 2: "depth2", 3: "depth3"}
 
@@ -170,12 +184,23 @@ class Template:
         binary: ``+ - * /``. Defaults are the paper's tables in the reference
         order, so the reference code's action vectors are opcode vectors here.
     dim : int
-        Number of coordinates each leaf sums over (time included).
+        Number of coordinates each leaf sums over (time included). With
+        ``particles`` it defaults to ``N·D``.
+    particles : (int, int), optional
+        ``(N, D)``: the coordinates are ``N`` particles in ``D`` dimensions,
+        particle-major (``x[m·D + a]`` is coordinate ``a`` of particle
+        ``m``). The shape may then use the pooled many-body leaves ``R``
+        (``α Σ_m φ(|x_m|) + β``), ``R2`` (``α Σ_m φ(|x_m|²) + β``), ``P``
+        (``α Σ_{i<j} φ(r_ij) + β``) and ``P2`` (``α Σ_{i<j} φ(r_ij²) + β``),
+        with ``r_ij = |x_i − x_j|``. One weight is shared by every particle
+        or pair, so these leaves are invariant under permutations of the
+        particles and under rotations and reflections; their parameters are
+        ``α, β``. ``L`` leaves keep ``d + 1`` parameters.
 
     Slots are numbered in-order (left subtree, node, right subtree). The
-    parameters of each slot follow in the same order: ``d + 1`` per leaf
-    (weights, then bias), ``2`` per inner unary slot (``alpha, beta``), none
-    per binary slot.
+    parameters of each slot follow in the same order: ``d + 1`` per ``L``
+    leaf (weights, then bias), ``2`` per many-body leaf and per inner unary
+    slot (``alpha, beta``), none per binary slot.
     """
 
     def __init__(
@@ -183,9 +208,30 @@ class Template:
         shape: str = "depth2_sub",
         unary: Sequence[str] = PAPER_UNARY,
         binary: Sequence[str] = PAPER_BINARY,
-        dim: int = 1,
+        dim: int | None = None,
+        *,
+        particles: tuple[int, int] | None = None,
     ) -> None:
-        self._native = _FexTemplate(shape, list(unary), list(binary), int(dim))
+        if particles is not None:
+            n, dd = (int(v) for v in particles)
+            dim = n * dd if dim is None else int(dim)
+            self._native = _FexTemplate(shape, list(unary), list(binary), dim, (n, dd))
+        else:
+            self._native = _FexTemplate(shape, list(unary), list(binary), int(dim or 1))
+
+    @classmethod
+    def many_body(
+        cls,
+        shape: str,
+        n_particles: int,
+        particle_dim: int = 1,
+        unary: Sequence[str] = MANY_BODY_UNARY,
+        binary: Sequence[str] = ("+", "*", "-"),
+    ) -> Template:
+        """A template for ``n_particles`` particles in ``particle_dim``
+        dimensions, e.g. ``Template.many_body("B(P,R2)", 6)`` for
+        ``α Σ_{i<j} φ(r_ij) + β + γ Σ_m ψ(x_m²) + δ`` in one dimension."""
+        return cls(shape, unary, binary, particles=(n_particles, particle_dim))
 
     @classmethod
     def binary_tree(
@@ -218,10 +264,19 @@ class Template:
     n_skeletons = property(
         lambda self: self._native.n_skeletons, doc="Number of distinct opcode vectors."
     )
+    particles = property(
+        lambda self: self._native.particles,
+        doc="``(N, D)`` for a many-body template, else ``None``.",
+    )
+    leaf_kinds = property(
+        lambda self: self._native.leaf_kinds,
+        doc="Per slot: ``'L'``, ``'R'``, ``'R2'``, ``'P'``, ``'P2'``, or ``None`` (inner slot).",
+    )
 
     def __repr__(self) -> str:
+        layout = f", particles={self.particles}" if self.particles else ""
         return (
-            f"Template({self.shape!r}, dim={self.dim}, n_slots={self.n_slots}, "
+            f"Template({self.shape!r}, dim={self.dim}{layout}, n_slots={self.n_slots}, "
             f"n_params={self.n_params})"
         )
 
@@ -399,6 +454,49 @@ class Problem:
         out = cls(native, jet, exact)
         out.spec = {"kind": kind, "rhs": rhs, "bc": bc, "potential": potential, **kw}
         return out
+
+    @classmethod
+    def many_body(
+        cls,
+        n_particles: int,
+        particle_dim: int = 1,
+        *,
+        one_body: Any = None,
+        pair: Any = None,
+        potential: Any = None,
+        form: str = "log",
+        exact: Callable | None = None,
+    ) -> Problem:
+        """The ground state of ``H = −½ Σ_m Δ_m + Σ_m V₁(|x_m|) +
+        Σ_{i<j} V₂(r_ij) (+ potential)`` for ``N`` particles in ``D``
+        dimensions (unit mass, ``ħ = 1``, particle-major coordinates).
+
+        ``one_body`` and ``pair`` are callables of the distance ``r`` (an
+        expression; ``r**2`` simplifies to the squared distance), e.g.
+        ``pair=lambda r: g / r**2``; ``potential`` adds any expression in
+        the coordinates (or a callable of their list).
+
+        ``form="log"`` (default) is the equation for ``v = log ψ``:
+        ``−½(Δv + |∇v|²) + V = E`` with the centred least-squares loss (a
+        residual vector, so Levenberg–Marquardt applies; the fitted mean
+        residual is ``E``, see :func:`many_body_energy`). ``form="rayleigh"``
+        is the Rayleigh quotient ``mean(|∇u|² + 2V u²)/mean(u²)`` of
+        ``2H`` for ``u = ψ`` (FEX's eigenproblem convention ``−Δ + V``), so
+        its minimum is ``2E``. Both record the particle layout, so an
+        evaluator checks a many-body template against it.
+        """
+        from . import _fex_many_body as _mb
+
+        return _mb.many_body_problem(
+            cls,
+            n_particles,
+            particle_dim,
+            one_body=one_body,
+            pair=pair,
+            potential=potential,
+            form=form,
+            exact=exact,
+        )
 
     @classmethod
     def poisson(
@@ -704,6 +802,39 @@ def sample_initial_slice(
     return pts
 
 
+def sample_particles(
+    n: int,
+    n_particles: int,
+    particle_dim: int = 1,
+    *,
+    scale: float = 1.0,
+    min_distance: float = 0.0,
+    rng: np.random.Generator | None = None,
+) -> np.ndarray:
+    """``n`` configurations of ``n_particles`` particles in ``particle_dim``
+    dimensions, shape ``(n, N·D)`` (particle-major), each coordinate
+    ``N(0, scale²)``. Configurations with a pair closer than
+    ``min_distance`` are redrawn (a collocation set for pair leaves such as
+    ``P[log]`` should avoid coincidences, where they are singular)."""
+    rng = rng if rng is not None else np.random.default_rng()
+    N, D = int(n_particles), int(particle_dim)
+    out = np.empty((0, N * D))
+    iu = np.triu_indices(N, 1)
+    for _ in range(1000):
+        if len(out) >= n:
+            break
+        m = max(2 * (n - len(out)), 16)
+        x = rng.normal(0.0, scale, size=(m, N, D))
+        if min_distance > 0 and N > 1:
+            diff = x[:, :, None, :] - x[:, None, :, :]
+            r = np.sqrt((diff**2).sum(-1))[:, iu[0], iu[1]]
+            x = x[r.min(axis=1) >= min_distance]
+        out = np.concatenate([out, x.reshape(len(x), N * D)])
+    if len(out) < n:
+        raise ValueError("min_distance is too large to sample from N(0, scale²)")
+    return out[:n]
+
+
 # ---------------------------------------------------------------------------
 # Evaluator and fitting
 # ---------------------------------------------------------------------------
@@ -805,6 +936,32 @@ class Evaluator:
             [int(v) for v in e], [float(t) for t in _f64(theta).ravel()], pts, u, g, lap
         )
         return u, g, lap
+
+    def jet_vjp(self, e: Sequence[int], theta: Any, points: Any, seeds: Any) -> np.ndarray:
+        """``Σ_p seeds_p · ∂(u, Δu, ∇u)_p/∂θ`` at arbitrary points.
+
+        ``seeds`` is ``(n, d + 2)`` in the jet layout ``(u, Δu, ∂₀u, …)``.
+        The per-point hook of a sampler: with ``v = log ψ`` and the local
+        energy ``E_L = −½(Δv + |∇v|²) + V``, seeds ``(0, −½, −∇v)`` give
+        ``Σ_p ∂E_L(x_p)/∂θ``."""
+        d = self.template.dim
+        pts = _f64(points).reshape(-1, d)
+        sd = _f64(seeds).reshape(pts.shape[0], d + 2)
+        out = np.empty(self.template.n_params)
+        self._native.jet_vjp_into(
+            [int(v) for v in e], [float(t) for t in _f64(theta).ravel()], pts, sd, out
+        )
+        return out
+
+    def value_jacobian(self, e: Sequence[int], theta: Any, points: Any) -> np.ndarray:
+        """``∂u/∂θ`` at arbitrary points, shape ``(n, n_params)`` (the
+        log-derivatives ``∂ log ψ/∂θ`` of a sampler when ``u = log ψ``)."""
+        pts = _f64(points).reshape(-1, self.template.dim)
+        out = np.empty((pts.shape[0], self.template.n_params))
+        self._native.value_jacobian_into(
+            [int(v) for v in e], [float(t) for t in _f64(theta).ravel()], pts, out
+        )
+        return out
 
     def fit(
         self,
@@ -1002,9 +1159,13 @@ def _shape_tree(shape: str) -> list[dict]:
     def parse(depth: int) -> int:
         nonlocal pos
         c = shape[pos]
-        if c == "L":
+        if c in "LRP":
             pos += 1
-            out.append({"kind": "leaf", "depth": depth, "children": []})
+            token = c
+            if c != "L" and pos < len(shape) and shape[pos] == "2":
+                pos += 1
+                token += "2"
+            out.append({"kind": "leaf", "leaf": token, "depth": depth, "children": []})
             return len(out) - 1
         pos += 2  # "U(" or "B("
         if c == "U":
@@ -2061,6 +2222,43 @@ def family_symbols(problem: Problem) -> Any:
     from ._fex_finalize import family_symbols as _fs
 
     return _fs(problem)
+
+
+def many_body_energy(
+    evaluator: Evaluator, e: Sequence[int], theta: Any, points: Any = None
+) -> dict:
+    """The energy of a fitted candidate of a :meth:`Problem.many_body`
+    problem, as ``{"energy", "std", "n"}``: for ``form="log"`` the mean and
+    standard deviation of the local energy ``−½(Δv + |∇v|²) + V`` over
+    ``points`` (default: the evaluator's interior points; the standard
+    deviation is ``0`` up to rounding exactly when ``e^v`` is an
+    eigenfunction), for ``form="rayleigh"`` half the Rayleigh quotient.
+    Statistical over the points, not a bound."""
+    from ._fex_many_body import many_body_energy as _e
+
+    return _e(evaluator, e, theta, points)
+
+
+def solve_many_body(template: Template, problem: Problem, points: Any, **kw: Any) -> SearchResult:
+    """:func:`search` on a :meth:`Problem.many_body` problem, then a choice
+    among the exact solutions of the best skeleton: the log-form equation is
+    also solved by growing or singular ``e^v``, so the skeleton is refitted
+    from sign-flipped starts and the bound-state-looking solution of lowest
+    energy is kept (a selection heuristic, see
+    :func:`alkahest._fex_many_body.physical_check`)."""
+    from ._fex_many_body import solve_many_body as _s
+
+    return _s(template, problem, points, **kw)
+
+
+def finalize_many_body(result: Any, problem: Problem, **kw: Any) -> dict:
+    """Exact closed form of a fitted many-body candidate (``form="log"``):
+    snapped constants, the exact energy, verification at the fitted ``N``
+    and the symbolic-``N`` family. See
+    :func:`alkahest._fex_many_body.finalize_many_body`."""
+    from ._fex_many_body import finalize_many_body as _f
+
+    return _f(result, problem, **kw)
 
 
 def snap_candidates(value: float, *, max_den: int = 1000, rel_tol: float = 1e-7) -> list:
