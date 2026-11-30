@@ -865,7 +865,7 @@ def solve_many_body(
     # A candidate with enormous parameters can reach a "zero" centred loss
     # by cancellation in floating point (e.g. a constant times 10¹⁵): take
     # the best candidate whose parameters stay below max_param.
-    cands = [res] + sorted(res.pool or [], key=lambda f: f.loss)
+    cands = [res, *sorted(res.pool or [], key=lambda f: f.loss)]
     ok = [c for c in cands if c.loss <= target_loss and np.max(np.abs(c.theta)) <= max_param]
     if not ok and template.n_skeletons <= exhaustive_limit:
         # The search stopped on such a candidate: score every canonical
