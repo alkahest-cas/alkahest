@@ -1104,9 +1104,7 @@ def cusp_conditions(
     def decide(vals: list[Any], req: Any) -> tuple[Any, str, bool]:
         if any(vv is None for vv in vals):
             return None, "undecided", False
-        avgs = [
-            _ak.simplify((vals[k] + vals[k + 1]) * half).value for k in range(0, len(vals), 2)
-        ]
+        avgs = [_ak.simplify((vals[k] + vals[k + 1]) * half).value for k in range(0, len(vals), 2)]
         nums = [_number_or_none(a) for a in avgs]
         if any(x is None for x in nums):
             # Depends on the other coordinates: an exact zero test or nothing.
@@ -1505,6 +1503,85 @@ def vmc_fit(
 # ---------------------------------------------------------------------------
 
 
+def _unary_children(shape: str) -> dict[int, int]:
+    """``{unary slot: child slot}`` for the children that are leaves, from a
+    canonical shape string (slots numbered in order: left subtree, node,
+    right subtree; a unary node's child is its left subtree)."""
+    pos = 0
+    counter = 0
+    out: dict[int, int] = {}
+
+    def node() -> tuple[int, bool]:
+        nonlocal pos, counter
+        if shape.startswith("U(", pos):
+            pos += 2
+            child, leaf = node()
+            pos += 1  # ')'
+            me = counter
+            counter += 1
+            if leaf:
+                out[me] = child
+            return me, False
+        if shape.startswith("B(", pos):
+            pos += 2
+            node()
+            pos += 1  # ','
+            me = counter
+            counter += 1
+            node()
+            pos += 1  # ')'
+            return me, False
+        end = pos
+        while end < len(shape) and shape[end] not in ",)":
+            end += 1
+        pos = end
+        me = counter
+        counter += 1
+        return me, True
+
+    node()
+    return out
+
+
+def gauge_fix(template: Any, e: Any, theta: Any) -> np.ndarray:
+    """Remove the scale redundancy ``log(α s + β) = log|β| + log(1 + (α/β) s)``
+    of ``log`` slots over a leaf ``s``: the leaf's ``(α, β)`` are divided by
+    ``β`` and ``μ log|β|`` moves into the outer shift (``μ`` the log slot's
+    weight). The function is unchanged; its parameters become the ones a
+    rational snap can recognise (e.g. Hooke's ``log(1 + r/2)``)."""
+    th = _f64(theta).ravel().copy()
+    e = [int(v) for v in e]
+    offs = template.param_offsets
+    kinds = template.slot_kinds
+    for u, c in _unary_children(template.shape).items():
+        if template.unary[e[u]] != "log" or kinds[c] != "leaf":
+            continue
+        if template.leaf_kinds[c] == "L":
+            continue
+        a0 = offs[c]
+        alpha, beta = th[a0], th[a0 + 1]
+        if beta == 0.0 or not math.isfinite(beta):
+            continue
+        mu = th[offs[u]]
+        th[a0], th[a0 + 1] = alpha / beta, 1.0
+        th[offs[u] + 1] += mu * math.log(abs(beta))
+    return th
+
+
+def _choose(cands: list[dict]) -> dict:
+    """The lowest VMC energy; among the candidates within two combined
+    standard errors of it, the one with the smallest variance of ``E_L``
+    (the zero-variance principle: an eigenfunction has a constant local
+    energy)."""
+    top = min(cands, key=lambda c: c["vmc"].energy)
+    tied = [
+        c
+        for c in cands
+        if c["vmc"].energy - top["vmc"].energy <= 2.0 * math.hypot(c["vmc"].error, top["vmc"].error)
+    ]
+    return min(tied, key=lambda c: c["vmc"].variance)
+
+
 def vmc_search(
     template: Any,
     problem: Any,
@@ -1512,7 +1589,7 @@ def vmc_search(
     *,
     skeletons: Any = None,
     rounds: int = 3,
-    restarts: int = 4,
+    restarts: int = 8,
     top_k: int = 4,
     walkers: int = 256,
     burn_in: int = 100,
@@ -1523,6 +1600,7 @@ def vmc_search(
     refine_loss: Any = "energy",
     max_skeletons: int = 5000,
     max_param: float = 1e4,
+    exact_loss: float = 1e-20,
     rng: Any = None,
 ) -> Any:
     """FEX search scored by VMC.
@@ -1536,7 +1614,10 @@ def vmc_search(
     redraws the collocation points from ``|ψ|²`` of the best candidate so
     far (the fixed-sample variance minimisation of Umrigar, Wilson &
     Wilkins, Phys. Rev. Lett. 60, 1719 (1988), resampled each round),
-    refits, and rescores. Candidates are ranked by VMC energy (lower is
+    refits, and rescores. Candidates for which ``e^v`` does not look like a
+    bound state (``fex._fex_many_body.physical_check``: growing at infinity
+    or singular at a coalescence — exact solutions of the log-form equation
+    that are not normalisable) are never scored. Candidates are ranked by VMC energy (lower is
     better: the variational principle) with ties inside the error bars
     broken by the variance of ``E_L``. ``refine > 0`` runs
     :func:`vmc_fit` for that many SR iterations on the winner.
@@ -1547,6 +1628,7 @@ def vmc_search(
     scored candidates. The estimates are **statistical**; pass the result to
     ``fex.finalize_many_body`` to snap and prove a closed form exactly."""
     from . import fex as _fex
+    from ._fex_many_body import physical_check, select_physical
 
     t0 = time.perf_counter()
     rng = rng if rng is not None else np.random.default_rng()
@@ -1571,7 +1653,10 @@ def vmc_search(
     for rnd in range(int(rounds)):
         ev = _fex.Evaluator(template, problem, pts)
         es = np.repeat(sks, restarts, axis=0)
-        th0 = template.init_params(len(es), rng)
+        # Mixed start scales: LM from N(0, 0.1²) misses some exact fits
+        # (e.g. Hooke's log(1 + r/2)) that wider starts reach.
+        scales = np.resize([0.1, 0.5, 0.1, 1.0], len(es))
+        th0 = template.init_params(len(es), rng) * (scales / 0.1)[:, None]
         for k in range(len(sks)):
             if k in starts:
                 th0[k * restarts] = starts[k]
@@ -1583,10 +1668,24 @@ def vmc_search(
                 continue
             if k not in per or f.loss < per[k].loss:
                 per[k] = f
-        order = sorted(per, key=lambda k: per[k].loss)[: int(top_k)]
+        order = sorted(per, key=lambda k: per[k].loss)
         scored = []
         for k in order:
+            if len(scored) >= int(top_k):
+                break
             f = per[k]
+            # The log-form equation is also solved by growing and singular
+            # e^v (Calogero-Moser with lambda -> 1 - lambda, sign-flipped
+            # oscillator modes); |psi|^2 is then not a density and a VMC
+            # "energy" means nothing. An exact but unphysical fit is refitted
+            # from sign-flipped starts; anything still unphysical is dropped.
+            if not physical_check(ev, f.e, f.theta, pts)["physical"]:
+                if not f.loss <= exact_loss:
+                    continue
+                sel = select_physical(ev, f.e, f.theta, target_loss=exact_loss, rng=rng)
+                if not sel["physical"]:
+                    continue
+                f = _fex.FitResult(list(f.e), np.asarray(sel["theta"]), float(sel["loss"]))
             try:
                 fa = FexAnsatz(template, f.e, f.theta, problem, pin_redundant=False, _evaluator=ev)
                 est = vmc_energy(
@@ -1617,27 +1716,8 @@ def vmc_search(
             )
             starts[k] = np.asarray(f.theta)
         ranking.extend(scored)
-        if scored:
-
-            def rank_key(c: dict) -> tuple:
-                return (c["vmc"].energy, c["vmc"].variance)
-
-            scored.sort(key=rank_key)
-            top = scored[0]
-            # Within error bars of the lowest energy, prefer the lower variance.
-            tied = [
-                c
-                for c in scored
-                if c["vmc"].energy - top["vmc"].energy
-                <= 2.0 * math.hypot(c["vmc"].error, top["vmc"].error)
-            ]
-            cand = min(tied, key=lambda c: c["vmc"].variance)
-            if (
-                best is None
-                or rank_key(cand) < rank_key(best)
-                or (rnd > 0 and cand["key"] == best["key"])
-            ):
-                best = cand
+        if ranking:
+            best = _choose(ranking)
         if best is None:
             break
         # Redraw collocation points from |ψ|² of the best candidate.
@@ -1671,7 +1751,7 @@ def vmc_search(
                 best = {**best, "theta": fit.theta, "vmc": fit.estimate, "refined": True}
         ev = _fex.Evaluator(template, problem, pts)
         res.e = [int(v) for v in best["e"]]
-        res.theta = np.asarray(best["theta"])
+        res.theta = gauge_fix(template, res.e, best["theta"])
         res.loss = float(ev.loss(res.e, res.theta))
         res.vmc = best["vmc"]
     res.ranking = ranking

@@ -79,6 +79,7 @@ def many_body_problem(
     potential: Any = None,
     form: str = "log",
     exact: Any = None,
+    loss: str = "centered",
 ) -> Any:
     """See :meth:`alkahest.fex.Problem.many_body`."""
     from . import fex as _fex
@@ -88,6 +89,10 @@ def many_body_problem(
         raise ValueError("n_particles and particle_dim must be at least 1")
     if form not in ("log", "rayleigh"):
         raise ValueError(f"unknown form {form!r}; use 'log' or 'rayleigh'")
+    if loss not in ("centered", "vmc"):
+        raise ValueError(f"unknown loss {loss!r}; use 'centered' or 'vmc'")
+    if loss == "vmc" and form != "log":
+        raise ValueError("loss='vmc' needs form='log'")
     jet = _fex.Jet(n * dd)
     pool = jet.pool
     x = jet.x
@@ -121,6 +126,7 @@ def many_body_problem(
         "potential": V,
         "form": form,
         "energy_scale": 1.0 if form == "log" else 0.5,
+        "loss": loss,
     }
     if form == "log":
         grad2 = jet.grad[0] ** 2

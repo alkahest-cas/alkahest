@@ -482,6 +482,7 @@ class Problem:
         potential: Any = None,
         form: str = "log",
         exact: Callable | None = None,
+        loss: str = "centered",
     ) -> Problem:
         """The ground state of ``H = −½ Σ_m Δ_m + Σ_m V₁(|x_m|) +
         Σ_{i<j} V₂(r_ij) (+ potential)`` for ``N`` particles in ``D``
@@ -500,6 +501,14 @@ class Problem:
         ``2H`` for ``u = ψ`` (FEX's eigenproblem convention ``−Δ + V``), so
         its minimum is ``2E``. Both record the particle layout, so an
         evaluator checks a many-body template against it.
+
+        ``loss="vmc"`` (log form) makes :func:`solve_many_body` a
+        Monte Carlo search (:func:`vmc_search`): collocation points are
+        redrawn from ``|ψ|²`` of the best candidate each round and
+        candidates are ranked by their VMC energy with error bars
+        (statistical; :func:`finalize_many_body` still proves exact
+        closed forms). The evaluator's loss stays the centred one — on
+        ``|ψ|²`` samples it is the variance of the local energy.
         """
         from . import _fex_many_body as _mb
 
@@ -512,6 +521,7 @@ class Problem:
             potential=potential,
             form=form,
             exact=exact,
+            loss=loss,
         )
 
     @classmethod
@@ -2281,13 +2291,21 @@ def many_body_energy(
     return _e(evaluator, e, theta, points)
 
 
-def solve_many_body(template: Template, problem: Problem, points: Any, **kw: Any) -> SearchResult:
+def solve_many_body(
+    template: Template, problem: Problem, points: Any = None, **kw: Any
+) -> SearchResult:
     """:func:`search` on a :meth:`Problem.many_body` problem, then a choice
     among the exact solutions of the best skeleton: the log-form equation is
     also solved by growing or singular ``e^v``, so the skeleton is refitted
     from sign-flipped starts and the bound-state-looking solution of lowest
     energy is kept (a selection heuristic, see
-    :func:`alkahest._fex_many_body.physical_check`)."""
+    :func:`alkahest._fex_many_body.physical_check`). For a problem built
+    with ``loss="vmc"`` this is :func:`vmc_search` (keyword arguments go
+    there)."""
+    if (problem.spec.get("many_body") or {}).get("loss") == "vmc":
+        from ._fex_vmc import vmc_search
+
+        return vmc_search(template, problem, points, **kw)
     from ._fex_many_body import solve_many_body as _s
 
     return _s(template, problem, points, **kw)
