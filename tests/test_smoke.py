@@ -1,5 +1,6 @@
 """Smoke tests: one test per major subsystem so a broken build fails fast."""
 
+import contextlib
 import warnings
 
 import alkahest
@@ -399,19 +400,32 @@ def test_lean_integrate_cos_two_x_certifies_via_ftc():
     assert ".sin)" in cert
 
 
+@contextlib.contextmanager
+def _tactic_certificates():
+    """Pin the tactic emitter: definite integrals default to the reflective
+    kernel (`defint_sound`), and these tests check the tactic interval-FTC proof."""
+    previous = alkahest.lean_certificate_mode()
+    alkahest.set_lean_certificate_mode("tactic")
+    try:
+        yield
+    finally:
+        alkahest.set_lean_certificate_mode(previous)
+
+
 def test_lean_definite_integral_cos_two_x_certificate():
     """∫₀¹ cos(2x) certifies via the interval FTC with HasDerivAt.sin of a
     linear inner, scaled by 1/2."""
     p = pool()
     x = p.symbol("x")
     r = integrate(cos(2 * x), x, p.integer(0), p.integer(1))
-    cert = r.certificate
+    with _tactic_certificates():
+        cert = r.certificate
+        assert to_lean(r) == cert
     assert isinstance(cert, str)
     assert cert
     assert "sorry" not in cert
     assert "admit" not in cert
     assert "intervalIntegral.integral_eq_sub_of_hasDerivAt" in cert
-    assert to_lean(r) == cert
 
 
 def test_lean_definite_log_positive_bounds_certificate():
@@ -419,7 +433,9 @@ def test_lean_definite_log_positive_bounds_certificate():
     p = pool()
     x = p.symbol("x")
     r = integrate(log(x), x, p.integer(1), p.integer(2))
-    cert = r.certificate
+    with _tactic_certificates():
+        cert = r.certificate
+        assert to_lean(r) == cert
     assert isinstance(cert, str)
     assert cert
     assert "sorry" not in cert
@@ -427,7 +443,6 @@ def test_lean_definite_log_positive_bounds_certificate():
     assert "intervalIntegral.integral_eq_sub_of_hasDerivAt" in cert
     assert "hasDerivAt_mul_log" in cert
     assert "intervalIntegrable_log" in cert
-    assert to_lean(r) == cert
 
 
 def test_lean_definite_log_withholds_zero_endpoint():
@@ -739,14 +754,15 @@ def test_lean_definite_integral_sum_certificate():
     p = pool()
     x = p.symbol("x")
     r = integrate(sin(x) + cos(x), x, p.integer(0), p.integer(1))
-    cert = r.certificate
+    with _tactic_certificates():
+        cert = r.certificate
+        assert to_lean(r) == cert
     assert isinstance(cert, str)
     assert cert
     assert "sorry" not in cert
     assert "admit" not in cert
     assert "intervalIntegral.integral_eq_sub_of_hasDerivAt" in cert
     assert ".add" in cert
-    assert to_lean(r) == cert
 
 
 def test_lean_definite_integral_constant_multiple_certificate():
@@ -754,7 +770,9 @@ def test_lean_definite_integral_constant_multiple_certificate():
     p = pool()
     x = p.symbol("x")
     r = integrate(3 * cos(x), x, p.integer(0), p.integer(1))
-    cert = r.certificate
+    with _tactic_certificates():
+        cert = r.certificate
+        assert to_lean(r) == cert
     assert isinstance(cert, str)
     assert cert
     assert "sorry" not in cert
@@ -806,9 +824,13 @@ def test_lean_definite_integral_withholds_sum_with_unsupported_term():
     p = pool()
     x = p.symbol("x")
     r = integrate(cos(x) + log(x), x, p.integer(1), p.integer(2))
-    assert r.certificate is None
-    with pytest.raises(alkahest.CertificateUnavailableError):
-        to_lean(r)
+    with _tactic_certificates():
+        assert r.certificate is None
+        with pytest.raises(alkahest.CertificateUnavailableError):
+            to_lean(r)
+    # The reflective kernel certifies the whole sum (`x ≠ 0` on [1, 2]).
+    assert r.certificate_status["path"] == "kernel"
+    assert "defint_sound" in r.certificate
 
 
 def test_lean_definite_integral_withholds_symbolic_coefficient():
@@ -819,9 +841,13 @@ def test_lean_definite_integral_withholds_symbolic_coefficient():
     x = p.symbol("x")
     y = p.symbol("y")
     r = integrate(y * cos(x), x, p.integer(0), p.integer(1))
-    assert r.certificate is None
-    with pytest.raises(alkahest.CertificateUnavailableError):
-        to_lean(r)
+    with _tactic_certificates():
+        assert r.certificate is None
+        with pytest.raises(alkahest.CertificateUnavailableError):
+            to_lean(r)
+    # The kernel derives `y · sin x` itself and quantifies over `y`.
+    assert r.certificate_status["path"] == "kernel"
+    assert "theorem alkahest_definite_integral (y : ℝ) :" in r.certificate
 
 
 def test_lean_tendsto_exp_neg_x_certificate():
@@ -967,12 +993,18 @@ def test_lean_integrate_inv_one_plus_x_squared():
     assert "atan" in str(r.value)
 
     definite = integrate(integrand, x, p.integer(0), p.integer(1))
-    assert definite.certificate
-    assert "sorry" not in definite.certificate
-    assert "intervalIntegral.integral_eq_sub_of_hasDerivAt" in definite.certificate
-    assert "Real.arctan" in definite.certificate
-    assert "π / 4" not in definite.certificate
-    assert "Real.pi" not in definite.certificate
+    for tactic in (True, False):
+        with _tactic_certificates() if tactic else contextlib.nullcontext():
+            cert = definite.certificate
+        assert cert
+        assert "sorry" not in cert
+        if tactic:
+            assert "intervalIntegral.integral_eq_sub_of_hasDerivAt" in cert
+        else:
+            assert "defint_sound" in cert
+        assert "Real.arctan" in cert
+        assert "π / 4" not in cert
+        assert "Real.pi" not in cert
 
 
 def test_lean_gosper_sum_k_certificate():

@@ -86,3 +86,35 @@ theorem t6 (x : ℝ) (h1 : 0 < x) :
 
 #print axioms t5
 #print axioms t6
+
+-- Definite integrals (`Alkahest.Kernel.DefInt`).
+
+-- ∫₁² 1/x = log 2 - log 1: the interval decider proves `x ≠ 0` on [1, 2].
+theorem d1 : ∫ x in (1:ℝ)..(2:ℝ), (x:ℝ)⁻¹ = Real.log (2:ℝ) - Real.log (1:ℝ) :=
+  defint_sound (P := []) (X := [.ne (.var 0)])
+    (F := .app .log (.var 0)) (f := .inv (.var 0)) (A := .one) (B := .lit 2)
+    (w := ⟨[⟨.var 0, .zero⟩, ⟨.fn .log, .var 0⟩, ⟨.inv, .var 0⟩], [], []⟩)
+    (pts := [(1, 1), (2, 1)]) (by decide +kernel) [] trivial
+
+-- ∫₀ʸ cos x = sin y - sin 0: no condition on `x`, so a symbolic endpoint is fine.
+theorem d2 (y : ℝ) : ∫ x in (0:ℝ)..(y:ℝ), Real.cos (x:ℝ) = Real.sin (y:ℝ) - Real.sin (0:ℝ) :=
+  defint_sound (P := []) (X := [])
+    (F := .app .sin (.var 0)) (f := .app .cos (.var 0)) (A := .zero) (B := .var 1)
+    (w := ⟨[⟨.var 0, .zero⟩, ⟨.fn .sin, .var 0⟩, ⟨.fn .cos, .var 0⟩], [], []⟩)
+    (pts := []) (by decide +kernel) [y] trivial
+
+-- An interior pole is rejected: `x ≠ 0` cannot be proved on [-1, 1] …
+example : checkDefInt [] [.ne (.var 0)] (.app .log (.var 0)) (.inv (.var 0)) (.neg .one) .one
+    ⟨[⟨.var 0, .zero⟩, ⟨.fn .log, .var 0⟩, ⟨.inv, .var 0⟩], [], []⟩ [(-1, 1), (1, 1)] = false := by
+  decide +kernel
+
+-- … and so is a subdivision that does not cover the endpoints.
+example : checkDefInt [] [.ne (.var 0)] (.app .log (.var 0)) (.inv (.var 0)) .one (.lit 3)
+    ⟨[⟨.var 0, .zero⟩, ⟨.fn .log, .var 0⟩, ⟨.inv, .var 0⟩], [], []⟩ [(1, 1), (2, 1)] = false := by
+  decide +kernel
+
+-- `tan x` on [0, π/4]: `cos x ≠ 0` from `1 - 2x/π ≤ cos x`.
+example : condOn 0 (785398 / 1000000) (.ne (.app .cos (.var 0))) = true := by decide +kernel
+-- `sin x` on [1, 3]: positive (Jordan's inequality on [1, π/2], `sin (π - t)` beyond).
+example : piecesOk [.pos (.app .sin (.var 0))] 1 [(3, 2), (2, 1), (3, 1)] = true := by
+  decide +kernel

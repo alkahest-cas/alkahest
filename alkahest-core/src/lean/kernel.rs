@@ -38,6 +38,9 @@ use super::hasderiv::{
 };
 use crate::kernel::{ExprData, ExprId, ExprPool};
 
+mod defint;
+pub use defint::emit_definite_kernel_cert;
+
 /// How the kernel certificate's checker is run by Lean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KernelCheckMode {

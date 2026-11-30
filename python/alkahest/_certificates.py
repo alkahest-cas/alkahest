@@ -102,6 +102,7 @@ FEATURES = (
     "pow",
     "pow_base",
     "definite",
+    "bounds",
     "point",
     "cond",
 )
@@ -451,6 +452,15 @@ def classify(op: str, args, kwargs=None) -> tuple[str, dict[str, str]]:
         definite = lower is not None
 
     features = shape_features(expr, var, definite)
+    if definite and op == "integrate":
+        # An infinite bound is a different statement (an improper integral, a
+        # limit at the endpoint): the interval-FTC certificates never cover it,
+        # so `∫₁^∞ x⁻²` must not share a class with `∫₁² x⁻²`. Present only for
+        # improper bounds, so finite definite classes keep their keys.
+        bounds = [args[i] if len(args) > i else None for i in (2, 3)]
+        bounds = [kwargs.get(k) if b is None else b for b, k in zip(bounds, ("a", "b"))]
+        if any(isinstance(b, Expr) and "∞" in str(b) for b in bounds):
+            features["bounds"] = "improper"
     if op == "limit":
         point = args[2] if len(args) > 2 else kwargs.get("point")
         if isinstance(point, DerivedResult):

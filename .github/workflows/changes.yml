@@ -186,6 +186,7 @@ jobs:
               - 'tests/lean_integrate_corpus.py'
               - 'tests/lean_ode_corpus.py'
               - 'tests/lean_fex_corpus.py'
+              - 'tests/lean_definite_corpus.py'
               - 'python/alkahest/_fex_lean.py'
               - 'alkahest-core/src/integrate/**'
               - 'alkahest-core/src/poly/resultant.rs'

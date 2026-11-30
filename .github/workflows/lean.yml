@@ -22,6 +22,7 @@ on:
       - 'tests/lean_integrate_corpus.py'
       - 'tests/lean_ode_corpus.py'
       - 'tests/lean_fex_corpus.py'
+      - 'tests/lean_definite_corpus.py'
       - 'python/alkahest/_fex_lean.py'
       - 'alkahest-core/src/integrate/**'
       - 'alkahest-core/src/poly/resultant.rs'
@@ -128,6 +129,14 @@ jobs:
           python tests/lean_integrate_corpus.py --output /tmp/lean_integrate/
           python tests/lean_integrate_corpus.py --mode tactic --output /tmp/lean_integrate_tactic/
 
+      - name: Generate Lean proofs (definite-integral corpus)
+        run: |
+          # Default mode: reflective `defint_sound` certificates (interval
+          # decider for side conditions on [a, b]), tactic fallback; then the
+          # tactic interval-FTC emitter alone.
+          python tests/lean_definite_corpus.py --output /tmp/lean_definite/
+          python tests/lean_definite_corpus.py --mode tactic --output /tmp/lean_definite_tactic/
+
       - name: Generate Lean proofs (ODE solution certificates, reflective kernel)
         run: |
           python tests/lean_ode_corpus.py --output /tmp/lean_ode/
@@ -193,7 +202,7 @@ jobs:
           export -f check
           total=0
           failed=0
-          for dir in /tmp/lean_proofs /tmp/lean_tendsto /tmp/lean_gosper /tmp/lean_integrate /tmp/lean_integrate_tactic /tmp/lean_ode /tmp/lean_fex /tmp/lean_pool /tmp/lean_sos; do
+          for dir in /tmp/lean_proofs /tmp/lean_tendsto /tmp/lean_gosper /tmp/lean_integrate /tmp/lean_integrate_tactic /tmp/lean_definite /tmp/lean_definite_tactic /tmp/lean_ode /tmp/lean_fex /tmp/lean_pool /tmp/lean_sos; do
             n=$(ls "$dir"/*.lean 2>/dev/null | wc -l)
             echo "== Verifying $n certificates in $dir =="
             log=$(mktemp)
@@ -222,6 +231,8 @@ jobs:
             /tmp/lean_gosper
             /tmp/lean_integrate
             /tmp/lean_integrate_tactic
+            /tmp/lean_definite
+            /tmp/lean_definite_tactic
             /tmp/lean_ode
             /tmp/lean_pool
             /tmp/lean_sos

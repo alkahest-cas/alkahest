@@ -9,7 +9,7 @@
       "tests/textbook_gate/"
     ],
     "observations": 337,
-    "shape_classes": 216
+    "shape_classes": 217
   },
   "rows": [
     {
@@ -2466,10 +2466,10 @@
         "pow_base": "one_plus_sq",
         "definite": "yes"
       },
-      "verdict": "withheld",
+      "verdict": "certified",
       "observations": {
-        "certified": 0,
-        "withheld": 1,
+        "certified": 1,
+        "withheld": 0,
         "no_derivation": 0
       },
       "blocking_rules": [],
@@ -2536,16 +2536,40 @@
         "pow_base": "expr",
         "definite": "yes"
       },
-      "verdict": "withheld",
+      "verdict": "certified",
       "observations": {
-        "certified": 0,
-        "withheld": 4,
+        "certified": 3,
+        "withheld": 0,
         "no_derivation": 0
       },
       "blocking_rules": [],
       "examples": [
         "((1 + x)^-1 * 1)",
         "((4 + x^2)^-1 * 1)",
+        "((x^2)^-1 * 1)"
+      ]
+    },
+    {
+      "operation": "integrate",
+      "shape": "integrate/form=product/funcs=-/fn_arg=none/mul=scalar/pow=neg_one/pow_base=expr/definite=yes/bounds=improper",
+      "features": {
+        "form": "product",
+        "funcs": "-",
+        "fn_arg": "none",
+        "mul": "scalar",
+        "pow": "neg_one",
+        "pow_base": "expr",
+        "definite": "yes",
+        "bounds": "improper"
+      },
+      "verdict": "withheld",
+      "observations": {
+        "certified": 0,
+        "withheld": 1,
+        "no_derivation": 0
+      },
+      "blocking_rules": [],
+      "examples": [
         "((x^2)^-1 * 1)"
       ]
     },
@@ -2768,10 +2792,10 @@
         "pow_base": "var",
         "definite": "yes"
       },
-      "verdict": "withheld",
+      "verdict": "certified",
       "observations": {
-        "certified": 0,
-        "withheld": 1,
+        "certified": 1,
+        "withheld": 0,
         "no_derivation": 0
       },
       "blocking_rules": [],
@@ -2837,10 +2861,10 @@
         "pow_base": "none",
         "definite": "yes"
       },
-      "verdict": "withheld",
+      "verdict": "certified",
       "observations": {
-        "certified": 0,
-        "withheld": 1,
+        "certified": 1,
+        "withheld": 0,
         "no_derivation": 0
       },
       "blocking_rules": [],
@@ -3023,10 +3047,10 @@
         "pow_base": "expr",
         "definite": "yes"
       },
-      "verdict": "withheld",
+      "verdict": "certified",
       "observations": {
-        "certified": 0,
-        "withheld": 1,
+        "certified": 1,
+        "withheld": 0,
         "no_derivation": 0
       },
       "blocking_rules": [],
