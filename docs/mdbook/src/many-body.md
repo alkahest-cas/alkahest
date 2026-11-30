@@ -30,11 +30,11 @@ lam, om = p.symbol("lambda"), p.symbol("omega")
 xi, xj = akx.particle(x, i), akx.particle(x, j)
 
 print(akx.pair_sum((xi - xj) ** -2, i, j, N))
-# → Sum(Sum((Indexed(x, i) + (-1 * Indexed(x, j)))^-2, j, (1 + i), N), i, 1, N)
+# → Sum(Sum((Indexed(x, i) + (Indexed(x, j) * -1))^-2, j, (i + 1), N), i, 1, N)
 jastrow = akx.pair_product(ak.abs(xi - xj) ** lam, i, j, N)
 
 # With N fixed, expand_finite writes the sum out (dependent bounds included).
-print(akx.expand_finite(ak.subs(akx.pair_sum(p.integer(1), i, j, N), {N: p.integer(4)})))
+print(akx.expand_finite(ak.subs(akx.pair_sum(p.integer(1), i, j, N), {N: p.integer(4)})))  # → 6
 ```
 
 ## Calculus with a symbolic particle label
@@ -58,7 +58,7 @@ expect = akx.Sum(body, j, 1, m - 1) + akx.Sum(body, j, m + 1, N)
 print(akx.many_body_is_zero(d - expect, x, N)["proved"])      # → True
 
 # The many-body Laplacian Σ_m Δ_m: four per pair.
-print(ak.simplify(akx.many_body_laplacian(u, x, N) - 2 * N * (N - 1)))
+print(ak.simplify(akx.many_body_laplacian(u, x, N) - 2 * N * (N - 1)).value)  # → 0
 ```
 
 `local_laplacian(ψ, x, N)` returns `Σ_m Δ_m ψ / ψ` for a wavefunction in

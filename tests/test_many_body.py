@@ -94,8 +94,8 @@ def moshinsky(s, dim):
 
 
 def numeric_residual(s, psi, V, E, n, env, point, dim=1):
-    """max |(Hψ − Eψ)/ψ| at `point` (a list of coordinates), H = −½ΣΔ + V,
-    by fourth-order central differences of ψ evaluated in floating point."""
+    """|(Hψ − Eψ)/ψ| at `point` (a list of coordinates), H = −½ΣΔ + V, by
+    fourth-order central differences of ψ evaluated in floating point."""
     psi_n = akx.expand_finite(ak.subs(psi, {s.N: s.p.integer(n)}))
     V_n = akx.expand_finite(ak.subs(V, {s.N: s.p.integer(n)}))
     E_n = ak.subs(E, {s.N: s.p.integer(n)})
@@ -107,18 +107,22 @@ def numeric_residual(s, psi, V, E, n, env, point, dim=1):
             for k in range(1, n + 1)
             for a in range(1, dim + 1)
         ]
+    # plain symbols for the numeric evaluator
+    ys = [s.p.symbol(f"y{q}") for q in range(len(coords))]
+    to_y = dict(zip(coords, ys))
+    psi_n, V_n = ak.subs(psi_n, to_y), ak.subs(V_n, to_y)
 
     def f(pt):
         b = dict(env)
-        b.update(zip(coords, pt))
+        b.update(zip(ys, pt))
         return ak.eval_expr(psi_n, b)
 
     base = dict(env)
-    base.update(zip(coords, point))
+    base.update(zip(ys, point))
     h = 1e-3
     lap = 0.0
     f0 = f(point)
-    for q in range(len(coords)):
+    for q in range(len(ys)):
         vals = []
         for d in (-2, -1, 1, 2):
             pt = list(point)
@@ -130,7 +134,10 @@ def numeric_residual(s, psi, V, E, n, env, point, dim=1):
 
 
 def sector_point(n, rng, lo=-1.5, hi=1.5):
-    return sorted(rng.uniform(lo, hi) for _ in range(n))
+    """An ordered point x_1 < … < x_n with gaps of at least 40 % of the
+    average spacing, so the finite differences stay accurate."""
+    gap = (hi - lo) / n
+    return [lo + gap * (k + 0.5) + rng.uniform(-0.3, 0.3) * gap for k in range(n)]
 
 
 # ---------------------------------------------------------------------------

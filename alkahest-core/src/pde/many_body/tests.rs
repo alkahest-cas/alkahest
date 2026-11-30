@@ -476,3 +476,45 @@ fn every_code_is_registered() {
         assert!(e.remediation().is_some(), "{code} not registered");
     }
 }
+
+#[test]
+fn factored_denominator_decision() {
+    let s = setup();
+    let p = &s.pool;
+    let (a, b, c) = (
+        p.symbol("a", Domain::Real),
+        p.symbol("b", Domain::Real),
+        p.symbol("c", Domain::Real),
+    );
+    let inv = |u: ExprId, v: ExprId| p.pow(s.sub(u, v), p.integer(-1));
+    // the cyclic three-body identity, written with mixed signs of the bases
+    let cyc = p.add(vec![
+        p.mul(vec![inv(a, b), inv(a, c)]),
+        p.mul(vec![inv(b, a), inv(b, c)]),
+        p.mul(vec![inv(c, a), inv(c, b)]),
+    ]);
+    assert_eq!(rational_zero(cyc, p), Some(true));
+    assert_eq!(
+        rational_zero(p.add(vec![cyc, p.rational(1, 3)]), p),
+        Some(false)
+    );
+    // a non-rational atom: no verdict
+    assert_eq!(rational_zero(p.func("sin", vec![a]), p), None);
+}
+
+#[test]
+fn concrete_checks_at_four_and_five_particles_are_exact() {
+    let s = setup();
+    let p = &s.pool;
+    let lam = p.symbol("lambda", Domain::Positive);
+    let om = p.symbol("omega", Domain::Positive);
+    let (psi, v, e0) = calogero(&s, lam, om);
+    let opts = ManyBodyOptions::new();
+    for n in [4u32, 5] {
+        let c = verify_many_body_concrete(psi, v, e0, &s.sys(1), n, &opts, p).unwrap();
+        assert_eq!(c.status, ZeroStatus::ProvedZero, "N = {n}: {}", c.method);
+        let bad = p.add(vec![e0, p.integer(1)]);
+        let c = verify_many_body_concrete(psi, v, bad, &s.sys(1), n, &opts, p).unwrap();
+        assert_eq!(c.status, ZeroStatus::ProvedNonzero, "N = {n}");
+    }
+}
