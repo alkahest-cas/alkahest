@@ -112,9 +112,12 @@ def guess_family(values: dict[int, Any]) -> dict | None:
     coefficients rational, low degree first), or ``None``. See the module
     documentation for the shapes tried and why the data must
     overdetermine them."""
-    parts = {n: _parts(c) for n, c in values.items()}
-    if any(v is None for v in parts.values()):
-        return None
+    maybe = {n: _parts(c) for n, c in values.items()}
+    parts: dict[int, tuple[Fraction, Fraction, int]] = {}
+    for n, v in maybe.items():
+        if v is None:
+            return None
+        parts[n] = v
     ns = sorted(parts)
     # Where the surd is irrational its rational and irrational parts are
     # separate data; where N makes it rational (√(N+1) at N = 3, 8) only
@@ -438,7 +441,7 @@ def lift_many_body(results: list[tuple[Any, dict]], *, concrete: tuple = (2, 3, 
     from ._fex_many_body import exact_expr
 
     psi = None
-    for k, (kind, phi) in enumerate(signature):
+    for k, (kind, phi) in enumerate(signature or ()):
         w = fam_of(f"{kind}[{phi}] weight", {n: v["weights"][k] for n, v in per_n.items()})
         pair = kind in ("P", "P2")
         sq = kind in ("R2", "P2")
