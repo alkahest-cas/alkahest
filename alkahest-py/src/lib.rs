@@ -269,6 +269,7 @@ mod pde_green_gaps;
 mod pde_m3;
 mod pde_m4;
 mod pde_m5;
+mod lean_tactic;
 mod pde_m6;
 mod pde_many_body;
 mod pde_second_order;
@@ -24263,6 +24264,7 @@ fn alkahest(m: &Bound<'_, PyModule>) -> PyResult<()> {
     pde_m4::register(m)?;
     pde_m5::register(m)?;
     pde_m6::register(m)?;
+    lean_tactic::register(m)?;
     pde_green_gaps::register(m)?;
     pde_many_body::register(m)?;
     lattice::register(m)?;

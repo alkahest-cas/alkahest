@@ -35,7 +35,8 @@ mod zeilberger;
 pub use hasderiv::{emit_integration_hasderiv_cert, IntegrationCertWithheld};
 pub use kernel::{
     emit_definite_kernel_cert, emit_integration_kernel_cert, emit_ode_solution_kernel_cert,
-    emit_pde_kernel_cert, KernelCheckMode,
+    emit_pde_kernel_cert, kernel_witness, KernelCheckMode, KernelWitness,
+    WITHHELD_QUERY_UNPARSABLE,
 };
 pub use zeilberger::emit_zeilberger_cert;
 

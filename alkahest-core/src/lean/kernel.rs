@@ -40,6 +40,8 @@ use crate::kernel::{ExprData, ExprId, ExprPool};
 
 mod defint;
 pub use defint::emit_definite_kernel_cert;
+mod witness;
+pub use witness::{kernel_witness, KernelWitness, WITHHELD_QUERY_UNPARSABLE};
 
 /// How the kernel certificate's checker is run by Lean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
