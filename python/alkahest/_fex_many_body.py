@@ -512,13 +512,13 @@ def log_form_residual(v: Any, problem: Any, energy: Any) -> Any:
     x = list(problem.x)
     grads = [_ak.diff(v, xi) for xi in x]
     grads = [getattr(g, "value", g) for g in grads]
-    lap = None
-    g2 = None
+    zero = problem.jet.pool.integer(0)
+    lap: Any = zero
+    g2: Any = zero
     for xi, g in zip(x, grads):
         h = _ak.diff(g, xi)
-        h = getattr(h, "value", h)
-        lap = h if lap is None else lap + h
-        g2 = g * g if g2 is None else g2 + g * g
+        lap = lap + getattr(h, "value", h)
+        g2 = g2 + g * g
     return -(lap + g2) / 2 + exact_expr(mb["potential"], problem.jet.pool) - energy
 
 
