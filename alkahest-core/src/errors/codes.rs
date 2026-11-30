@@ -972,6 +972,17 @@ pub const REGISTRY: &[ErrorSpec] = &[
     ErrorSpec { code: "E-MB-008", class: "PairSumError", cause: Cause::Unsupported, remediation: Some("a summand contains a function alkahest cannot differentiate; replace it by an explicit expression") },
     ErrorSpec { code: "E-MB-009", class: "PairSumError", cause: Cause::UserInput,   remediation: Some("choose a concrete particle number between 1 and 12; when a Sum or Product with integer bounds has more than 100000 terms, substitute smaller bounds or keep the sum symbolic") },
     ErrorSpec { code: "E-MB-010", class: "PairSumError", cause: Cause::Unsupported, remediation: Some("a sum avoiding several free particle labels has no single nested-Sum rendering; bind all but one free label, or use many_body_zero_test, which needs no rendering") },
+    // E-MB-100…149 — ManyBodyError (antisymmetry, Slater determinants, the
+    // Slater–Jastrow evaluator; crate::many_body, experimental). Refusals of
+    // malformed input only: an undecidable symmetry claim is reported as
+    // Undecided, never raised.
+    ErrorSpec { code: "E-MB-100", class: "ManyBodyError", cause: Cause::UserInput,   remediation: Some("pass one list of distinct coordinate symbols per particle, all of the same length D, and spin blocks that partition the particle indices 0..N") },
+    ErrorSpec { code: "E-MB-101", class: "ManyBodyError", cause: Cause::UserInput,   remediation: Some("pass exactly N orbitals, each an expression in the D distinct orbital variables") },
+    ErrorSpec { code: "E-MB-102", class: "ManyBodyError", cause: Cause::Unsupported, remediation: Some("use expand() for the plain determinant; the Vandermonde form needs D = 1 and polynomial parts of degrees 0..N-1 times one common factor") },
+    ErrorSpec { code: "E-MB-103", class: "ManyBodyError", cause: Cause::Unsupported, remediation: Some("build orbitals and Jastrow factors from elementary functions of their own variables only") },
+    ErrorSpec { code: "E-MB-104", class: "ManyBodyError", cause: Cause::UserInput,   remediation: Some("pass a C-contiguous float64 array of shape (batch, N, D)") },
+    ErrorSpec { code: "E-MB-105", class: "ManyBodyError", cause: Cause::UserInput,   remediation: Some("write sums and products as Sum(body, i, lo, N) / Product(body, i, lo, N) with a symbol index that the bounds do not mention") },
+    ErrorSpec { code: "E-MB-106", class: "ManyBodyError", cause: Cause::Unsupported, remediation: Some("write the wavefunction as a polynomial times exp(polynomial) and the potential as a polynomial; otherwise check with verify_pde_solution") },
 ];
 
 #[cfg(test)]

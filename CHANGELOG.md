@@ -36,6 +36,23 @@
 ### Fixed
 
 - **Tactic certificates spell `π` as `Real.pi`.** They used to write `(pi : ℝ)`, which does not resolve because Mathlib's `Real.pi` is `protected`, even under `open Real`. So a definite-integral certificate with a `π` endpoint, such as `∫₀^π sin x`, did not compile.
+- **Fermionic antisymmetry and permutation symmetry as exact, checkable structure (`alkahest.experimental`, Rust `alkahest_cas::many_body`).** Each claim is `proved`, `refuted` with an exact witness (a rational point and a particle swap at which a rigorous ball enclosure of `ψ(τx) ∓ ψ(x)` excludes zero), or `undecided`. Nothing is guessed, and a float is never used as a proof. Refusals are `ManyBodyError` (`E-MB-100` … `E-MB-106`).
+  - **`exchange_symmetry(psi, particles, blocks=None)`** checks the adjacent transpositions for a concrete `N` with `D`-vector particles. Pair-product factors are matched up to sign in any order, then exact ℚ-polynomial identities are tried, then the sound zero test. With `blocks`, only exchanges within each spin sector are checked (e.g. `(N↑, N↓)`).
+  - **`exchange_symmetry_symbolic(psi, bases, N)`** decides the claims for every `N` at once. It covers one-body sums and products, pair sums `Sum(Sum(g, j, i+1, N), i, 1, N)` and pair products (`IndexedProduct`) of symmetric or antisymmetric `g`, where the side condition is checked exactly. It also covers the Vandermonde product and `SlaterDet(φ, a, i, N)`. Each proof comes with its lemmas. A claim that is not proved is tried at `N = 2, 3, 4`, where a counterexample refutes it.
+  - **`SlaterDeterminant(orbitals, orbital_vars, particles)`** has these exact closed forms:
+    - the Vandermonde identity for 1D polynomial orbitals of degrees `0…N−1`;
+    - `det[p_a(r_b)] · ∏ g(r_b)` for polynomial orbitals times one common factor.
+  - **Log-determinant derivatives.** `SlaterDeterminant` also gives `tr(A⁻¹∂A)` and `Δ det/det` (Jacobi's formula) as exact expressions.
+  - **`SlaterJastrow(up, down, U)`** builds `det↑·det↓·e^U`. It gives the spin-resolved exchange check and the exact local energy.
+  - **`verify_eigenstate(psi, coords, V, E)`** decides `Hψ = Eψ` for `ψ = P·e^Q` as a polynomial identity. A parameter such as `ω` is carried as a variable, so a proof holds for every value of it.
+  - **`SlaterJastrowEvaluator`** is a float64 batch evaluator of `sign ψ`, `log|ψ|`, `∇ψ/ψ` and `Δψ/ψ`, using LU and the inverse per spin block, with Padé-style pair Jastrow terms for same and opposite spins. It is parallel over points. At `N = 2, 16, 32, 70` it evaluates 6.5 M, 0.85 M, 0.26 M and 57 k points/s (3D oscillator shells, 32 threads).
+  - **Validated in the test suite:**
+    - free fermions in a 1D harmonic trap, `N = 2…6`: `E = N²/2` proved, plus the same for a symbolic `ω`;
+    - Calogero–Moser at `λ = 1`;
+    - 2D oscillator closed shells: `N = 3` (`E = 5`) and `N = 6` (`E = 14`);
+    - the helium-like singlet and triplet;
+    - negative tests.
+  - **Docs:** a new "Antisymmetry and Slater determinants" section of the [many-body page](docs/mdbook/src/many-body.md).
 
 ## 3.15.1 — 2026-11-28
 

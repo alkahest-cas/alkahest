@@ -62,6 +62,10 @@ Canonical code ranges — authoritative source is ``alkahest_core::errors::codes
                                  012-014 transforms / controller options / torch
                                  evaluator, raised from Python; 015 malformed PIDE
                                  nonlocal terms, second-order forms or jump laws)
+    E-MB-100 … E-MB-106        ManyBodyError (alkahest.experimental antisymmetry,
+                                 Slater determinants, Slater–Jastrow evaluator;
+                                 malformed input only — an undecidable symmetry
+                                 claim is reported as undecided, never raised)
     E-LOGIC-001 … E-LOGIC-006  LogicError (002-006 = the propositional layer:
                                  not propositional, size ceiling, exact
                                  minimum unavailable, bad argument, failed

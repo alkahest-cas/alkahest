@@ -281,6 +281,7 @@ mod pde_second_order;
 // Base inherits from ValueError for backward compat with existing `except ValueError` tests.
 mod funcfield;
 mod joint_prob;
+mod many_body;
 mod noncommutative;
 mod numfield;
 mod orthopoly;
@@ -24325,6 +24326,7 @@ fn alkahest(m: &Bound<'_, PyModule>) -> PyResult<()> {
     tensor::register(m)?;
     joint_prob::register(m)?;
     orthopoly::register(m)?;
+    many_body::register(m)?;
     noncommutative::register(m)?;
     specfun::register(m)?;
     verified_ode::register(m)?;

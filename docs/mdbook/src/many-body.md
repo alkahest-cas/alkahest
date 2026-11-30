@@ -222,6 +222,237 @@ except akx.PairSumError as e:
     print(e.code)          # → E-MB-004   (not a sum over unordered pairs)
 ```
 
+## Antisymmetry and Slater determinants
+
+Fermionic wavefunctions are antisymmetric under the exchange of two
+particles; bosonic ones (and Jastrow factors) are symmetric. Alkahest decides
+these claims **exactly**. Each claim comes back as
+
+* `"proved"` — an exact identity;
+* `"refuted"` — with a *witness*: an exact rational point and particle swap at
+  which a rigorous ball enclosure of `ψ(τx) ∓ ψ(x)` excludes zero;
+* `"undecided"` — neither could be established. Nothing is guessed, and a
+  floating-point evaluation is never used as a proof.
+
+### Exchange symmetry at concrete `N`
+
+`exchange_symmetry(psi, particles, blocks=None)` takes one coordinate symbol
+per particle (1D) or a list of `D` symbols per particle. It checks the
+adjacent transpositions `(i, i+1)`, which generate the symmetric group, by
+structural sign rules (a pair product's factors are matched up to sign in any
+order, `|u| = |v|` when `u = ±v`, any function of invariant arguments is
+invariant), then exact polynomial identities over ℚ, then the sound zero
+test.
+
+```python
+import alkahest as ak
+from alkahest.experimental import exchange_symmetry
+
+pool = ak.ExprPool()
+x1, x2, x3 = (pool.symbol(f"x{i}") for i in (1, 2, 3))
+gauss = ak.exp(pool.rational(-1, 2) * (x1**2 + x2**2 + x3**2))
+
+# The free-fermion ground state in a 1D trap: Vandermonde × Gaussian.
+psi = (x1 - x2) * (x1 - x3) * (x2 - x3) * gauss
+rep = exchange_symmetry(psi, [x1, x2, x3])
+print(rep.kind)                       # antisymmetric
+print(rep.symmetric.status)           # refuted (with a witness)
+
+# A symmetric function wrongly claimed antisymmetric is refuted by a swap.
+e2 = (x1 * x2 + x1 * x3 + x2 * x3) * gauss
+bad = exchange_symmetry(e2, [x1, x2, x3])
+w = bad.antisymmetric.witness
+print(bad.antisymmetric.status, w["swap"])   # refuted (0, 1)
+print(w["point"][0][1])                      # an exact Fraction coordinate
+```
+
+**Spin sectors.** A spin-resolved wavefunction need only be antisymmetric
+within each spin block. Pass the blocks as a partition of the particle
+indices, e.g. `(N↑, N↓) = (2, 1)`:
+
+```python
+psi_spin = (x2 - x1) * gauss          # det↑(x1, x2) · det↓(x3)
+print(exchange_symmetry(psi_spin, [x1, x2, x3], blocks=[[0, 1], [2]]).kind)  # antisymmetric
+print(exchange_symmetry(psi_spin, [x1, x2, x3]).antisymmetric.status)        # refuted
+```
+
+### For every `N`: structural proofs
+
+`exchange_symmetry_symbolic(psi, bases, N)` decides the claims for **all**
+particle numbers at once. Particle `i` is `(Indexed(b, i) for b in bases)`.
+It recognises:
+
+| form | verdict | why |
+|---|---|---|
+| `Sum(f(r_i), i, 1, N)`, `IndexedProduct(f(r_i), i, 1, N)` | symmetric | reindexing; the body may depend on `i` only through `r_i` (checked) |
+| `Sum(Sum(g(r_i, r_j), j, i+1, N), i, 1, N)` with `g(a,b) = g(b,a)` | symmetric | a permutation only permutes unordered pairs |
+| the same with `IndexedProduct` | symmetric for symmetric `g`, antisymmetric for `g(a,b) = −g(b,a)` | `σ` flips `inv(σ)` pairs, so the product picks up `sgn σ` (the Vandermonde) |
+| `SlaterDet(φ, a, i, N) = det[φ_a(r_i)]` | antisymmetric | exchanging particles exchanges columns |
+| products, powers, `abs` and functions of these | combined by sign rules | |
+
+The side condition on `g` is checked exactly, in two fresh variables. A claim
+that is not proved this way is tried at `N = 2, 3, 4`; a counterexample there
+refutes "for every `N`". Otherwise it stays undecided: a pattern seen at a few
+`N` is never reported as a proof.
+
+```python
+from alkahest.experimental import (
+    IndexedProduct, Indexed, SlaterDet, Sum, exchange_symmetry_symbolic,
+)
+
+x = pool.symbol("x")
+N, i, j, a = (pool.symbol(s, "integer") for s in ("N", "i", "j", "a"))
+
+vandermonde = IndexedProduct(IndexedProduct(Indexed(x, i) - Indexed(x, j), j, i + 1, N), i, 1, N)
+trap = ak.exp(pool.rational(-1, 2) * Sum(Indexed(x, i) ** 2, i, 1, N))
+rep = exchange_symmetry_symbolic(vandermonde * trap, [x], N)
+print(rep.antisymmetric.status)       # proved
+for lemma in rep.lemmas:
+    print("-", lemma[:60], "...")
+
+# A Calogero Jastrow factor ∏_{i<j} |x_i − x_j|^λ is symmetric for every N.
+lam = pool.symbol("lambda", "positive")
+cal = IndexedProduct(IndexedProduct(ak.abs(Indexed(x, i) - Indexed(x, j)) ** lam, j, i + 1, N), i, 1, N)
+print(exchange_symmetry_symbolic(cal, [x], N).kind)          # symmetric
+
+# Σ_i i·x_i depends on the label i itself: refuted at N = 2.
+print(exchange_symmetry_symbolic(Sum(i * Indexed(x, i), i, 1, N), [x], N).kind)  # neither
+
+# det[x_i^(a-1)] for symbolic N
+print(exchange_symmetry_symbolic(SlaterDet(Indexed(x, i) ** (a - 1), a, i, N), [x], N).kind)
+```
+
+### Slater determinants
+
+`SlaterDeterminant(orbitals, orbital_vars, particles)` is `det[φ_a(r_b)]`
+with `A_{ab} = φ_a(r_b)` (rows orbitals, columns particles).
+
+**Closed forms.** When every orbital is `p_a(r)·g(r)` with polynomial `p_a`
+and one common factor `g`, `det A = det[p_a(r_b)] · ∏_b g(r_b)`. In 1D with
+`deg p_a` running over `0 … N−1` this is the Vandermonde identity
+`det[p_a(x_b)] = sgn(π) ∏_a lc(p_a) ∏_{i<j}(x_j − x_i)` (sort the rows by
+degree; the rest is a triangular change of basis). That covers the
+harmonic-oscillator orbitals (Hermite polynomials × `e^{−x²/2}`). In more
+dimensions (the 2D oscillator closed shells) the polynomial determinant is
+expanded exactly.
+
+**Derivatives.** Particle `b` appears only in column `b`, so Jacobi's formula
+gives exact local-energy ingredients:
+
+```text
+∂_{b,k} log det A = tr(A⁻¹ ∂_{b,k} A) = Σ_a (A⁻¹)_{ba} ∂_k φ_a(r_b)
+Δ_b det A / det A = Σ_a (A⁻¹)_{ba} Δφ_a(r_b),    Δ_b log det = Δ_b det/det − |∇_b log det|²
+```
+
+`grad_log(b, k)` and `laplacian_ratio(b)` return these as exact expressions
+(for polynomial × common-factor orbitals, `∂ det P / det P + ∂g/g`;
+otherwise the Cramer quotient of two determinants).
+
+**Exact eigenstates.** `verify_eigenstate(psi, coords, V, E)` decides
+`−½Δψ + Vψ = Eψ` for `ψ = P·exp(Q)` (`P`, `Q`, `V`, `E` polynomials) as a
+polynomial identity: dividing by `e^Q > 0`,
+`−½(ΔP + 2∇P·∇Q + P(ΔQ + |∇Q|²)) + (V − E)P = 0`. Any other symbol is a
+parameter, so a proof holds for all of its values. A false claim is refuted
+at an exact rational point.
+
+```python
+from alkahest.experimental import SlaterDeterminant, verify_eigenstate
+
+X = pool.symbol("x")
+g = ak.exp(pool.rational(-1, 2) * X**2)
+hermite = [pool.integer(1), X, X**2 - 1, X**3 - 3 * X]           # He_0..He_3
+xs = [pool.symbol(f"x{k}") for k in range(1, 5)]
+det = SlaterDeterminant([h * g for h in hermite], [X], xs)
+cf = det.closed_form()
+print(cf["kind"], cf["coefficient"])                             # vandermonde 1
+
+V = pool.rational(1, 2) * sum(v**2 for v in xs)
+print(det.verify_eigenstate(V, pool.integer(8)).status)          # proved: E = N²/2 = 8
+print(det.verify_eigenstate(V, pool.integer(7)).status)          # refuted
+
+# Same for every trap frequency ω (a parameter):
+w = pool.symbol("omega", "positive")
+vdm = 1
+for p in range(4):
+    for q in range(p + 1, 4):
+        vdm = vdm * (xs[p] - xs[q])
+psi_w = vdm * ak.exp(-w / 2 * sum(v**2 for v in xs))
+print(verify_eigenstate(psi_w, xs, w**2 * V, 8 * w).status)      # proved for all ω
+```
+
+Validation results (exact, in the test suite):
+
+| system | claim | result |
+|---|---|---|
+| free fermions, 1D trap, `N = 2…6` | `ψ = ∏_{i<j}(x_i−x_j)·e^{−Σx²/2}`, `E = N²/2` | proved; antisymmetric proved; `E ± ½` refuted |
+| same, symbolic `ω` | `E = ωN²/2` for `V = ω²Σx²/2` | proved for every `ω` |
+| Calogero–Moser at `λ = 1` | `g = λ(λ−1) = 0`, `E₀ = ωN/2 + ωλN(N−1)/2 = N²/2`, `ψ_Cal = |ψ_F|` | matches; `ψ_Cal` symmetric, `ψ_F` antisymmetric |
+| 2D oscillator closed shells | `N = 3`: `E = 5`; `N = 6`: `E = 14` | proved; `E − 1` refuted |
+| helium-like singlet `φ(r₁)φ(r₂)e^{r₁₂/2}` | spatial part symmetric, spin blocks of size one | proved |
+| helium-like triplet `det[1s, 2s]` | antisymmetric | proved |
+| Vandermonde × Gaussian, symbolic `N` | antisymmetric for every `N` | proved (pair-product lemma) |
+
+(`E₀` for Calogero–Moser is from Calogero, *J. Math. Phys.* 12, 419 (1971);
+at `λ = 1` the interaction vanishes and the ground state is the free-fermion
+Slater determinant up to sign.)
+
+### Slater–Jastrow
+
+`SlaterJastrow(up, down, U)` is `ψ = det↑ · det↓ · exp(U)` (particles up
+first). `.exchange()` is the spin-resolved check; `.local_energy(V)` is the
+exact `Hψ/ψ` from
+`Δ_iψ/ψ = Δ_i D/D + 2∇_i log D · ∇_i U + Δ_i U + |∇_i U|²`.
+
+```python
+from alkahest.experimental import SlaterJastrow
+
+o = [pool.symbol(s) for s in ("x", "y", "z")]
+r1 = [pool.symbol(s) for s in ("x1", "y1", "z1")]
+r2 = [pool.symbol(s) for s in ("x2", "y2", "z2")]
+phi = ak.exp(-2 * ak.sqrt(sum(c**2 for c in o)))                 # 1s, Z = 2
+r12 = ak.sqrt(sum((p - q) ** 2 for p, q in zip(r1, r2)))
+up = SlaterDeterminant([phi], o, [r1])
+down = SlaterDeterminant([phi], o, [r2])
+sj = SlaterJastrow(up, down, r12 / 2)
+print(sj.exchange().kind)                                        # trivial: one electron per spin
+print(exchange_symmetry(sj.value, [r1, r2]).kind)                # symmetric: the singlet's spatial part
+```
+
+### Float64 evaluation for VMC
+
+`SlaterJastrowEvaluator(orbitals_up, orbitals_down, orbital_vars, pair_same=u,
+pair_opp=u, r=r)` compiles `ψ = det↑ · det↓ · exp(Σ_{i<j} u_{σσ'}(r_ij))`
+once (orbital gradients and Laplacians and `u′, u″` are derived exactly) and
+evaluates `sign(ψ)`, `log|ψ|`, `∇ψ/ψ` and `Δψ/ψ` at a batch of points: one
+LU factorisation and inverse per spin block and point (`O(N³)`), `O(N²)` for
+the Jastrow part, parallel over points. These are floating-point numbers for
+Monte Carlo — statistical inputs, not certificates.
+
+<!-- doc-check: needs numpy -->
+```python
+import numpy as np
+from alkahest.experimental import SlaterJastrowEvaluator
+
+ev = SlaterJastrowEvaluator([h * g for h in hermite], [], [X])
+pts = np.random.default_rng(0).normal(size=(1000, 4, 1))
+vals = ev.evaluate(pts)
+e_loc = vals.local_energy(0.5 * (pts**2).sum(axis=(1, 2)))
+print(np.allclose(e_loc, 8.0))                                   # True: an exact eigenstate
+```
+
+Throughput of the evaluator (all four outputs) on 3D harmonic-oscillator
+closed shells with Padé pair Jastrow factors, `N↑ = N↓ = N/2`
+(`benchmarks/many_body/bench_slater_jastrow.py`, one shared 32-core machine):
+
+| `N` | 2 | 4 | 8 | 16 | 20 | 32 | 40 | 64 | 70 |
+|---|---|---|---|---|---|---|---|---|---|
+| µs / point, 1 thread | 0.35 | 0.95 | 3.3 | 11.9 | 17.7 | 47 | 73 | 206 | 246 |
+| points / s, 32 threads | 6.5 M | 3.9 M | 2.0 M | 855 k | 548 k | 256 k | 173 k | 69 k | 57 k |
+
+The single-thread cost grows like `N³` for large `N` (LU and the inverse) on
+top of the `O(N²)` orbital and pair evaluations. Compiling the orbitals (with
+their exact derivatives) takes 4–40 ms.
+
 ## References
 
 * F. Calogero, *Solution of the one-dimensional N-body problems with
