@@ -241,3 +241,18 @@ def test_torch_evaluator_matches_rust():
     for i in np.where(fin)[0]:
         scale = max(1.0, float(np.abs(ga[i]).max()))
         assert np.abs(ga[i] - gb[i]).max() <= 1e-8 * scale, t.describe(es[i])
+
+
+def test_solve_skips_exact_by_cancellation_candidates():
+    # With this seed the search stops on (P[id] * R2[0]) with parameters of
+    # order 1e15, whose centred loss cancels to 0.0 in floating point.
+    n = 6
+    prob = calogero(n)
+    tpl = fex.Template.many_body("B(P,R2)", n, 1)
+    rng = np.random.default_rng(n)
+    pts = fex.sample_particles(400, n, 1, min_distance=0.05, rng=rng)
+    res = fex.solve_many_body(tpl, prob, pts, epochs=30, batch=32, rng=rng)
+    assert np.max(np.abs(res.theta)) <= 1e4
+    out = fex.finalize_many_body(res, prob, template=tpl, points=pts)
+    assert out["exact"]
+    assert str(out["energy"]) == "33"
