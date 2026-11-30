@@ -82,6 +82,13 @@ INTEGRALS = [
     ("1/sin(x)", "1", "2"),
     ("sinh(x)", "0", "1"),
     ("cosh(x)", "-1", "1"),
+    # special functions and rational powers (`Alkahest.Kernel.Special`)
+    ("exp(-x^2)", "0", "1"),
+    ("x*exp(-x^2)", "0", "2"),
+    ("sin(x)/x", "1", "2"),
+    ("exp(x)/x", "1", "2"),
+    ("x^(1/3)", "1", "8"),
+    ("x^(2/3)", "1/8", "1"),
     # symbolic endpoints (no side condition on x)
     ("cos(x)", "0", "y"),
     ("x^2", "a", "b"),

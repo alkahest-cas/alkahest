@@ -368,8 +368,8 @@ special-function values, floating-point bounds and piecewise integrands.
 
 | corpus | integrals | tactic only | auto: kernel | auto: tactic |
 |---|---|---|---|---|
-| `tests/lean_definite_corpus.py` | 45 | 12 | 43 | 0 |
-| definite integrals in the test suites | 240 | 11 | 69 | 0 |
+| `tests/lean_definite_corpus.py` | 51 | 12 | 49 | 0 |
+| definite integrals in the test suites | 240 | 11 | 70 | 0 |
 | `tests/lean_corpus.py` (definite entries) | 12 | 12 | 12 | 0 |
 
 Every integral the tactic emitter certifies is now certified by the kernel. All
@@ -389,7 +389,7 @@ certify:
 The kernel certificate is faster on every shared integral: worst-case ratio
 0.84 on the corpus. On the test-suite set, two of the first files timed under
 machine load came out marginally slower, and three re-runs of each measured
-0.26 s against 0.32–0.35 s for the tactic proof. Over all 112 kernel
+0.26 s against 0.32–0.35 s for the tactic proof. Over the kernel
 certificates the median is 0.3 s. Subdivisions of up to 39 pieces cost a few
 seconds (`∫ √(cot x)` on `[1/5, 3/2]`: 6.3 s). The slowest certificate, 47 s,
 is spent in the antiderivative identity, not in the interval decider.

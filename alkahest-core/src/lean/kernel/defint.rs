@@ -367,7 +367,7 @@ fn fn_encl(f: super::KFn, i: &Iv) -> Option<Iv> {
                 Rational::from((17724, 10000)),
                 Rational::from((17725, 10000)),
             );
-            let sq = Rational::from(-Rational::from(&i.0 * &i.0));
+            let sq = -Rational::from(&i.0 * &i.0);
             let lo = Rational::from(&i.0 * 2u32) * exp_lo(&sq)? / sp_hi;
             let hi = Rational::from(&i.1 * 2u32) / sp_lo;
             Some(if f == KFn::Erf {
