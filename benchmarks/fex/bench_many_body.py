@@ -19,7 +19,9 @@ Modes:
     ``N − 1`` relative modes at ``Ω``).
 
   Reports time to solution (search + selection), finalize time, the exact
-  constants and energy, and the verification status.
+  constants and energy, and the verification status; then lifts each
+  problem's results to symbolic ``N`` with :func:`alkahest.fex.lift_many_body`
+  and reports whether the verifier proves it for every ``N``.
 
 * ``throughput``: evaluator throughput for pair leaves against ``N``:
   tabulating the pooled pair invariant's jet (points/s), and scoring
@@ -61,6 +63,7 @@ def oscillators(n: int, d: int = 3, omega: float = 1.0, k: float = 1.0) -> fex.P
 def validate(args) -> list[dict]:
     rows = []
     cases = []
+    by_problem: dict[str, list] = {}
     for n in range(3, 11):
         e0 = 1.0 * n / 2 + 2.0 * n * (n - 1) / 2
         cases.append(("calogero", n, 1, calogero(n), "B(P,R2)", e0))
@@ -97,7 +100,26 @@ def validate(args) -> list[dict]:
             "total_s": t_total,
         }
         rows.append(row)
+        by_problem.setdefault(name, []).append((prob, out))
         print(json.dumps(row), flush=True)
+    if hasattr(fex, "lift_many_body"):
+        for name, results in by_problem.items():
+            t0 = time.perf_counter()
+            try:
+                lifted = fex.lift_many_body(results)
+                status = lifted["status"]
+                energy = str(lifted["energy"])
+            except Exception as exc:  # report, do not hide
+                status, energy = f"error: {exc}", None
+            row = {
+                "problem": name,
+                "lift_from_N": [o["particles"][0] for _, o in results],
+                "lift_status": status,
+                "energy_symbolic_N": energy,
+                "lift_s": time.perf_counter() - t0,
+            }
+            rows.append(row)
+            print(json.dumps(row), flush=True)
     return rows
 
 
