@@ -983,6 +983,16 @@ pub const REGISTRY: &[ErrorSpec] = &[
     ErrorSpec { code: "E-MB-104", class: "ManyBodyError", cause: Cause::UserInput,   remediation: Some("pass a C-contiguous float64 array of shape (batch, N, D)") },
     ErrorSpec { code: "E-MB-105", class: "ManyBodyError", cause: Cause::UserInput,   remediation: Some("write sums and products as Sum(body, i, lo, N) / Product(body, i, lo, N) with a symbol index that the bounds do not mention") },
     ErrorSpec { code: "E-MB-106", class: "ManyBodyError", cause: Cause::Unsupported, remediation: Some("write the wavefunction as a polynomial times exp(polynomial) and the potential as a polynomial; otherwise check with verify_pde_solution") },
+    // E-MB (150–199) — FexError (variational Monte Carlo and Kato cusp checks for
+    // many-body FEX candidates, raised from Python's alkahest.fex.vmc_* / cusp_*).
+    // Every VMC number is statistical; these codes refuse malformed input or a
+    // sampler / optimiser that cannot proceed, and never certify anything.
+    ErrorSpec { code: "E-MB-150", class: "FexError", cause: Cause::UserInput,   remediation: Some("give positive integers for walkers, burn_in, steps and thin, a positive step size, a target acceptance in (0, 1), a method of 'metropolis' or 'langevin', a loss of 'energy', 'variance' or a variance weight in [0, 1], and an optimiser of 'sr', 'adam' or 'sgd'") },
+    ErrorSpec { code: "E-MB-151", class: "FexError", cause: Cause::UserInput,   remediation: Some("build the ansatz from a template with the problem's particle layout (Template.many_body(shape, N, D)) and a fex.Problem.many_body problem; pass Template.n_params parameters; fixed factors take (B, N, D) points") },
+    ErrorSpec { code: "E-MB-152", class: "FexError", cause: Cause::Resource,    remediation: Some("start the walkers where psi is finite and non-zero (pass x0= or a different init_scale), check that the trial wavefunction is normalisable (log psi must fall at infinity), or lower the step size") },
+    ErrorSpec { code: "E-MB-153", class: "FexError", cause: Cause::Resource,    remediation: Some("check the candidate: a local energy that is not finite away from coalescence points means psi has a node or singularity the Hamiltonian does not explain; at Coulomb coalescences enforce the Kato cusp (fex.cusp_coefficient)") },
+    ErrorSpec { code: "E-MB-154", class: "FexError", cause: Cause::UserInput,   remediation: Some("give pairs as (i, j) with 0 <= i < j < N, spins as one +1 / -1 per particle, nuclei as (position, Z) with D coordinates, and a particle dimension D >= 2 (the cusp conditions are for D >= 2)") },
+    ErrorSpec { code: "E-MB-155", class: "FexError", cause: Cause::Resource,    remediation: Some("lower the learning rate, raise sr_shift, use more walkers, or pin the parameters the wavefunction does not depend on") },
     // E-MB (200–249) — EnergyBoundError (rigorous energy bounds for trial
     // wavefunctions, crate::validated::rayleigh; experimental)
     //

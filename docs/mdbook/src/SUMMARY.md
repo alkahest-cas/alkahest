@@ -33,6 +33,7 @@
   - [Method of lines: symbolic PDE to compiled ODE/DAE](./method-of-lines.md)
   - [Finite Expression Method (FEX)](./fex.md)
   - [Many-body systems: proofs for every N](./many-body.md)
+    - [Variational Monte Carlo](./vmc.md)
 - [Polynomial system solving](./solving.md)
 - [Positivity certificates (SOS)](./positivity.md)
 - [Exact linear and integer programming](./linear-programming.md)

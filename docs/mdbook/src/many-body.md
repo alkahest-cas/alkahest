@@ -692,6 +692,16 @@ trial is exactly zero. The helium reference value is Pekeris's
 | `E-MB-206` | Monte Carlo sampling failed |
 | `E-MB-207` | `tier="auto"` found no rigorous tier |
 
+## Monte Carlo fitting and cusps
+
+The proofs on this page are exact. For fitting trial wavefunctions by
+variational Monte Carlo (sampling `|ψ|²`, energy and variance losses,
+stochastic reconfiguration, blocked error bars) and for the Kato cusp
+conditions (exact symbolic checks at every coalescence, cusp-fixed Jastrow
+factors, penalties), see [Variational Monte Carlo](./vmc.md). Its numbers are
+statistical and labelled as such; a closed form it finds is proved by
+`fex.finalize_many_body` and by the symbolic-`N` checks here.
+
 ## References
 
 * F. Calogero, *Solution of the one-dimensional N-body problems with

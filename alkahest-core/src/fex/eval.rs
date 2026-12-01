@@ -290,6 +290,29 @@ impl Block {
         }
     }
 
+    /// Fill, in parallel over points, only the many-body tables one
+    /// candidate reads (its `(kind, op)` leaves). The per-point hooks
+    /// ([`Evaluator::jets_at`] and friends) build a fresh block on every
+    /// call, so tabulating every operator of the table, as [`Block::prewarm`]
+    /// does for a search, would multiply their cost by the table size.
+    fn prewarm_ops(&self, t: &Template, ops: &[NodeOp]) {
+        let Some((np, pd)) = t.particles() else {
+            return;
+        };
+        for op in ops {
+            if let NodeOp::Inv(kind, phi) = *op {
+                if phi.is_constant() {
+                    continue;
+                }
+                let slot = self.inv_slot(kind, phi);
+                if slot.get().is_none() {
+                    let tab = invariant_table(kind, phi, &self.x, self.n, np, pd, true);
+                    let _ = slot.set(tab);
+                }
+            }
+        }
+    }
+
     fn table(&self, op: UnaryOp, dim: usize, mask: &[f64]) -> &LeafTable {
         self.tables[op.index()].get_or_init(|| {
             let len = self.n * dim;
@@ -1676,21 +1699,41 @@ impl Evaluator {
         }
         let n = points.len() / dim;
         let blk = Block::new(points.to_vec(), n, Vec::new(), Vec::new(), 1.0);
-        blk.prewarm(&self.template);
+        blk.prewarm_ops(&self.template, &ops);
         let tabs = self.tables(&blk, &ops, &self.ql);
-        let mut s = self.scratch();
         let st = self.stride;
         let root = (self.template.plan.len() - 1) * st;
+        // Points are independent: evaluate them in parallel chunks (the
+        // per-point hook of a Monte Carlo sampler calls this once per step
+        // for every walker).
+        let chunks: Vec<(usize, usize)> = (0..n)
+            .step_by(CHUNK)
+            .map(|p0| (p0, (p0 + CHUNK).min(n)))
+            .collect();
+        let parts = map_tasks(chunks, |(p0, p1)| {
+            let mut s = self.scratch();
+            let mut part = Jets {
+                u: Vec::with_capacity(p1 - p0),
+                grad: Vec::with_capacity((p1 - p0) * dim),
+                lap: Vec::with_capacity(p1 - p0),
+            };
+            for p in p0..p1 {
+                self.forward(&ops, &tabs, theta, p, 2, &self.ql, &mut s);
+                part.u.push(s.jets[root]);
+                part.lap.push(s.jets[root + 1]);
+                part.grad.extend_from_slice(&s.jets[root + 2..root + st]);
+            }
+            part
+        });
         let mut out = Jets {
             u: Vec::with_capacity(n),
             grad: Vec::with_capacity(n * dim),
             lap: Vec::with_capacity(n),
         };
-        for p in 0..n {
-            self.forward(&ops, &tabs, theta, p, 2, &self.ql, &mut s);
-            out.u.push(s.jets[root]);
-            out.lap.push(s.jets[root + 1]);
-            out.grad.extend_from_slice(&s.jets[root + 2..root + st]);
+        for part in parts {
+            out.u.extend_from_slice(&part.u);
+            out.grad.extend_from_slice(&part.grad);
+            out.lap.extend_from_slice(&part.lap);
         }
         Ok(out)
     }
@@ -1786,7 +1829,7 @@ impl Evaluator {
             });
         }
         let blk = Block::new(points.to_vec(), n, Vec::new(), Vec::new(), 1.0);
-        blk.prewarm(&self.template);
+        blk.prewarm_ops(&self.template, &ops);
         let tabs = self.tables(&blk, &ops, &self.ql);
         let np = self.template.n_params();
         let nodes = self.template.plan.len();
@@ -1835,7 +1878,7 @@ impl Evaluator {
         self.template.check_params(theta)?;
         let n = self.check_points(points)?;
         let blk = Block::new(points.to_vec(), n, Vec::new(), Vec::new(), 1.0);
-        blk.prewarm(&self.template);
+        blk.prewarm_ops(&self.template, &ops);
         let tabs = self.tables(&blk, &ops, &self.ql);
         let np = self.template.n_params();
         let st = self.stride;
