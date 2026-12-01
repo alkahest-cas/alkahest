@@ -528,6 +528,17 @@ Numeric ODE integrators (Phase 16b):
 - :func:`ode_integrate_rk4` — fixed-step 4th-order Runge–Kutta integrator
 - :func:`ode_integrate_rk45` — adaptive Dormand–Prince RK4(5) integrator
 - :class:`OdeTrajectory` — sampled trajectory returned by the integrators
+
+Rigorous energy bounds for trial wavefunctions (many-body round):
+- :func:`rayleigh_bound` — certified ``E0 <= R[psi]`` for ``H = -(1/2m)Δ + V``;
+  :func:`temple_bound` (lower bound from a proved ``e1_lower``, or one derived
+  by comparison) and :func:`weinstein_bound` (an interval containing *some*
+  spectral point); :func:`energy_moments` gives ``<H>`` and ``<H^2>``;
+  :func:`derive_e1_lower`. Tiers ``exact`` (closed forms: polynomial ×
+  Gaussian, radial Slater / Gaussian, Hylleraas), ``validated_quadrature``
+  (n <= 3) and ``monte_carlo`` (statistical, labelled non-rigorous, never
+  chosen automatically). Results are :class:`EnergyBound` /
+  :class:`EnergyMoments`; refusals ``E-MB-200…207``
 """
 
 from __future__ import annotations
@@ -1028,6 +1039,17 @@ with contextlib.suppress(ImportError):
 
 with contextlib.suppress(ImportError):
     from alkahest.alkahest import CudaCompiledFn, compile_cuda
+
+# Rigorous energy bounds for trial wavefunctions (validated::rayleigh).
+from alkahest.alkahest import (
+    EnergyBound,
+    EnergyMoments,
+    derive_e1_lower,
+    energy_moments,
+    rayleigh_bound,
+    temple_bound,
+    weinstein_bound,
+)
 
 __all__ = [
     # Conjugacy classes and character tables. CHARACTER_*_CLASS_CAP and
@@ -1542,6 +1564,17 @@ __all__ = [
     "weierstrass_sigma",
     "weierstrass_zeta",
     "z_transform",
+]
+
+# Rigorous energy bounds for trial wavefunctions.
+__all__ += [
+    "EnergyBound",
+    "EnergyMoments",
+    "derive_e1_lower",
+    "energy_moments",
+    "rayleigh_bound",
+    "temple_bound",
+    "weinstein_bound",
 ]
 
 # Names that exist only on some builds — `CudaCompiledFn` / `compile_cuda`

@@ -443,3 +443,16 @@ Limits: forward integration only (`t0 < t1`; substitute `t → −t` to go
 backwards); an explicit Taylor method needs `h ≈ 1/‖∂f/∂y‖`, so stiff systems
 hit `max_steps` (`E-VALIDATED-008`) rather than produce a result; on chaotic
 systems the width grows like `e^(λt)` and eventually trips `E-VALIDATED-007`.
+
+## Energy bounds for trial wavefunctions
+
+`alkahest.experimental.rayleigh_bound`, `temple_bound` and `weinstein_bound`
+build on this module to certify the energy of a trial wavefunction:
+`E₀ ≤ ⟨ψ,Hψ⟩/⟨ψ,ψ⟩` with a rigorous enclosure, and Temple / Weinstein lower
+bounds from `⟨H²⟩`. Their validated-quadrature tier is the multivariate
+companion of `verified_integral` above. It integrates Taylor models over boxes
+in up to three dimensions (`TaylorModel::integrate_normalized`), and it avoids
+the improper-integral limitation by certifying a polynomially cut-off trial
+`ψ·Π(1 − (x_i/L)^{2p})²`, which is itself a valid trial, instead of bounding a
+tail. When the integrals have closed forms they are computed exactly instead.
+See [Many-body systems § Rigorous energy bounds](./many-body.md#rigorous-energy-bounds-for-trial-wavefunctions).

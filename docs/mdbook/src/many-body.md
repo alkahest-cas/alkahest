@@ -474,6 +474,224 @@ The single-thread cost grows like `N³` for large `N` (LU and the inverse) on
 top of the `O(N²)` orbital and pair evaluations. Compiling the orbitals (with
 their exact derivatives) takes 4–40 ms.
 
+## Rigorous energy bounds for trial wavefunctions
+
+For `H = −(1/2m) Δ + V` and a trial function `ψ`, the **Rayleigh–Ritz
+principle** says
+
+```text
+E₀ ≤ R[ψ] = ⟨ψ, Hψ⟩ / ⟨ψ, ψ⟩ = ( (1/2m)‖∇ψ‖² + ⟨ψ, Vψ⟩ ) / ‖ψ‖² .
+```
+
+Any trial gives an upper bound. Here the bound is *certified*: `R[ψ]` is
+computed with a rigorous enclosure, and the result records how.
+
+```python
+import alkahest as ak
+from fractions import Fraction
+from alkahest.experimental import rayleigh_bound, temple_bound, weinstein_bound
+
+pool = ak.ExprPool()
+x = pool.symbol("x")
+half = pool.rational(1, 2)
+
+# Harmonic oscillator with a too-narrow Gaussian: R = a/2 + 1/(8a) at a = 2/5
+psi = ak.exp(-pool.rational(2, 5) * x**2)
+b = rayleigh_bound(psi, [x], half * x**2)
+print(b.kind, b.tier, b.exact_upper)   # rayleigh_upper exact 41/80
+print(b.upper)                          # 0.5125 — E0 = 1/2 lies below
+```
+
+The kinetic term is always evaluated as `(1/2m)‖∇ψ‖²`, the quadratic form of
+`H`. That form is valid for any trial in the form domain, including trials
+with cusps such as `e^{−r}`, and needs only first derivatives.
+
+The bound holds for the lowest eigenvalue of **every** `H`-invariant sector
+that contains `ψ`. An antisymmetric `ψ` therefore bounds the fermionic ground
+state, and a radial `ψ` the lowest `l = 0` level. For the coordinate systems
+below and a symmetric `V`, the unrestricted ground state is positive and lies
+in the sector of a symmetric trial.
+
+### Three tiers, always reported
+
+| Tier | When | What you get |
+|---|---|---|
+| `exact` | the integrals have closed forms | exact rationals, or closed forms over `Q(√π, ln 2, π², e^κ)` enclosed in Arb |
+| `validated_quadrature` | Cartesian `n ≤ 3`, or radial | Taylor-model quadrature with proved error bounds |
+| `monte_carlo` | any Cartesian dimension, **only on request** | a confidence interval — **not a bound** |
+
+`tier="auto"` (the default) tries `exact`, then `validated_quadrature`, and
+otherwise refuses with `E-MB-207`. It never falls back to Monte Carlo.
+
+**Exact families.** Moments are computed in closed form when the trial is in
+one of these families:
+
+- **Cartesian, whole space:** `ψ = Σ P_k(x) e^{L_k(x)}` with polynomial `P_k`
+  and quadratic `L_k`. `V` may be any rational function for which `Vψ²` and
+  `(Hψ)²` are polynomials times Gaussians. That covers polynomial potentials,
+  and Calogero–Moser `1/(x_i − x_j)²` terms against a Jastrow factor that
+  cancels them. The moments come from Isserlis' recursion and are exact
+  rationals when all terms share one Gaussian.
+- **Cartesian, Dirichlet box:** a polynomial `ψ` that vanishes on the
+  boundary, which is checked exactly.
+- **Radial** (`coords="radial", dim=d`): `ψ = Σ P_k(r) e^{−a_k r − c_k r²}`,
+  with a Slater or a Gaussian exponent in each product, and `V` a Laurent
+  polynomial in `r` (Coulomb, harmonic, centrifugal).
+- **Hylleraas** (`coords="hylleraas"`, variables `[r1, r2, r12]`): two
+  particles in 3-D, `ψ = Σ P_k(r1, r2, r12) e^{−a_k r1 − b_k r2}`, with `V` a
+  Laurent polynomial. `⟨H⟩` is exact for any exponents. `⟨H²⟩` is exact when
+  every product has equal exponents in `r1` and `r2`; its singular terms
+  produce `ln 2` and `π²`.
+
+```python
+r1, r2, r12 = pool.symbol("r1"), pool.symbol("r2"), pool.symbol("r12")
+v_he = -2 * r1**-1 - 2 * r2**-1 + r12**-1
+
+# Helium, screened hydrogenic trial at the variational optimum alpha = 27/16
+psi_he = ak.exp(-pool.rational(27, 16) * (r1 + r2))
+he = temple_bound(psi_he, [r1, r2, r12], v_he, coords="hylleraas")
+print(he.exact_upper)          # -729/256 = -(27/16)^2 = -2.84765625
+print(he.lower, he.upper)      # contains the true -2.9037243770...
+print(he.e1_source)            # derived by comparison: ... +1/r12 dropped ...
+```
+
+**Validated quadrature.** On the whole space the integrand is not truncated:
+the trial is replaced by `ψ·χ_L` with the polynomial cutoff
+`χ_L(x) = Π_i (1 − (x_i/L)^{2p})²`. `χ_L` and its gradient vanish on
+`|x_i| = L`, so the cut-off trial is a legitimate trial in the operator
+domain, and its integrals over `[−L, L]ⁿ` *are* its whole-space integrals. No
+tail estimate is needed and the bound is rigorous. The cost is that it is the
+bound for a slightly different trial, which `assumptions` says (`L` is chosen
+automatically, or set it with `cutoff_radius=`).
+
+```python
+r = pool.symbol("r")
+psi = (1 + x**2) ** -1 * ak.exp(-(x**2))     # no closed form
+q = rayleigh_bound(psi, [x], x**4)
+print(q.tier)                                # validated_quadrature
+hq = rayleigh_bound(ak.exp(-r), [r], -(r**-1), coords="radial", tier="quadrature")
+print(hq.upper)                              # -0.4999999...  (E0 = -1/2)
+```
+
+**Monte Carlo** samples `|ψ|²` with Metropolis and averages the local energy
+`Hψ/ψ`. It reports a batch-means confidence interval, and every result it
+produces has `rigorous == False` and a statement beginning
+`STATISTICAL, NOT A BOUND`. Use it for high dimension, where rigorous
+integration is out of reach.
+
+### Lower bounds: Temple and Weinstein
+
+Both need the second moment `⟨H²⟩ = ‖Hψ‖²/‖ψ‖²`, computed in the same tiers,
+which requires `ψ` to be in the operator domain. That is checked: a 1-D radial
+trial with `ψ'(0) ≠ 0` has a kink, its Laplacian contains a delta function,
+and the call refuses with `E-MB-204`.
+
+- **Temple:** if `⟨H⟩ < ε₁ ≤ E₁`, the next spectral point above `E₀` in the
+  sector, then `E₀ ≥ ⟨H⟩ − (⟨H²⟩ − ⟨H⟩²)/(ε₁ − ⟨H⟩)`. Pass a proved `ε₁` as
+  `e1_lower=`. If you leave it out, alkahest derives one by **comparison**
+  where it can: `V ≥ W` implies `λ_k(H) ≥ λ_k(H_W)` by min–max. The comparison
+  operators are an exactly harmonic `V`, a radial `V ≥ k r² + c` or
+  `V ≥ c − Z/r`, and `V ≥ −Z₁/r₁ − Z₂/r₂` in Hylleraas coordinates. Otherwise
+  the call refuses with `E-MB-205`.
+- **Weinstein:** with `σ² = ⟨H²⟩ − ⟨H⟩²`, the interval `[⟨H⟩ − σ, ⟨H⟩ + σ]`
+  contains **some point of the spectrum**. It need not be `E₀`, nor an
+  eigenvalue: for hydrogen it may be a point of the continuum `[0, ∞)`. It
+  says something about `E₀` only together with a gap estimate.
+
+```python
+w = weinstein_bound(ak.exp(-pool.rational(9, 10) * r), [r], -(r**-1), coords="radial", dim=3)
+print(w.lower, w.upper)        # contains -1/2, the 1s level
+t = temple_bound(ak.exp(-(x**2)), [x], half * x**2, e1_lower=Fraction(3, 2))
+print(t.lower, t.upper)        # [0.5 - ..., 0.625]
+```
+
+### Certificates
+
+Every result carries `tier`, `rigorous`, `statement`, `assumptions` (domain,
+boundary conditions, the excited-state bound and where it came from) and a
+derivation `log`. `to_dict()` returns all of it as one record. The exact tier
+also gives `exact_lower` / `exact_upper` as `"p/q"` strings and the closed
+forms of the integrals in `moments.closed_form`.
+
+```python
+d = he.to_dict()
+print(d["tier"], d["rigorous"], len(d["assumptions"]))
+```
+
+Exact-tier results are not yet exported as Lean statements; that is future
+work for the reflective kernel.
+
+### Validation ladder
+
+Each row is computed by the code on this page. `E` is the true ground-state
+energy; the interval is `[Temple, Rayleigh]` unless marked.
+
+| System | Trial | `E` | Interval | Tier |
+|---|---|---|---|---|
+| Harmonic oscillator, 1-D | `e^{−x²/2}` (exact) | `1/2` | `[1/2, 1/2]` | exact |
+| Harmonic oscillator, 1-D | `e^{−9x²/20}` | `1/2` | `[0.49719, 0.50278]` | exact |
+| Harmonic oscillator, 1-D | `e^{−2x²/5}` | `1/2` | `[0.48687, 0.5125]` | exact |
+| Harmonic oscillator, 1-D | `e^{−2x²/5}` | `1/2` | `[0.48687, 0.51250]` | validated quadrature |
+| Hydrogen | `e^{−r}` (exact) | `−1/2` | `[−1/2, −1/2]` | exact |
+| Hydrogen | `e^{−9r/10}` | `−1/2` | `[−0.51689, −0.495]` | exact (and quadrature) |
+| Hydrogen | `e^{−4r/5}` | `−1/2` | `[−0.55211, −0.48]` | exact |
+| Helium | `e^{−2(r₁+r₂)}` | `−2.903724…` | `[−7.1667, −2.75]` | exact, `ε₁ = −5/2` derived |
+| Helium | `e^{−27/16 (r₁+r₂)}` | `−2.903724…` | `[−5.4287, −2.84765625]` | exact, `ε₁ = −5/2` derived |
+| Helium | `(1 + 3r₁₂/10) e^{−37/20 (r₁+r₂)}` | `−2.903724…` | `[−3.2809, −2.88990]` | exact, `ε₁ = −5/2` derived |
+| Hooke's atom, `ω = 1/2` | `(1 + r₁₂/2) e^{−(r₁²+r₂²)/4}` (exact) | `2` | `[2, 2]` | exact (c.m. + relative) |
+| Calogero–Moser, `N = 3`, `λ = 2` | Jastrow × `e^{−Σx²/2}` (exact) | `15/2` | `[15/2, 15/2]` | exact, `ε₁ = E₀ + ω` supplied |
+| Calogero–Moser, `N = 3`, `λ = 2` | Jastrow × `e^{−11Σx²/20}` | `15/2` | `[7.4633, 7.5341]` | exact, `ε₁ = E₀ + ω` supplied |
+| Calogero–Moser, `N = 4`, `λ = 2` | Jastrow × `e^{−Σx²/2}` (exact) | `14` | `[14, 14]` | exact, `ε₁ = E₀ + ω` supplied |
+
+The intervals tighten as the trial improves, and every one contains the true
+energy. The exact-tier rows take well under a second each (`N = 4`
+Calogero–Moser takes about 3 s); the one-dimensional quadrature rows take
+about half a second.
+
+Hooke's atom is solved by separating the centre of mass, which is an exact
+identity for that Hamiltonian: `H = H_cm + H_rel` with `H_cm` an oscillator of
+mass 2 and `H_rel = −Δ + ω²r²/4 + 1/r` of reduced mass ½. At `ω = 1/2`
+(spring constant `k = ω² = 1/4`) the exact ground state is
+`(1 + r₁₂/2) e^{−(r₁² + r₂²)/4}` with `E = 2` hartree (Kais, Herschbach &
+Levine, *J. Chem. Phys.* 91, 7791 (1989); Taut, *Phys. Rev. A* 48, 3561
+(1993)). The certificate confirms it independently: the variance of the
+trial is exactly zero. The helium reference value is Pekeris's
+`−2.903724377…` (*Phys. Rev.* 115, 1216 (1959)).
+
+### Limits
+
+- Rigorous integration in high dimension is infeasible in general. The
+  rigorous tiers cover closed-form families in any dimension, and quadrature
+  in at most three Cartesian dimensions or one radial dimension. Anything else
+  is Monte Carlo, labelled as statistical.
+- Three-dimensional quadrature works but is slow and loose. For the 3-D
+  oscillator with `e^{−2r²/5}` (`R = 1.5375`) it uses up its 4000-box budget
+  in about six minutes and certifies `E₀ ≤ 1.5742`. That bound is sound, and
+  `budget_exhausted` is set. One-dimensional and radial quadrature takes under
+  a second and is tight to about `10⁻⁷`.
+- Gaussian-type orbitals with Coulomb terms in Cartesian coordinates (the
+  Boys-function integrals) are not implemented. Radial and Hylleraas
+  coordinates cover hydrogen- and helium-like problems instead.
+- Hylleraas `⟨H²⟩` with unequal exponents (for example Eckart's open-shell
+  trial) has logarithmic terms that are not implemented, so it refuses with
+  `E-MB-200`. `⟨H⟩`, and with it the upper bound, stays exact.
+- Derived `ε₁` values come from crude comparison operators and are often far
+  below the true `E₁`, so Temple bounds can be loose. For helium the derived
+  `ε₁ = −5/2` lies far below the true `2¹S` level at `−2.146`.
+
+### Refusals
+
+| Code | Meaning |
+|---|---|
+| `E-MB-200` | exact tier requested, but an integral has no closed form in the supported families |
+| `E-MB-201` | malformed problem (coordinates, domain, mass) |
+| `E-MB-202` | a defining integral diverges (trial not normalisable or not in the form domain) |
+| `E-MB-203` | the trial violates the Dirichlet boundary condition |
+| `E-MB-204` | the trial is not in the operator domain, so `⟨H²⟩` is undefined |
+| `E-MB-205` | Temple: no `ε₁` available, or `⟨H⟩ < ε₁` fails |
+| `E-MB-206` | Monte Carlo sampling failed |
+| `E-MB-207` | `tier="auto"` found no rigorous tier |
+
 ## References
 
 * F. Calogero, *Solution of the one-dimensional N-body problems with

@@ -280,6 +280,7 @@ mod pde_second_order;
 
 // V1-3: structured exception hierarchy.
 // Base inherits from ValueError for backward compat with existing `except ValueError` tests.
+mod energy_bounds;
 mod funcfield;
 mod joint_prob;
 mod many_body;
@@ -24332,6 +24333,7 @@ fn alkahest(m: &Bound<'_, PyModule>) -> PyResult<()> {
     noncommutative::register(m)?;
     specfun::register(m)?;
     verified_ode::register(m)?;
+    energy_bounds::register(m)?;
     m.add_function(wrap_pyfunction!(py_euler_maclaurin, m)?)?;
     m.add_function(wrap_pyfunction!(py_coefficient_asymptotics, m)?)?;
     // P1 item 7 — creative telescoping / holonomic (D-finite) machinery

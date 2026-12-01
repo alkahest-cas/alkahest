@@ -2724,6 +2724,30 @@ impl TaylorModel {
         }
         Ok(acc + two * self.remainder.clone())
     }
+
+    /// Rigorous enclosure of `∫_{[-1,1]ⁿ} f(u) du` for the modelled `f`, in
+    /// any number of variables: each monomial `u^α` integrates exactly to
+    /// `Π 2/(α_i+1)` when every `α_i` is even and to `0` otherwise, and the
+    /// remainder contributes `2ⁿ · I`.
+    ///
+    /// The multivariate counterpart of [`Self::integrate_normalized_1d`];
+    /// multiply by the product of the box half-widths to undo `x = c + r ⊙ u`.
+    pub fn integrate_normalized(&self) -> Result<ArbBall> {
+        let two = ArbBall::from_f64(2.0, self.prec);
+        let mut acc = ArbBall::from_f64(0.0, self.prec);
+        for (idx, c) in &self.coeffs {
+            if idx.iter().all(|k| k % 2 == 0) {
+                let mut w = c.clone();
+                for &k in idx {
+                    let denom = ArbBall::from_f64((k + 1) as f64, self.prec);
+                    w = Self::div_ball(&(two.clone() * w), &denom)?;
+                }
+                acc = acc + w;
+            }
+        }
+        let vol = ArbBall::from_f64(2f64.powi(self.nvars as i32), self.prec);
+        Ok(acc + vol * self.remainder.clone())
+    }
 }
 
 // ---------------------------------------------------------------------------
