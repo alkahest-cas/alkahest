@@ -260,6 +260,9 @@ Calculus / ODE / transform surface:
   and ``notes`` naming the parameter branch that was *not* assumed
 - :func:`dsolve_certificate` — Lean certificate (reflective ``Alkahest.Kernel``) that a
   :func:`dsolve` solution satisfies its equation
+- :func:`lean_witness` — the witness oracle of the Lean tactic ``alkahest_check``:
+  answers the JSON query the tactic prints with the ``Witness`` to paste as
+  ``alkahest_check using …`` (also ``python -m alkahest.lean_oracle``)
 - :func:`dsolve_system` — linear constant-coefficient systems ``y' = A·y + f(t)``
   over an :class:`alkahest.ODE`, by Putzer's algorithm (defective ``A``
   included); symbolic entries are allowed and an undecided eigenvalue
@@ -1003,6 +1006,7 @@ from alkahest.experimental.numeric_pde import (
     truncation_error,
     von_neumann,
 )
+from alkahest.lean_oracle import lean_witness
 
 with contextlib.suppress(ImportError):
     from alkahest import to_lean
@@ -1431,6 +1435,8 @@ __all__ = [
     "laplacian",
     "laplacian_indexed",
     "laplacian_stencil",
+    # Lean tactic `alkahest_check`: kernel witness for a reified goal
+    "lean_witness",
     "local_laplacian",
     "many_body_diff",
     "many_body_is_zero",

@@ -11,6 +11,10 @@ the mathematical statement. The same kernel checks `dsolve` solutions
 (`alkahest.experimental.dsolve_certificate`, below) and the PDE residuals of
 `alkahest.fex.finalize` ([PDE residuals](#pde-residuals-fex-solutions)).
 
+The [`alkahest_check` tactic](./lean-tactic.md) puts the same checker behind
+a tactic for goals you write yourself in Lean, with Alkahest as an untrusted
+witness oracle.
+
 Definite integrals take the same path through `defint_sound`
 ([Definite integrals](#definite-integrals)). Not every certificate does: answers
 the kernel does not encode fall back to the `HasDerivAt` tactic emitter (or, for

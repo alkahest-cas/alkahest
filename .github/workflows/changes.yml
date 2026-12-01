@@ -188,6 +188,7 @@ jobs:
               - 'tests/lean_fex_corpus.py'
               - 'tests/lean_definite_corpus.py'
               - 'python/alkahest/_fex_lean.py'
+              - 'python/alkahest/lean_oracle.py'
               - 'alkahest-core/src/integrate/**'
               - 'alkahest-core/src/poly/resultant.rs'
               - 'alkahest-core/src/holonomic/**'

@@ -24,6 +24,7 @@ on:
       - 'tests/lean_fex_corpus.py'
       - 'tests/lean_definite_corpus.py'
       - 'python/alkahest/_fex_lean.py'
+      - 'python/alkahest/lean_oracle.py'
       - 'alkahest-core/src/integrate/**'
       - 'alkahest-core/src/poly/resultant.rs'
       - 'alkahest-core/src/holonomic/**'
@@ -174,6 +175,19 @@ jobs:
           fi
           lake build Alkahest
           lake env lean -DwarningAsError=true -DautoImplicit=false test/KernelSmoke.lean
+
+      - name: Test the alkahest_check tactic (offline, then with the Python oracle)
+        run: |
+          cd lean
+          # Offline: relation-free witnesses computed in Lean, pasted witnesses,
+          # and rejections. Online: the tactic sends each goal to
+          # `python3 -m alkahest.lean_oracle` (the venv's alkahest) and checks
+          # the witness it returns with `decide +kernel`.
+          for f in test/TacticSmoke.lean test/TacticOracle.lean; do
+            start=$(date +%s)
+            lake env lean -DwarningAsError=true -DautoImplicit=false "$f"
+            echo "ok $f ($(( $(date +%s) - start ))s)"
+          done
 
       - name: Verify proofs with Lean without admissions
         run: |
