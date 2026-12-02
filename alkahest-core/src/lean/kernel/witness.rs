@@ -331,6 +331,8 @@ fn kfn_of_ctor(name: &str) -> Option<KFn> {
     match name {
         "arsinh" => Some(KFn::Arsinh),
         "logabs" => Some(KFn::Logabs),
+        "fresnelS" => Some(KFn::FresnelS),
+        "fresnelC" => Some(KFn::FresnelC),
         _ => None,
     }
 }
@@ -450,6 +452,45 @@ mod tests {
         )
         .unwrap();
         assert!(w.missing.is_empty(), "{:?}", w.missing);
+    }
+
+    /// Every unary constructor the Lean reifier can print (`fnTable` in
+    /// `Tactic.lean`, and `logabs`) is parsed back to itself.
+    #[test]
+    fn parses_every_reified_function() {
+        for f in [
+            "exp", "log", "sin", "cos", "tan", "sqrt", "atan", "asin", "acos", "sinh", "cosh",
+            "tanh", "arsinh", "logabs", "erf", "erfc", "erfi", "Si", "Ci", "Shi", "Chi",
+            "fresnelS", "fresnelC", "Ei", "li", "dilog",
+        ] {
+            let e = parse_aexpr(&format!("(.app .{f} (.var 0))")).unwrap();
+            assert_eq!(e.data_string(), format!("(.app .{f} (.var (nat_lit 0)))"));
+        }
+    }
+
+    #[test]
+    fn special_function_goals() {
+        // erfc x + erf x = 1 is the kernel relation `erfc`.
+        let w = kernel_witness(
+            "eq",
+            &[],
+            "(.add (.app .erfc (.var 0)) (.app .erf (.var 0)))",
+            ".one",
+            &names(&["x"]),
+        )
+        .unwrap();
+        assert!(w.witness.contains(".erfc"), "{}", w.witness);
+        assert!(w.missing.is_empty(), "{:?}", w.missing);
+        // Ci' = cos x / x, only on x > 0.
+        let w = kernel_witness(
+            "deriv",
+            &[],
+            "(.app .Ci (.var 0))",
+            "(.div (.app .cos (.var 0)) (.var 0))",
+            &names(&["x"]),
+        )
+        .unwrap();
+        assert_eq!(w.missing, vec!["(0 : ℝ) < (x : ℝ)".to_string()]);
     }
 
     #[test]

@@ -59,14 +59,23 @@ instance : ToExpr Witness where
 
 /-! ### The function table -/
 
-/-- Unary real functions the reifier recognises: the Mathlib constant and the
-kernel `Fn` it denotes (`Fn.eval f` must unfold to exactly that constant).
-A new kernel function needs one entry here. -/
+/-- Unary real functions the reifier recognises: the Mathlib (or
+`Alkahest.Kernel.Special`) constant and the kernel `Fn` it denotes (`Fn.eval f`
+must unfold to exactly that constant). A new kernel function needs one entry
+here. Roots `x ^ (1/q)` (`Fn.root q`) are not a unary constant and are not
+reified: they stay opaque atoms. -/
 def fnTable : List (Name × Fn) :=
   [(``Real.exp, .exp), (``Real.log, .log), (``Real.sin, .sin), (``Real.cos, .cos),
    (``Real.tan, .tan), (``Real.sqrt, .sqrt), (``Real.arctan, .atan),
    (``Real.arcsin, .asin), (``Real.arccos, .acos), (``Real.sinh, .sinh),
-   (``Real.cosh, .cosh), (``Real.tanh, .tanh), (``Real.arsinh, .arsinh)]
+   (``Real.cosh, .cosh), (``Real.tanh, .tanh), (``Real.arsinh, .arsinh),
+   -- `Alkahest.Kernel.Special` (defined by their integrals)
+   (``Alkahest.Kernel.erf, .erf), (``Alkahest.Kernel.erfc, .erfc),
+   (``Alkahest.Kernel.erfi, .erfi), (``Alkahest.Kernel.Si, .Si),
+   (``Alkahest.Kernel.Ci, .Ci), (``Alkahest.Kernel.Shi, .Shi),
+   (``Alkahest.Kernel.Chi, .Chi), (``Alkahest.Kernel.fresnelS, .fresnelS),
+   (``Alkahest.Kernel.fresnelC, .fresnelC), (``Alkahest.Kernel.Ei, .Ei),
+   (``Alkahest.Kernel.li, .li), (``Alkahest.Kernel.dilog, .dilog)]
 
 /-- The constructor name of a function, as it appears in certificate data (`.exp`). -/
 def Fn.ctorName (f : Fn) : String :=

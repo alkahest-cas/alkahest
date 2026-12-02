@@ -33,7 +33,11 @@ example (x : ℝ) : Real.sin x ^ 2 + Real.cos x ^ 2 = 1 := by
 `^ n` (a numeral `n : ℕ`), numerals, `Real.pi`, `Real.log |·|`, and the
 functions `Real.exp`, `Real.log`, `Real.sin`, `Real.cos`, `Real.tan`,
 `Real.sqrt`, `Real.arctan`, `Real.arcsin`, `Real.arccos`, `Real.sinh`,
-`Real.cosh`, `Real.tanh` and `Real.arsinh`. In an equation, any other subterm
+`Real.cosh`, `Real.tanh` and `Real.arsinh`, and the functions the kernel
+defines itself ([Special functions](./lean-kernel.md#special-functions-and-roots)):
+`erf`, `erfc`, `erfi`, `Si`, `Ci`, `Shi`, `Chi`, `fresnelS`, `fresnelC`, `Ei`,
+`li` and `dilog`, all in the namespace `Alkahest.Kernel`. Goals about them are
+statements about exactly those definitions. In an equation, any other subterm
 (`f t`, `x ^ (1/3 : ℝ)`, `n : ℕ` cast to `ℝ`) is treated as an opaque atom, as
 `ring` does. In a derivative goal, an opaque subterm may not mention the
 variable of differentiation (the kernel has no derivative for it); it may
@@ -48,7 +52,8 @@ positive, and `b < a` gives `0 < a - b`.
 
 The differentiability conditions of `F` (denominators and `log` arguments
 nonzero, `sqrt` radicands positive, `arcsin` arguments in `(-1, 1)`, `cos ≠ 0`
-under `tan`) must follow from the hypotheses. If one does not, the tactic says
+under `tan`, and the domains of the special functions, such as `0 < x` for
+`Ci x`) must follow from the hypotheses. If one does not, the tactic says
 which one to add:
 
 ```text
@@ -70,7 +75,7 @@ example (x : ℝ) : HasDerivAt (fun y => Real.log y) x⁻¹ x := by
   and quotients). No oracle is involved, and the proof is deterministic.
 * Identities that need a kernel relation, such as `sin² + cos² = 1`,
   `u · u⁻¹ = 1` (with `u ≠ 0`), `√u² = u` (with `0 ≤ u`), `tan = sin/cos`,
-  or the addition formulas for `sin`, `cos`, `exp`, `sinh` and `cosh`, need a
+  `erfc = 1 - erf`, or the addition formulas for `sin`, `cos`, `exp`, `sinh` and `cosh`, need a
   witness with relations and cofactors. Without one, `alkahest_check` fails
   and prints the reified goal as a JSON query.
 * **`alkahest_check using w`** checks the given witness `w : Witness` and
@@ -145,8 +150,8 @@ tactic at a time. `alkahest_check` fits that loop as a calculation step:
    search tree) and for submission to a benchmark checker.
 4. A failure after that is information: the claim is false, or it needs a
    relation the kernel does not have (`log (a·b)` splitting needs the kernel's
-   `logMul`, which the oracle does not generate yet; `√(x²) = |x|`; special
-   functions). Fall back to other tactics.
+   `logMul`, which the oracle does not generate yet; `√(x²) = |x|`), or it
+   mentions a function outside the fragment above. Fall back to other tactics.
 
 Because the checker is verified, an agent cannot be misled by the oracle: the
 tactic either closes the goal with a kernel-checked proof or fails, and
@@ -156,7 +161,9 @@ tactic either closes the goal with a kernel-checked proof or fails, and
 ## Check times
 
 Measured with Lean's profiler on the two test files (`lean/test/TacticSmoke.lean`,
-`lean/test/TacticOracle.lean`) on one machine, Mathlib import excluded:
+`lean/test/TacticOracle.lean`) on one machine, Mathlib import excluded. The
+special-function goals in those files were added afterwards and are not in the
+counts:
 
 | | goals | per goal, all-in | the tactic itself |
 |---|---|---|---|
@@ -182,9 +189,18 @@ process: starting Python and importing `alkahest` once per call. Importing
   error message names.
 * The oracle generates the relations of `alkahest-core`'s certificate emitter:
   `u·u⁻¹`, `√u²`, Pythagoras for `sin/cos` and `cosh/sinh`, `tan`, `tanh`,
+  `erfc u = 1 - erf u`,
   the `sin`/`cos`/`exp` addition families on integer multiples of one
   argument, and `log (exp a)`. The kernel's other relations (`logMul`,
   `logPow`, `logInv`, `expLog`, `sqrtMul`, `sinhAdd`, `coshAdd`) can be used in
   a hand-written witness.
-* Inequalities, limits, sums and integrals over intervals are not supported:
-  the kernel decides equalities and derivatives only.
+* Rational powers are not reified. The kernel has them (`Fn.root q`, that is
+  `x ^ ((1 : ℝ) / ((q : ℕ) : ℝ))`), but the tactic reads any power with a real
+  exponent as an opaque atom in an equation and refuses it in a derivative goal
+  when it mentions the variable. `√` is in the fragment.
+* Inequalities, limits, sums and integrals over intervals are not supported.
+  The kernel does check definite integrals (`checkDefInt` and `defint_sound`,
+  see [Definite integrals](./lean-kernel.md#definite-integrals)), and
+  `integrate(f, x, a, b).certificate` uses that, but the tactic does not accept
+  a goal `∫ x in a..b, f = …`. Use the certificate, or state the derivative
+  `F' = f` and apply Mathlib's `intervalIntegral.integral_eq_sub_of_hasDerivAt`.
