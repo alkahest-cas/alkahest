@@ -17,7 +17,7 @@ estimate is a mean local energy with a one-sigma error bar, and it carries
 `status = "statistical"`. It never certifies anything: an exact solution is
 proved by `fex.finalize_many_body` (a symbolic zero test of `Hψ − Eψ` at the
 fitted `N`, or the symbolic-`N` lift), and rigorous energy bounds come from the
-validated Rayleigh-quotient module. A zero sample variance of `E_L` is strong
+[exact and validated Rayleigh-quotient bounds](./many-body.md#rigorous-energy-bounds-for-trial-wavefunctions). A zero sample variance of `E_L` is strong
 evidence that `ψ` is an eigenfunction, not a proof.
 Proofs for every particle number `N` are on the
 [many-body page](./many-body.md).
@@ -246,8 +246,8 @@ x86-64 machine (other jobs running; NumPy and the Rust evaluator, no GPU).
 (each move evaluates `v, ∇v, Δv` at the proposal). An *SR step* is one
 iteration of `vmc_optimize`: 512 walkers × 10 recorded configurations (2 moves
 apart) plus re-equilibration, local energies, `O`, the gradient and the SR
-solve. In parentheses: the same before this change, when `Evaluator.jets`
-at arbitrary points ran serially and tabulated every operator of the
+solve. In parentheses: the same with the earlier hooks, when `Evaluator.jets`
+at arbitrary points ran serially (as in 3.15) and tabulated every operator of the
 many-body leaves' table rather than the candidate's own.
 
 | System | `N` | walker moves / s | SR step |
