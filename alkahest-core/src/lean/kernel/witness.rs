@@ -490,7 +490,7 @@ mod tests {
             &names(&["x"]),
         )
         .unwrap();
-        assert_eq!(w.missing, vec!["(0 : ℝ) < (x : ℝ)".to_string()]);
+        assert_eq!(w.missing, vec!["0 < (x : ℝ)".to_string()]);
     }
 
     #[test]
