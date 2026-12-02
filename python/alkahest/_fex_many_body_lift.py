@@ -22,7 +22,7 @@ for every ``N``:
    potential is lifted from the problem's ``one_body`` / ``pair``
    functions.
 3. **The proof for every N** is
-   :func:`alkahest.experimental.verify_many_body` (workstream A's
+   :func:`alkahest.experimental.verify_many_body` (the
    symbolic-``N`` pair-sum verifier): ``exactly_verified`` only for a
    symbolic identity in ``N``.
 """
