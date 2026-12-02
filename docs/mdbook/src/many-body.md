@@ -625,7 +625,8 @@ work for the reflective kernel.
 ### Validation ladder
 
 Each row is computed by the code on this page. `E` is the true ground-state
-energy; the interval is `[Temple, Rayleigh]` unless marked.
+energy; the interval is `[Temple, Rayleigh]` unless marked. Decimals are
+rounded to nearest; `exact_lower` and `exact_upper` carry the exact bounds.
 
 | System | Trial | `E` | Interval | Tier |
 |---|---|---|---|---|
