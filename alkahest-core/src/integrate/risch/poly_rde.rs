@@ -18,6 +18,7 @@
 use rug::Rational;
 
 use super::number_field::{KPoly, NumberField};
+use super::rational_rde::{k_step_failed, KRdeOutcome};
 
 /// A polynomial over ℚ, stored as coefficient vector in ascending degree order.
 /// `poly[i]` is the coefficient of `x^i`.  The zero polynomial is represented
@@ -264,20 +265,44 @@ pub fn solve_poly_rde(k: i64, deta: &[Rational], h: &[Rational]) -> Option<QPoly
 /// `deta` and `h` are `K`-polynomials in `x` (ascending degree).  Returns the
 /// unique `K`-polynomial solution, or `None` when none exists (which certifies a
 /// non-elementary integral over `K`, just as in the ℚ case).
+///
+/// # `None` is not a proof
+///
+/// `None` also covers a non-invertible leading coefficient (a reducible
+/// modulus) and a budget trip.  A certificate must use
+/// `solve_poly_rde_k_outcome` (crate-private).
 pub fn solve_poly_rde_k(field: &NumberField, k: i64, deta: &KPoly, h: &KPoly) -> Option<KPoly> {
+    solve_poly_rde_k_outcome(field, k, deta, h).solution()
+}
+
+/// [`solve_poly_rde_k`] with the outcome kept apart: see
+/// [`super::rational_rde::KRdeOutcome`].
+///
+/// `NoSolution` is returned for a negative degree bound and for a failed final
+/// substitution: the downward sweep determines the only candidate of the only
+/// possible degree, so the leftover equations (degrees `< deg Dη`) failing is
+/// an inconsistency, exactly as in [`solve_poly_rde`].  Both conclusions hold
+/// only over a field; a non-invertible `k·lc(Dη)` (a reducible modulus) or a
+/// budget trip is a decline.
+pub(crate) fn solve_poly_rde_k_outcome(
+    field: &NumberField,
+    k: i64,
+    deta: &KPoly,
+    h: &KPoly,
+) -> KRdeOutcome<KPoly> {
     let deta = NumberField::kpoly_trim(deta.clone());
     let h = NumberField::kpoly_trim(h.clone());
 
     // h = 0 → y = 0.
     if h.is_empty() {
-        return Some(Vec::new());
+        return KRdeOutcome::Solved(Vec::new());
     }
 
     let deg_deta = NumberField::kdeg(&deta);
 
     // Dη = 0: equation is y' = h; solution is ∫ h dx.
     if deg_deta < 0 {
-        return Some(field.kpoly_integrate(&h));
+        return KRdeOutcome::Solved(field.kpoly_integrate(&h));
     }
 
     assert!(k != 0, "solve_poly_rde_k called with k=0: caller bug");
@@ -285,13 +310,15 @@ pub fn solve_poly_rde_k(field: &NumberField, k: i64, deta: &KPoly, h: &KPoly) ->
     let deg_h = NumberField::kdeg(&h);
     let m_signed = deg_h - deg_deta;
     if m_signed < 0 {
-        return None; // degree equation has no solution
+        return KRdeOutcome::NoSolution; // degree equation has no solution
     }
     let m = m_signed as usize;
 
     let kk = field.from_int(k);
     let lc = deta[deg_deta as usize].clone(); // leading coeff of Dη
-    let divisor_inv = field.inv(&field.mul(&kk, &lc))?;
+    let Some(divisor_inv) = field.inv(&field.mul(&kk, &lc)) else {
+        return k_step_failed();
+    };
 
     let mut y: KPoly = vec![NumberField::k_zero(); m + 1];
     for j in (0..=m).rev() {
@@ -333,9 +360,9 @@ pub fn solve_poly_rde_k(field: &NumberField, k: i64, deta: &KPoly, h: &KPoly) ->
     let kdeta_y = field.kpoly_scale(&field.kpoly_mul(&deta, &y), &kk);
     let lhs = field.kpoly_add(&yp, &kdeta_y);
     if kpoly_eq(&lhs, &h) {
-        Some(y)
+        KRdeOutcome::Solved(y)
     } else {
-        None
+        KRdeOutcome::NoSolution
     }
 }
 

@@ -428,56 +428,25 @@ fn contains_subexpr(expr: ExprId, target: ExprId, pool: &ExprPool) -> bool {
 // Numeric soundness gate
 // ---------------------------------------------------------------------------
 
+/// Numeric soundness gate: the shared two-sided screen
+/// ([`crate::integrate::gate::sampled_antiderivative_check`]), with this
+/// route's own sample points added to the engine grid.
 fn verify_derivative(f: ExprId, integrand: ExprId, var: ExprId, pool: &ExprPool) -> bool {
-    let Ok(df) = crate::diff::diff(f, var, pool) else {
-        return false;
-    };
-    let ds = simplify(df.value, pool).value;
-    let mut checked = 0;
-    for &xv in &[0.35_f64, 0.7, 1.3, 2.1] {
-        let (Some(lhs), Some(rhs)) = (eval(ds, var, xv, pool), eval(integrand, var, xv, pool))
-        else {
-            continue;
-        };
-        if !lhs.is_finite() || !rhs.is_finite() {
-            continue;
-        }
-        if (lhs - rhs).abs() > 1e-6 * (1.0 + rhs.abs()) {
-            return false;
-        }
-        checked += 1;
-    }
-    checked >= 2
+    crate::integrate::gate::sampled_antiderivative_check(
+        f,
+        integrand,
+        var,
+        pool,
+        &[0.35, 0.7, 1.3, 2.1],
+        2,
+    )
 }
 
+/// `f64` value of `expr` at `x = xv`, through the registry-backed evaluator
+/// the integration gates share ([`crate::integrate::gate::eval_at`]).
+#[cfg(test)]
 fn eval(expr: ExprId, x: ExprId, xv: f64, pool: &ExprPool) -> Option<f64> {
-    if expr == x {
-        return Some(xv);
-    }
-    match pool.get(expr) {
-        ExprData::Integer(n) => Some(n.0.to_f64()),
-        ExprData::Rational(r) => Some(r.0.to_f64()),
-        ExprData::Add(args) => args
-            .iter()
-            .try_fold(0.0, |s, &a| Some(s + eval(a, x, xv, pool)?)),
-        ExprData::Mul(args) => args
-            .iter()
-            .try_fold(1.0, |s, &a| Some(s * eval(a, x, xv, pool)?)),
-        ExprData::Pow { base, exp } => Some(eval(base, x, xv, pool)?.powf(eval(exp, x, xv, pool)?)),
-        ExprData::Func { ref name, ref args } if args.len() == 1 => {
-            let a = eval(args[0], x, xv, pool)?;
-            match name.as_str() {
-                "exp" => Some(a.exp()),
-                "log" => Some(a.ln()),
-                "sqrt" => Some(a.sqrt()),
-                "cbrt" => Some(a.cbrt()),
-                "abs" => Some(a.abs()),
-                "sign" => Some(a.signum()),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+    crate::integrate::gate::eval_at(expr, x, xv, pool)
 }
 
 #[cfg(test)]
@@ -654,5 +623,63 @@ mod tests {
         let inner = pool.add(vec![log_x, x]);
         let integrand = pool.func("cbrt", vec![inner]);
         assert!(try_integrate_radical_over_exp_subst(integrand, x, &pool).is_none());
+    }
+}
+
+/// Review §1.9: this route's numeric screen is the shared two-sided one.
+#[cfg(test)]
+mod gate_regression {
+    use super::*;
+    use crate::kernel::Domain;
+
+    /// `(F, f)` pairs every numeric screen must refute.
+    ///
+    /// * `F = x²/2 + √(−x²−1)`: `F′` is NaN at every real `x` while `f = x` is
+    ///   finite.  `(NaN − f).abs() > tol` is false, so the tower route's copy
+    ///   passed it.
+    /// * `F = log(x + √(x²))` for `f = 1/x`: right for `x > 0`, `log 0` for
+    ///   `x < 0` (Charlwood #35).  Every positive-only grid passed it.
+    fn refuted_pairs(pool: &ExprPool, x: ExprId) -> Vec<(ExprId, ExprId)> {
+        let x2 = pool.pow(x, pool.integer(2_i32));
+        let nan_everywhere = pool.add(vec![
+            pool.mul(vec![pool.rational(1, 2), x2]),
+            pool.func(
+                "sqrt",
+                vec![pool.add(vec![
+                    pool.mul(vec![pool.integer(-1_i32), x2]),
+                    pool.integer(-1_i32),
+                ])],
+            ),
+        ]);
+        let hole = pool.func("log", vec![pool.add(vec![x, pool.func("sqrt", vec![x2])])]);
+        vec![
+            (nan_everywhere, x),
+            (hole, pool.pow(x, pool.integer(-1_i32))),
+        ]
+    }
+
+    /// A correct pair the screens must keep accepting.
+    fn accepted_pair(pool: &ExprPool, x: ExprId) -> (ExprId, ExprId) {
+        let x3 = pool.pow(x, pool.integer(3_i32));
+        (
+            pool.mul(vec![pool.rational(1, 3), x3]),
+            pool.pow(x, pool.integer(2_i32)),
+        )
+    }
+
+    #[test]
+    fn numeric_screen_refutes_nan_and_domain_holes() {
+        let pool = ExprPool::new();
+        let x = pool.symbol("x", Domain::Real);
+        for (big_f, f) in refuted_pairs(&pool, x) {
+            assert!(
+                !verify_derivative(big_f, f, x, &pool),
+                "accepted F = {} for f = {}",
+                pool.display(big_f),
+                pool.display(f)
+            );
+        }
+        let (big_f, f) = accepted_pair(&pool, x);
+        assert!(verify_derivative(big_f, f, x, &pool));
     }
 }

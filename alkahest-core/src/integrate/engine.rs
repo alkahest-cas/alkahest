@@ -6788,10 +6788,18 @@ pub(super) fn classify_sample(
     // is a property of the *expression*, not of this point, so it cannot be
     // evidence against the candidate. It makes the whole numeric channel
     // useless, and the caller's quorum requirement is what declines then.
-    let (Some(dv), Some(fv)) = (
+    classify_values(
         crate::jit::eval_interp(d, env, pool),
         crate::jit::eval_interp(integrand, env, pool),
-    ) else {
+    )
+}
+
+/// The rule of [`classify_sample`] applied to already-evaluated values
+/// (`dv = F′(x)`, `fv = f(x)`), shared with the routes' internal gates through
+/// [`super::gate::sampled_antiderivative_check`] so that the two cannot drift
+/// apart again.
+pub(super) fn classify_values(dv: Option<f64>, fv: Option<f64>) -> SampleVerdict {
+    let (Some(dv), Some(fv)) = (dv, fv) else {
         return SampleVerdict::NoInformation;
     };
     if !fv.is_finite() {

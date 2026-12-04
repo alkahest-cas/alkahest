@@ -186,7 +186,7 @@ fn integrate_log_poly(
     // non-elementary (Bronstein 2005, §5.10 / Tutorial §3.5: "either proving that
     // (18) has no solution, in which case f has no elementary integral").  The
     // headline case is ∫ 1/(x+√2)·log(x) dx (dilogarithm pole at x = −√2).
-    if certify_klog_top_obstruction(coeffs, h, var, pool) {
+    if certify_klog_top_obstruction(coeffs, h, var, pool)? {
         return Err(IntegrationError::NonElementary(format!(
             "∫ Σ c_k·log({})^k dx: the top coefficient has a K-irrational pole \
              whose residue is not a constant multiple of the tower generator's \
@@ -727,20 +727,21 @@ fn try_integrate_k_rational_with_logs(
 ///   `ℚ(x)` coefficient is not detected as an extension, and its log obstruction
 ///   is the ordinary rational `Li`/`Ei` case already handled elsewhere.
 ///
-/// Returns `true` ⟺ eq (18) is provably unsolvable for the top coefficient
-/// **and** the integrand is a genuine K(x)-polynomial in `t = log(h)`.
+/// Returns `Ok(true)` ⟺ eq (18) is provably unsolvable for the top coefficient
+/// **and** the integrand is a genuine K(x)-polynomial in `t = log(h)`; a budget
+/// trip inside the solve is returned as the error.
 fn certify_klog_top_obstruction(
     coeffs: &[ExprId],
     h: ExprId,
     var: ExprId,
     pool: &ExprPool,
-) -> bool {
-    use super::rational_rde::solve_primitive_top_rde_k;
+) -> Result<bool, IntegrationError> {
+    use super::rational_rde::{solve_primitive_top_rde_k_outcome, KRdeOutcome};
 
     // Locate the genuine top degree n and its coefficient c_n.
     let n = find_top_degree(coeffs, pool);
     if n == 0 {
-        return false; // degree-0: ordinary base-field integration, not eq (18).
+        return Ok(false); // degree-0: ordinary base-field integration, not eq (18).
     }
     let c_n = simplify(coeffs[n], pool).value;
     // Strip any algebraic constant factor (e.g. √2·…); the residue structure is
@@ -749,11 +750,11 @@ fn certify_klog_top_obstruction(
 
     // Parse c_n_rest as a rational function over a detected algebraic extension K.
     let Some(ext) = detect_algebraic_extension(c_n_rest, pool) else {
-        return false; // not an algebraic-extension coefficient → not our case.
+        return Ok(false); // not an algebraic-extension coefficient → not our case.
     };
     let (field, gens) = build_field_and_gens(&ext);
     let Some((c_num, c_den)) = expr_to_krational_general(c_n_rest, var, &gens, &field, pool) else {
-        return false; // c_n carries a transcendental / foreign term → decline.
+        return Ok(false); // c_n carries a transcendental / foreign term → decline.
     };
 
     // GATE: every *lower* coefficient must also be genuinely K-rational over the
@@ -769,17 +770,17 @@ fn certify_klog_top_obstruction(
         }
         let (_k_alg_k, ck_rest) = split_const_factor(ck, var, pool);
         if expr_to_krational_general(ck_rest, var, &gens, &field, pool).is_none() {
-            return false; // c_k ∉ K(x): structure invalid → decline.
+            return Ok(false); // c_k ∉ K(x): structure invalid → decline.
         }
     }
 
     // Build h'/h as a K-rational function (h ∈ K(x)).
     let h_prime = match crate::diff::diff(h, var, pool) {
         Ok(d) => simplify(d.value, pool).value,
-        Err(_) => return false,
+        Err(_) => return Ok(false),
     };
     if is_zero(h_prime, pool) {
-        return false; // h' = 0 → no drift; not the entangled case.
+        return Ok(false); // h' = 0 → no drift; not the entangled case.
     }
     // h'/h symbolically, then parse numerator/denominator over K.
     let hph = simplify(
@@ -788,11 +789,17 @@ fn certify_klog_top_obstruction(
     )
     .value;
     let Some((gd_num, gd_den)) = expr_to_krational_general(hph, var, &gens, &field, pool) else {
-        return false; // h'/h not K-rational (shouldn't happen for h ∈ K(x)).
+        return Ok(false); // h'/h not K-rational (shouldn't happen for h ∈ K(x)).
     };
 
-    // eq (18): solvable ⇒ Some(..); provably unsolvable ⇒ None ⇒ certify.
-    solve_primitive_top_rde_k(&field, &c_num, &c_den, &gd_num, &gd_den, n as i64).is_none()
+    // eq (18): only a *proved* unsolvable system certifies.  A decline (a
+    // non-invertible coefficient, a failed substitution check) says nothing,
+    // and a budget trip is propagated rather than read as either.
+    match solve_primitive_top_rde_k_outcome(&field, &c_num, &c_den, &gd_num, &gd_den, n as i64) {
+        KRdeOutcome::NoSolution => Ok(true),
+        KRdeOutcome::Solved(_) | KRdeOutcome::Declined(_) => Ok(false),
+        KRdeOutcome::Stopped(e) => Err(e.into()),
+    }
 }
 
 // ---------------------------------------------------------------------------
