@@ -143,7 +143,7 @@ Acausal modeling
 
 .. function:: resistor(name: str, resistance: Expr) -> dict
 
-   Create a resistor component (``v - R*i = 0``). Returns a dict with keys
+   Create a resistor component (``v - R*i = 0``, ``p.i + n.i = 0``). Returns a dict with keys
    ``"name"``, ``"n_equations"``, ``"n_ports"``, and ``"component"`` (a
    :class:`Component`).
 
@@ -156,6 +156,19 @@ Acausal modeling
 
    Create an ideal voltage source component (``v_p - v_n = V``). Same return
    shape as :func:`resistor`.
+
+.. function:: ground(name: str, pool: ExprPool) -> dict
+
+   Create a ground (reference) component: one port ``"{name}.p"`` with
+   potential ``0`` and an unconstrained flow. Connect it to one node of a
+   circuit; without a reference the potentials are fixed only up to a common
+   constant and the flattened DAE is singular. Same return shape as
+   :func:`resistor`.
+
+Every two-terminal component also carries ``p.i + n.i = 0``. When an
+:class:`AcausalSystem` is flattened, connected ports form nodes: a node of
+``k`` ports gets ``k - 1`` potential equalities and one Kirchhoff flow sum,
+and a port connected to nothing gets ``flow = 0``.
 
 Hybrid systems
 --------------

@@ -15,6 +15,7 @@ use alkahest_core::{
     factor_univariate_mod_p_with_unit as core_factor_univariate_mod_p_with_unit,
     // V2-3 — Sparse interpolation and sparse modular GCD
     gcd_sparse_modular as core_gcd_sparse_modular,
+    ground as core_ground,
     guess_integer_relation as core_guess_integer_relation,
     // Phase 24 — Horner form
     horner as core_horner,
@@ -13194,17 +13195,18 @@ impl PyComponent {
 ///     src = alkahest.voltage_source("V1", p.symbol("Vs"))
 ///     res = alkahest.resistor("R1", p.symbol("R"))
 ///     cap = alkahest.capacitor("C1", p.symbol("C"))
+///     gnd = alkahest.ground("G", p)
 ///
 ///     sys = alkahest.AcausalSystem(p)
-///     sys.add_component(src["component"])
-///     sys.add_component(res["component"])
-///     sys.add_component(cap["component"])
+///     for c in (src, res, cap, gnd):
+///         sys.add_component(c["component"])
 ///
 ///     sys.connect(src["component"].port("V1.p"), res["component"].port("R1.p"))
 ///     sys.connect(res["component"].port("R1.n"), cap["component"].port("C1.p"))
 ///     sys.connect(cap["component"].port("C1.n"), src["component"].port("V1.n"))
+///     sys.connect(src["component"].port("V1.n"), gnd["component"].port("G.p"))
 ///
-///     dae = sys.flatten(t)
+///     dae = sys.flatten(t)   # 15 equations in 15 unknowns
 #[pyclass(name = "AcausalSystem")]
 struct PyAcausalSystem {
     inner: AcausalSystem,
@@ -13230,15 +13232,18 @@ impl PyAcausalSystem {
         Ok(())
     }
 
-    /// Connect two ports: equates their potentials and balances their flows
-    /// (`a.potential == b.potential`, `a.flow + b.flow == 0`).
+    /// Connect two ports, putting them in the same node.  Connections are
+    /// transitive: every node of `k` ports gets `k - 1` potential equalities
+    /// and one Kirchhoff flow sum `Σ flow == 0` when flattened.
     fn connect(&mut self, port_a: PyRef<PyPort>, port_b: PyRef<PyPort>) -> PyResult<()> {
         same_pool!("AcausalSystem.connect"; self.pool, port_a, port_b);
         self.inner.connect(&port_a.inner, &port_b.inner);
         Ok(())
     }
 
-    /// Flatten all component and connection equations into a :class:`DAE`.
+    /// Flatten all component and node equations into a :class:`DAE`.
+    ///
+    /// A port of a component that is connected to nothing gets `flow == 0`.
     fn flatten(&self, py: Python<'_>, time_var: PyRef<PyExpr>) -> PyResult<PyDAE> {
         same_pool!("AcausalSystem.flatten"; self.pool, time_var);
         let pool = self.pool.borrow(py);
@@ -13316,6 +13321,21 @@ fn py_voltage_source(py: Python<'_>, name: &str, voltage: PyRef<PyExpr>) -> PyRe
     let comp = core_voltage_source(name, voltage.id, &pool.inner);
     drop(pool);
     component_to_pydict(py, comp, pool_py)
+}
+
+/// `alkahest.ground(name, pool)` — create a ground (reference) component:
+/// one port `"{name}.p"` with potential `0` and an unconstrained flow.
+///
+/// Connect it to one node of a circuit: the potentials are otherwise fixed
+/// only up to a common constant, and the flattened DAE is singular.
+///
+/// Returns a dict `{"name", "n_equations", "n_ports", "component"}` like
+/// :func:`resistor`.
+#[pyfunction]
+#[pyo3(name = "ground")]
+fn py_ground(py: Python<'_>, name: &str, pool: Py<PyExprPool>) -> PyResult<Py<PyAny>> {
+    let comp = core_ground(name, &pool.borrow(py).inner);
+    component_to_pydict(py, comp, pool)
 }
 
 // ---------------------------------------------------------------------------
@@ -24501,6 +24521,7 @@ fn alkahest(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_resistor, m)?)?;
     m.add_function(wrap_pyfunction!(py_capacitor, m)?)?;
     m.add_function(wrap_pyfunction!(py_voltage_source, m)?)?;
+    m.add_function(wrap_pyfunction!(py_ground, m)?)?;
     // Phase 19
     m.add_class::<PySensitivitySystem>()?;
     m.add_function(wrap_pyfunction!(py_sensitivity_system, m)?)?;

@@ -226,6 +226,26 @@ class TestRK45:
         y1 = traj.y_final()[0]
         assert abs(y1 - math.e) < 1e-5
 
+    def test_pole_raises_step_size_too_small(self):
+        """y' = 1/(1 - t) blows up at t = 1: E-ODE-021, not a step across it."""
+        p = A.ExprPool()
+        t = p.symbol("t")
+        y = p.symbol("y")
+        ode = A.ODE([y], [(p.integer(1) - t) ** -1], t)
+        with pytest.raises(A.OdeError, match="E-ODE-021"):
+            ex.ode_integrate_rk45(ode, [0.0], 0.0, 2.0)
+
+    def test_sign_of_zero_and_pi(self):
+        p = A.ExprPool()
+        t = p.symbol("t")
+        y = p.symbol("y")
+        # y' = sign(y), y(0) = 0 stays at 0.
+        traj = ex.ode_integrate_rk45(A.ODE([y], [A.sign(y)], t), [0.0], 0.0, 1.0)
+        assert traj.y_final()[0] == 0.0
+        # y' = pi evaluates.
+        traj = ex.ode_integrate_rk45(A.ODE([y], [p.pi()], t), [0.0], 0.0, 1.0)
+        assert abs(traj.y_final()[0] - math.pi) < 1e-9
+
 
 # ---------------------------------------------------------------------------
 # Cross-check: numeric integrator vs dsolve closed form

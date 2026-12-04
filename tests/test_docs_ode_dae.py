@@ -19,6 +19,7 @@ from alkahest import (
     HybridODE,
     adjoint_system,
     capacitor,
+    ground,
     lower_to_first_order,
     pantelides,
     resistor,
@@ -206,8 +207,13 @@ def test_acausal_snippet():
     circuit.connect(res.port("R1.n"), cap.port("C1.p"))
     circuit.connect(cap.port("C1.n"), src.port("V1.n"))
 
+    gnd = ground("G", pool)["component"]
+    circuit.add_component(gnd)
+    circuit.connect(src.port("V1.n"), gnd.port("G.p"))
+
     dae = circuit.flatten(t)
-    assert dae.n_equations == 10
+    assert dae.n_equations == 15
+    assert dae.n_variables == 15
 
 
 def test_laplace_snippet():

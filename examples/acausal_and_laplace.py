@@ -58,10 +58,15 @@ def part1_acausal_rc_circuit() -> None:
     sys.connect(res_comp.port("R1.n"), cap_comp.port("C1.p"))
     sys.connect(cap_comp.port("C1.n"), src_comp.port("V1.n"))
 
+    # Tie the return node to a ground reference: without one the potentials
+    # are fixed only up to a common constant and the DAE is singular.
+    gnd_comp = ak.ground("G", pool)["component"]
+    sys.add_component(gnd_comp)
+    sys.connect(src_comp.port("V1.n"), gnd_comp.port("G.p"))
+
     dae = sys.flatten(t)
 
-    print(f"\nFlattened DAE: {dae.n_equations} equations, "
-          f"{dae.n_variables} variables")
+    print(f"\nFlattened DAE: {dae.n_equations} equations, {dae.n_variables} variables")
     print(dae)
 
 

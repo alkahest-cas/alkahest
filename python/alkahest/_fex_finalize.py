@@ -1026,7 +1026,10 @@ def _verify_residuals(pool: Any, pde: list[Any], bc: list[Any], ic: list[Any]) -
                     "zero would be a proof, nonzero is not a refutation"
                 ]
         st = [c["status"] for key in ("pde", "bc", "ic") for c in v[key]]
-        if all(x == "proved_zero" for x in st):
+        if not st:
+            # Nothing was checked: nothing is verified.
+            status = "unverified"
+        elif all(x == "proved_zero" for x in st):
             status = "exactly_verified"
         elif any(x == "proved_nonzero" for x in st):
             status = "refuted"

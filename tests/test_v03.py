@@ -27,6 +27,7 @@ from alkahest.alkahest import (
     diff,
     exp,
     grad,
+    ground,
     jacobian,
     lower_to_first_order,
     pantelides,
@@ -355,7 +356,8 @@ class TestAcausal:
     def test_resistor_returns_dict(self):
         R = self.pool.symbol("R")
         comp = resistor("R1", R)
-        assert comp["n_equations"] == 1
+        # Ohm's law and flow conservation p.i + n.i = 0.
+        assert comp["n_equations"] == 2
         assert comp["n_ports"] == 2
         assert comp["name"] == "R1"
 
@@ -370,7 +372,7 @@ class TestAcausal:
         comp = resistor("R1", R)["component"]
         assert isinstance(comp, Component)
         assert comp.name == "R1"
-        assert comp.n_equations == 1
+        assert comp.n_equations == 2
         assert comp.n_ports == 2
         port = comp.port("R1.p")
         assert port is not None
@@ -383,9 +385,9 @@ class TestAcausal:
         Vs = self.pool.symbol("Vs")
         cap = capacitor("C1", C)
         src = voltage_source("V1", Vs)
-        assert cap["n_equations"] == 2
+        assert cap["n_equations"] == 3
         assert cap["n_ports"] == 2
-        assert src["n_equations"] == 1
+        assert src["n_equations"] == 2
         assert src["n_ports"] == 2
 
     def test_acausal_rc_circuit_add_component_and_connect(self):
@@ -407,9 +409,55 @@ class TestAcausal:
         sys.connect(cap.port("C1.n"), src.port("V1.n"))
 
         dae = sys.flatten(self.t)
-        # 1 (source) + 1 (resistor) + 2 (capacitor) + 2*3 (connections) = 10
-        assert dae.n_equations == 10
-        assert dae.n_variables > 0
+        # 2 (source) + 2 (resistor) + 3 (capacitor) + 3 two-port nodes x 2
+        # (one potential equality, one current law) = 13, in 12 port
+        # unknowns and the capacitor voltage.
+        assert dae.n_equations == 13
+        assert dae.n_variables == 13
+
+    def test_acausal_grounded_rc_is_index_reducible(self):
+        R = self.pool.symbol("R")
+        C = self.pool.symbol("C")
+        Vs = self.pool.symbol("Vs")
+        src = voltage_source("V1", Vs)["component"]
+        res = resistor("R1", R)["component"]
+        cap = capacitor("C1", C)["component"]
+        gnd = ground("G", self.pool)
+        assert gnd["n_equations"] == 1
+        assert gnd["n_ports"] == 1
+        gnd = gnd["component"]
+        sys = AcausalSystem(self.pool)
+        for c in (src, res, cap, gnd):
+            sys.add_component(c)
+        sys.connect(src.port("V1.p"), res.port("R1.p"))
+        sys.connect(res.port("R1.n"), cap.port("C1.p"))
+        sys.connect(cap.port("C1.n"), src.port("V1.n"))
+        sys.connect(src.port("V1.n"), gnd.port("G.p"))
+        dae = sys.flatten(self.t)
+        # 8 component equations + 2 + 2 + (2 + 1) for the nodes
+        # {V1.p, R1.p}, {R1.n, C1.p}, {C1.n, V1.n, G.p}.
+        assert dae.n_equations == 15
+        assert dae.n_variables == 15
+        pantelides(dae)  # square and index-reducible
+
+    def test_acausal_three_port_node_current_law(self):
+        # One node of three ports gets one current law i_a + i_b + i_c = 0,
+        # not the pairwise i_a + i_b = 0, i_b + i_c = 0 (which force
+        # i_a = i_c = -i_b).
+        R = self.pool.symbol("R")
+        r1 = resistor("R1", R)["component"]
+        r2 = resistor("R2", R)["component"]
+        r3 = resistor("R3", R)["component"]
+        sys = AcausalSystem(self.pool)
+        for c in (r1, r2, r3):
+            sys.add_component(c)
+        a, b, c = r1.port("R1.n"), r2.port("R2.p"), r3.port("R3.p")
+        sys.connect(a, b)
+        sys.connect(b, c)
+        flows = [str(p.flow) for p in (a, b, c)]
+        hits = [sum(f in str(e) for f in flows) for e in sys.flatten(self.t).equations()]
+        assert hits.count(3) == 1
+        assert 2 not in hits
 
 
 # ─────────────────────────────────────────────────────────────────────────────

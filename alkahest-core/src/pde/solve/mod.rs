@@ -825,12 +825,10 @@ fn verify_implicit(
             evidence: Vec::new(),
         });
     }
-    let status = if checks.iter().all(|c| c.status == ZeroStatus::ProvedZero) {
-        VerificationStatus::ExactlyVerified
-    } else if checks.iter().any(|c| c.status == ZeroStatus::ProvedNonzero) {
-        VerificationStatus::Refuted
-    } else {
-        VerificationStatus::Unverified
+    // No `NumericallyChecked` here: a probable zero stays unverified.
+    let status = match VerificationStatus::from_checks(checks.iter().map(|c| c.status)) {
+        VerificationStatus::NumericallyChecked => VerificationStatus::Unverified,
+        s => s,
     };
     let _ = kind;
     let mut arbitrary: Vec<String> = Vec::new();

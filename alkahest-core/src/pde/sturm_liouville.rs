@@ -1184,18 +1184,7 @@ fn status_of(z: ZeroStatus) -> VerificationStatus {
 }
 
 fn combine(statuses: &[ZeroStatus]) -> VerificationStatus {
-    if statuses.iter().all(|s| *s == ZeroStatus::ProvedZero) {
-        VerificationStatus::ExactlyVerified
-    } else if statuses.contains(&ZeroStatus::ProvedNonzero) {
-        VerificationStatus::Refuted
-    } else if statuses
-        .iter()
-        .all(|s| matches!(s, ZeroStatus::ProvedZero | ZeroStatus::ProbablyZero))
-    {
-        VerificationStatus::NumericallyChecked
-    } else {
-        VerificationStatus::Unverified
-    }
+    VerificationStatus::from_checks(statuses.iter().copied())
 }
 
 /// Zero status of an exact residual: `simplify` first, then `zero_test`.

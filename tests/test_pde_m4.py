@@ -292,6 +292,35 @@ def test_errors():
     )
     with pytest.raises(Exception, match="E-PDE-203"):
         akx.separation_solve(pde)
+    # Wave with only the initial velocity: refused, u(x, 0) not assumed zero.
+    with pytest.raises(Exception, match="E-PDE-203"):
+        akx.separation_solve(
+            akx.PDE(akx.D(u, t, 2) - akx.D(u, x, 2), u)
+            .on(akx.Interval(x, 0, 1) * akx.HalfLine(t, 0))
+            .bc(ak.subs(u, {x: p.integer(0)}), 0)
+            .bc(ak.subs(u, {x: p.integer(1)}), 0)
+            .ic(ak.subs(akx.D(u, t), {t: p.integer(0)}), x * (1 - x))
+        )
+    # Heat equation given u_t(x, 0) only: refused (it used to be truncated
+    # away, giving u = 0 "exactly verified").
+    with pytest.raises(Exception, match="E-PDE-202"):
+        akx.separation_solve(
+            akx.PDE(akx.D(u, t) - akx.D(u, x, 2), u)
+            .on(akx.Interval(x, 0, 1) * akx.HalfLine(t, 0))
+            .bc(ak.subs(u, {x: p.integer(0)}), 0)
+            .bc(ak.subs(u, {x: p.integer(1)}), 0)
+            .ic(ak.subs(akx.D(u, t), {t: p.integer(0)}), x * (1 - x))
+        )
+    # Two conditions on u(x, 0): refused, not "last wins".
+    with pytest.raises(Exception, match="E-PDE-203"):
+        akx.separation_solve(
+            akx.PDE(akx.D(u, t) - akx.D(u, x, 2), u)
+            .on(akx.Interval(x, 0, 1) * akx.HalfLine(t, 0))
+            .bc(ak.subs(u, {x: p.integer(0)}), 0)
+            .bc(ak.subs(u, {x: p.integer(1)}), 0)
+            .ic(ak.subs(u, {t: p.integer(0)}), x * (1 - x))
+            .ic(ak.subs(u, {t: p.integer(0)}), 2 * x * (1 - x))
+        )
     # Neumann problem whose flux does not balance.
     y = p.symbol("y")
     v = akx.Function("u")(x, y)

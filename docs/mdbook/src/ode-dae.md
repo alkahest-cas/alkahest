@@ -178,7 +178,7 @@ adj.rhs()                        # [(k * lambda_y)]
 Acausal component modeling lets you describe physical systems by their component equations without manually choosing which direction information flows:
 
 ```python
-from alkahest import AcausalSystem, ExprPool, capacitor, resistor, voltage_source
+from alkahest import AcausalSystem, ExprPool, capacitor, ground, resistor, voltage_source
 
 pool = ExprPool()
 t = pool.symbol("t")
@@ -198,12 +198,19 @@ circuit.connect(src.port("V1.p"), res.port("R1.p"))
 circuit.connect(res.port("R1.n"), cap.port("C1.p"))
 circuit.connect(cap.port("C1.n"), src.port("V1.n"))
 
+# Reference node: fixes the potentials, which are otherwise determined only
+# up to a common constant.
+gnd = ground("G", pool)["component"]
+circuit.add_component(gnd)
+circuit.connect(src.port("V1.n"), gnd.port("G.p"))
+
 # Flatten into a DAE
 dae = circuit.flatten(t)
-dae.n_equations   # 10
+dae.n_equations   # 15
+dae.n_variables   # 15
 ```
 
-Built-in components (`resistor`, `capacitor`, `voltage_source`, and others registered via the component API) generate their constitutive equations automatically. `AcausalSystem.flatten` assembles them, plus the Kirchhoff-style connection equations, into a `DAE` that Pantelides can reduce. See `examples/acausal_and_laplace.py` for a runnable end-to-end example.
+Built-in components (`resistor`, `capacitor`, `voltage_source`, `ground`, and others registered via the component API) generate their constitutive equations automatically; each two-terminal component also conserves its flow (`p.i + n.i = 0`). `AcausalSystem.flatten` assembles them, plus the node equations, into a `DAE` that Pantelides can reduce. Connected ports form nodes: a node of `k` ports gets `k - 1` potential equalities and one Kirchhoff flow sum, and a port connected to nothing gets `flow = 0`. See `examples/acausal_and_laplace.py` for a runnable end-to-end example.
 
 ## Laplace transform
 

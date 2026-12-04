@@ -24,7 +24,7 @@
 //! Both functions return [`OdeTrajectory`]: a vector of time points and a
 //! matching matrix of state values (row = time step, column = component).
 
-use crate::kernel::{ExprData, ExprId, ExprPool};
+use crate::kernel::{ExprId, ExprPool};
 use crate::ode::ODE;
 use std::collections::HashMap;
 use std::fmt;
@@ -217,75 +217,13 @@ impl Default for Rk45Options {
 // Expression evaluator (symbol→f64 environment)
 // ---------------------------------------------------------------------------
 
-/// Evaluate `expr` given a `{ExprId → f64}` environment.
+/// Evaluate `expr` given a `{ExprId → f64}` environment, through the shared
+/// numeric interpreter (registered primitives, named constants such as `π`).
 ///
-/// Returns `None` for symbols not present in `env`, or for constructs that
-/// the evaluator does not understand.
+/// Returns `None` for symbols not present in `env` (other than named
+/// constants), or for constructs the interpreter does not understand.
 fn eval_expr(expr: ExprId, env: &HashMap<ExprId, f64>, pool: &ExprPool) -> Option<f64> {
-    match pool.get(expr) {
-        ExprData::Integer(n) => Some(n.0.to_f64()),
-        ExprData::Rational(r) => {
-            let (num, den) = r.0.clone().into_numer_denom();
-            Some(num.to_f64() / den.to_f64())
-        }
-        ExprData::Float(f) => Some(f.inner.to_f64()),
-        ExprData::Symbol { .. } => env.get(&expr).copied(),
-        ExprData::Add(args) => {
-            let mut s = 0.0_f64;
-            for a in args {
-                s += eval_expr(a, env, pool)?;
-            }
-            Some(s)
-        }
-        ExprData::Mul(args) => {
-            let mut p = 1.0_f64;
-            for a in args {
-                p *= eval_expr(a, env, pool)?;
-            }
-            Some(p)
-        }
-        ExprData::Pow { base, exp } => {
-            let b = eval_expr(base, env, pool)?;
-            let e = eval_expr(exp, env, pool)?;
-            Some(b.powf(e))
-        }
-        ExprData::Func { name, args } => {
-            let vals: Vec<f64> = args
-                .iter()
-                .map(|&a| eval_expr(a, env, pool))
-                .collect::<Option<_>>()?;
-            eval_named_func(&name, &vals)
-        }
-        _ => None,
-    }
-}
-
-fn eval_named_func(name: &str, a: &[f64]) -> Option<f64> {
-    let x = *a.first()?;
-    Some(match name {
-        "sin" => x.sin(),
-        "cos" => x.cos(),
-        "tan" => x.tan(),
-        "exp" => x.exp(),
-        "log" | "ln" => x.ln(),
-        "sqrt" => x.sqrt(),
-        "sinh" => x.sinh(),
-        "cosh" => x.cosh(),
-        "tanh" => x.tanh(),
-        "asin" => x.asin(),
-        "acos" => x.acos(),
-        "atan" => x.atan(),
-        "abs" => x.abs(),
-        "sign" | "signum" => x.signum(),
-        _ if a.len() == 2 => {
-            let y = a[1];
-            match name {
-                "atan2" => x.atan2(y),
-                _ => return None,
-            }
-        }
-        _ => return None,
-    })
+    crate::jit::eval_interp(expr, env, pool)
 }
 
 // ---------------------------------------------------------------------------
@@ -461,7 +399,8 @@ const DP_E7: f64 = -1.0 / 40.0;
 /// h_new = h · min(10, max(0.1, 0.9 · err^{-1/5}))
 /// ```
 ///
-/// Steps are rejected and retried when `err > 1`.
+/// Steps are rejected and retried when `err > 1` or a trial stage is not
+/// finite; a step that fails at `h = opts.h_min` is never accepted.
 ///
 /// # Arguments
 ///
@@ -475,8 +414,8 @@ const DP_E7: f64 = -1.0 / 40.0;
 /// # Errors
 ///
 /// Same as [`integrate_rk4`]; additionally returns
-/// [`NumericOdeError::StepSizeTooSmall`] if the adaptive controller requires
-/// `h < opts.h_min`.
+/// [`NumericOdeError::StepSizeTooSmall`] if a step fails the error test at
+/// `h = opts.h_min` (for example at a pole of the solution).
 pub fn integrate_rk45(
     ode: &ODE,
     y0: &[f64],
@@ -512,95 +451,130 @@ pub fn integrate_rk45(
         if steps >= opts.max_steps {
             return Err(NumericOdeError::MaxStepsExceeded);
         }
-        if h < opts.h_min {
-            return Err(NumericOdeError::StepSizeTooSmall);
-        }
-        let h_step = h.min(t_end - t);
+        let last = h >= t_end - t;
+        let h_step = if last { t_end - t } else { h };
 
-        // Stage evaluations (6 + 1 = 7, using FSAL property).
+        // A non-finite value in a trial stage (or in the trial solution) is a
+        // failed step, retried with a smaller one; at the accepted point `y`
+        // it is an error.
         let k1 = eval_rhs(ode, t, &y, pool)?;
+        let (err, y_new) = match dp_trial(ode, t, &y, &k1, h_step, opts, pool) {
+            Ok(r) => r,
+            Err(NumericOdeError::NonFiniteValue(_)) => (f64::INFINITY, Vec::new()),
+            Err(e) => return Err(e),
+        };
 
-        let y2: Vec<f64> = (0..n).map(|i| y[i] + h_step * DP_A21 * k1[i]).collect();
-        let k2 = eval_rhs(ode, t + h_step / 5.0, &y2, pool)?;
-
-        let y3: Vec<f64> = (0..n)
-            .map(|i| y[i] + h_step * (DP_A31 * k1[i] + DP_A32 * k2[i]))
-            .collect();
-        let k3 = eval_rhs(ode, t + 3.0 * h_step / 10.0, &y3, pool)?;
-
-        let y4: Vec<f64> = (0..n)
-            .map(|i| y[i] + h_step * (DP_A41 * k1[i] + DP_A42 * k2[i] + DP_A43 * k3[i]))
-            .collect();
-        let k4 = eval_rhs(ode, t + 4.0 * h_step / 5.0, &y4, pool)?;
-
-        let y5: Vec<f64> = (0..n)
-            .map(|i| {
-                y[i] + h_step * (DP_A51 * k1[i] + DP_A52 * k2[i] + DP_A53 * k3[i] + DP_A54 * k4[i])
-            })
-            .collect();
-        let k5 = eval_rhs(ode, t + 8.0 * h_step / 9.0, &y5, pool)?;
-
-        let y6: Vec<f64> = (0..n)
-            .map(|i| {
-                y[i] + h_step
-                    * (DP_A61 * k1[i]
-                        + DP_A62 * k2[i]
-                        + DP_A63 * k3[i]
-                        + DP_A64 * k4[i]
-                        + DP_A65 * k5[i])
-            })
-            .collect();
-        let k6 = eval_rhs(ode, t + h_step, &y6, pool)?;
-
-        // 5th-order solution (accepted solution)
-        let y_new: Vec<f64> = (0..n)
-            .map(|i| {
-                y[i] + h_step
-                    * (DP_B51 * k1[i]
-                        + DP_B53 * k3[i]
-                        + DP_B54 * k4[i]
-                        + DP_B55 * k5[i]
-                        + DP_B56 * k6[i])
-            })
-            .collect();
-
-        // FSAL: 7th stage at y_new (= k1 for next step)
-        let k7 = eval_rhs(ode, t + h_step, &y_new, pool)?;
-
-        // Error estimate via difference of 5th- and 4th-order solutions
-        let mut err_sq_sum = 0.0_f64;
-        for i in 0..n {
-            let e_i = h_step
-                * (DP_E1 * k1[i]
-                    + DP_E3 * k3[i]
-                    + DP_E4 * k4[i]
-                    + DP_E5 * k5[i]
-                    + DP_E6 * k6[i]
-                    + DP_E7 * k7[i]);
-            let sc = opts.atol + opts.rtol * y[i].abs().max(y_new[i].abs());
-            err_sq_sum += (e_i / sc).powi(2);
-        }
-        let err = (err_sq_sum / n as f64).sqrt();
-
-        if err <= 1.0 || h_step <= opts.h_min * 2.0 {
-            // Accept the step
-            t += h_step;
+        // `!(err <= 1)` also rejects a NaN error estimate.
+        if err <= 1.0 {
+            // Land exactly on `t_end` rather than a rounding error short of it.
+            t = if last { t_end } else { t + h_step };
             y = y_new;
             t_out.push(t);
             y_out.push(y.clone());
             steps += 1;
+        } else if h_step <= opts.h_min {
+            // The error test fails at the smallest step allowed: a singularity
+            // (or a tolerance too tight for the step floor).  Never accept it.
+            return Err(NumericOdeError::StepSizeTooSmall);
         }
 
         // Update step size
         let factor = if err == 0.0 {
             10.0_f64
+        } else if !err.is_finite() {
+            0.1
         } else {
             (0.9 * err.powf(-0.2)).clamp(0.1, 10.0)
         };
-        h = (h_step * factor).clamp(opts.h_min, opts.h_max);
+        // A rejected step shrinks at most to `h_min`, where it is tried once
+        // more before the refusal above.
+        h = (h_step * factor).min(opts.h_max).max(opts.h_min);
     }
 
     Ok(OdeTrajectory { t: t_out, y: y_out })
+}
+
+/// One Dormand–Prince trial step of size `h_step` from `(t, y)` with
+/// `k1 = f(t, y)`: the scaled error estimate and the 5th-order solution.
+/// Fails with [`NumericOdeError::NonFiniteValue`] when a stage or the
+/// solution is not finite.
+fn dp_trial(
+    ode: &ODE,
+    t: f64,
+    y: &[f64],
+    k1: &[f64],
+    h_step: f64,
+    opts: &Rk45Options,
+    pool: &ExprPool,
+) -> Result<(f64, Vec<f64>), NumericOdeError> {
+    let n = y.len();
+    let y2: Vec<f64> = (0..n).map(|i| y[i] + h_step * DP_A21 * k1[i]).collect();
+    let k2 = eval_rhs(ode, t + h_step / 5.0, &y2, pool)?;
+
+    let y3: Vec<f64> = (0..n)
+        .map(|i| y[i] + h_step * (DP_A31 * k1[i] + DP_A32 * k2[i]))
+        .collect();
+    let k3 = eval_rhs(ode, t + 3.0 * h_step / 10.0, &y3, pool)?;
+
+    let y4: Vec<f64> = (0..n)
+        .map(|i| y[i] + h_step * (DP_A41 * k1[i] + DP_A42 * k2[i] + DP_A43 * k3[i]))
+        .collect();
+    let k4 = eval_rhs(ode, t + 4.0 * h_step / 5.0, &y4, pool)?;
+
+    let y5: Vec<f64> = (0..n)
+        .map(|i| {
+            y[i] + h_step * (DP_A51 * k1[i] + DP_A52 * k2[i] + DP_A53 * k3[i] + DP_A54 * k4[i])
+        })
+        .collect();
+    let k5 = eval_rhs(ode, t + 8.0 * h_step / 9.0, &y5, pool)?;
+
+    let y6: Vec<f64> = (0..n)
+        .map(|i| {
+            y[i] + h_step
+                * (DP_A61 * k1[i]
+                    + DP_A62 * k2[i]
+                    + DP_A63 * k3[i]
+                    + DP_A64 * k4[i]
+                    + DP_A65 * k5[i])
+        })
+        .collect();
+    let k6 = eval_rhs(ode, t + h_step, &y6, pool)?;
+
+    // 5th-order solution (accepted solution)
+    let y_new: Vec<f64> = (0..n)
+        .map(|i| {
+            y[i] + h_step
+                * (DP_B51 * k1[i]
+                    + DP_B53 * k3[i]
+                    + DP_B54 * k4[i]
+                    + DP_B55 * k5[i]
+                    + DP_B56 * k6[i])
+        })
+        .collect();
+    if y_new.iter().any(|v| !v.is_finite()) {
+        return Err(NumericOdeError::NonFiniteValue(format!(
+            "y({}) is not finite",
+            t + h_step
+        )));
+    }
+
+    // FSAL: 7th stage at y_new (= k1 for next step)
+    let k7 = eval_rhs(ode, t + h_step, &y_new, pool)?;
+
+    // Error estimate via difference of 5th- and 4th-order solutions
+    let mut err_sq_sum = 0.0_f64;
+    for i in 0..n {
+        let e_i = h_step
+            * (DP_E1 * k1[i]
+                + DP_E3 * k3[i]
+                + DP_E4 * k4[i]
+                + DP_E5 * k5[i]
+                + DP_E6 * k6[i]
+                + DP_E7 * k7[i]);
+        let sc = opts.atol + opts.rtol * y[i].abs().max(y_new[i].abs());
+        err_sq_sum += (e_i / sc).powi(2);
+    }
+    Ok(((err_sq_sum / n as f64).sqrt(), y_new))
 }
 
 // ---------------------------------------------------------------------------
@@ -812,5 +786,79 @@ mod tests {
         let opts = Rk45Options::default();
         let err = integrate_rk45(&ode, &[1.0], 1.0, 0.0, &opts, &pool).unwrap_err();
         assert!(matches!(err, NumericOdeError::InvalidTimeInterval));
+    }
+
+    #[test]
+    fn rk45_refuses_to_step_across_a_pole() {
+        // y' = 1/(1 − t), y(0) = 0: y = −log(1 − t) blows up at t = 1.  The
+        // integrator used to force-accept failing steps at h ≈ 2·h_min and
+        // carry on to t = 2.
+        let pool = ExprPool::new();
+        let t = pool.symbol("t", Domain::Real);
+        let y = pool.symbol("y", Domain::Real);
+        let rhs = pool.pow(
+            pool.add(vec![pool.integer(1), pool.mul(vec![pool.integer(-1), t])]),
+            pool.integer(-1),
+        );
+        let ode = ODE::new(vec![y], vec![rhs], t, &pool).unwrap();
+        let err =
+            integrate_rk45(&ode, &[0.0], 0.0, 2.0, &Rk45Options::default(), &pool).unwrap_err();
+        assert!(matches!(err, NumericOdeError::StepSizeTooSmall), "{err:?}");
+        assert_eq!(crate::errors::AlkahestError::code(&err), "E-ODE-021");
+        // Short of the pole the answer is still there.
+        let tr = integrate_rk45(&ode, &[0.0], 0.0, 0.5, &Rk45Options::default(), &pool).unwrap();
+        assert_eq!(tr.t_final(), Some(0.5));
+        let want = -(0.5_f64).ln();
+        assert!((tr.y_final().unwrap()[0] - want).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rk45_sign_of_zero_is_zero() {
+        // y' = sign(y), y(0) = 0: y ≡ 0 (sign(0) used to evaluate to 1).
+        let pool = ExprPool::new();
+        let t = pool.symbol("t", Domain::Real);
+        let y = pool.symbol("y", Domain::Real);
+        let ode = ODE::new(vec![y], vec![pool.func("sign", vec![y])], t, &pool).unwrap();
+        let tr = integrate_rk45(&ode, &[0.0], 0.0, 1.0, &Rk45Options::default(), &pool).unwrap();
+        assert_eq!(tr.y_final().unwrap()[0], 0.0);
+        let tr4 = integrate_rk4(&ode, &[0.0], 0.0, 1.0, &Rk4Options::default(), &pool).unwrap();
+        assert_eq!(tr4.y_final().unwrap()[0], 0.0);
+    }
+
+    #[test]
+    fn rk45_evaluates_pi() {
+        // y' = π, y(0) = 0: y(1) = π (π used to be an unknown symbol).
+        let pool = ExprPool::new();
+        let t = pool.symbol("t", Domain::Real);
+        let y = pool.symbol("y", Domain::Real);
+        let pi = pool.symbol("pi", Domain::Real);
+        let ode = ODE::new(vec![y], vec![pi], t, &pool).unwrap();
+        let tr = integrate_rk45(&ode, &[0.0], 0.0, 1.0, &Rk45Options::default(), &pool).unwrap();
+        assert!((tr.y_final().unwrap()[0] - std::f64::consts::PI).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rk45_shrinks_on_a_non_finite_trial_stage() {
+        // y' = sqrt(1 − y), y(0) = 0: y = 1 − (1 − t/2)², y(1.5) = 0.9375.
+        // A first trial step of 1.5 puts an intermediate stage at y > 1,
+        // where the field is NaN; the step must shrink rather than error out.
+        let pool = ExprPool::new();
+        let t = pool.symbol("t", Domain::Real);
+        let y = pool.symbol("y", Domain::Real);
+        let rhs = pool.func(
+            "sqrt",
+            vec![pool.add(vec![pool.integer(1), pool.mul(vec![pool.integer(-1), y])])],
+        );
+        let ode = ODE::new(vec![y], vec![rhs], t, &pool).unwrap();
+        let opts = Rk45Options {
+            h_init: 1.5,
+            ..Rk45Options::default()
+        };
+        let tr = integrate_rk45(&ode, &[0.0], 0.0, 1.5, &opts, &pool).unwrap();
+        assert!(
+            (tr.y_final().unwrap()[0] - 0.9375).abs() < 1e-5,
+            "{:?}",
+            tr.y_final()
+        );
     }
 }

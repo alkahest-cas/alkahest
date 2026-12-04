@@ -65,6 +65,7 @@
 //!   `E-PDE-150 … E-PDE-199` (M3), `E-PDE-200 … E-PDE-249` (M4) and
 //!   `E-PDE-250 … E-PDE-299` (M5).
 
+pub(crate) mod cauchy;
 pub mod classify;
 pub mod classify_system;
 pub mod conservation;

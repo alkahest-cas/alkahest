@@ -336,11 +336,50 @@ fn wave_half_line_signal() {
     let sol = transform_solve(&prob, p).unwrap();
     assert_eq!(sol.kind, SolutionKind::ClosedForm);
     exact(&sol, p);
+    // The registered step primitive (lower case): the misspelt `Heaviside`
+    // is an undefined function with no numeric kernel or derivative rule.
     assert!(
-        shown(sol.value, p).contains("Heaviside"),
+        has_head(sol.value, "heaviside", p) && !has_head(sol.value, "Heaviside", p),
         "{}",
         shown(sol.value, p)
     );
+}
+
+fn has_head(e: ExprId, head: &str, pool: &ExprPool) -> bool {
+    match pool.get(e) {
+        ExprData::Func { name, args } => {
+            name == head || args.iter().any(|&a| has_head(a, head, pool))
+        }
+        ExprData::Add(a) | ExprData::Mul(a) => a.iter().any(|&a| has_head(a, head, pool)),
+        ExprData::Pow { base, exp } => has_head(base, head, pool) || has_head(exp, head, pool),
+        _ => false,
+    }
+}
+
+#[test]
+fn laplace_table_delay_uses_registered_heaviside() {
+    // L⁻¹[e^{−2s}/s²] = θ(t − 2)·(t − 2).
+    let s = P::new();
+    let p = &s.pool;
+    let sv = p.symbol("s", Domain::Positive);
+    let t = s.t();
+    let f = p.mul(vec![
+        p.func("exp", vec![p.mul(vec![p.integer(-2), sv])]),
+        p.pow(sv, p.integer(-2)),
+    ]);
+    let v = laplace_table(f, sv, t, p).expect("table entry");
+    assert!(has_head(v, "heaviside", p), "{}", shown(v, p));
+    assert!(!has_head(v, "Heaviside", p), "{}", shown(v, p));
+    assert!(!crate::diff::undefined::is_undefined_function_name(
+        "heaviside"
+    ));
+    // The step has a numeric kernel: θ(3 − 2) = 1, θ(1 − 2) = 0.
+    let step = p.func("heaviside", vec![sub(t, p.integer(2), p)]);
+    for (tv, want) in [(3.0, 1.0), (1.0, 0.0)] {
+        let env = std::collections::HashMap::from([(t, tv)]);
+        let got = crate::jit::eval_interp(step, &env, p).expect("numeric kernel");
+        assert_eq!(got, want, "t = {tv}");
+    }
 }
 
 #[test]
