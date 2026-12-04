@@ -5,6 +5,7 @@
 * If asked to fix CI: check CI status using `gh` CLI if available, otherwise check https://github.com/alkahest-cas/alkahest/
 * If asked to generate a report: write it to `temp-alkahest/testing/` or `temp-alkahest/planning/` depending on what label describes the report better, include at the top — the date, the agent and model writing it (e.g. "Claude Code claude-sonnet-4-6"), and the full git commit hash being reviewed
 * A `LOCAL-AGENTS.md` file may exist at the repo root — it is untracked by git and contains device-specific instructions (paths, local tooling, machine-specific overrides). If present, follow its instructions in addition to this file.
+* Do not edit `RELEASE_NOTES.md` in a feature PR. Put a `## Release note` section (1–3 user-facing bullets, or `None`) in the PR body; the release PR condenses those into `RELEASE_NOTES.md` (CONTRIBUTING.md § "Release notes"). There is no `CHANGELOG.md` any more.
 * If asked to write a report do not include time estimates for how long implementation will take like "~1 week" etc
 
 ## Keeping a branch current
@@ -25,7 +26,7 @@ see an arity. Three rules follow:
 * A compiling merge is not a passing one. **Run** the suites — `cargo test
   --workspace` and `pytest tests/` — rather than `cargo check`.
 * Resolve conflicts at **item** granularity: whole functions, whole `Case(...)`
-  entries, whole changelog bullets. A both-sides-appended conflict usually
+  entries, whole release-note bullets. A both-sides-appended conflict usually
   splits mid-item, with the closing brace below the `>>>>>>>` marker and shared
   by both sides; keeping both halves without restoring it produces a file that
   can still parse, still format and still lint while being wrong. Before

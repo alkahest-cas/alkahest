@@ -16,7 +16,7 @@ Breaking changes to the stable surface require a major-version bump (e.g. 1.x �
 - **Rust:** `alkahest_cas::experimental::*`, plus anything not in `stable`
 - **Python:** `alkahest.experimental.*`, plus anything re-exported from the native module but not in `__all__`
 
-Experimental APIs may change in any minor release. Pin a specific point release if you depend on them.
+Experimental APIs may change in any minor release. Pin a specific point release if you depend on them. (On the Rust side CI currently rejects breaking changes to every public item, experimental ones included — see [Enforcement](#enforcement) — so in practice they have changed additively; the policy does not promise that.)
 
 ## Deprecation policy
 
@@ -29,9 +29,9 @@ Python deprecations emit `DeprecationWarning` from the point of deprecation.
 
 ## Enforcement
 
-- `cargo semver-checks` — runs on every PR via `.github/workflows/alkahest-semver-check.yml`. Fails the PR if any stable Rust API breaks.
+- `cargo semver-checks check-release -p alkahest-cas --baseline-rev origin/main` — runs on every PR via `.github/workflows/alkahest-semver-check.yml`, with all features enabled. It checks **every public item** of the `alkahest-cas` crate against `main`, not only `alkahest_cas::stable`: removing a `pub` item, changing a signature or changing a `pub` struct's fields fails the PR, even inside `experimental` or a module that is not re-exported from `stable`. In practice the Rust API evolves additively everywhere; the `stable` / `experimental` split says what we *promise* to keep across a major release, while the check is stricter than that promise.
 - `scripts/check_api_freeze.py` — guards against removals from `alkahest.__all__` within a major cycle.
-- `CHANGELOG.md` — Keep-a-Changelog format; every release documents additions, deprecations, and (in major bumps) removals.
+- `RELEASE_NOTES.md` — brief notes per release: additions, behaviour changes and deprecations, and (in major bumps) removals. (Releases up to 3.15.1 also have a detailed `CHANGELOG.md` in git history.)
 
 ## Error codes
 

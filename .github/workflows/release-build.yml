@@ -122,6 +122,18 @@ jobs:
           pattern: wheels-ubuntu-24.04-*-py*
           path: dist-extras
           merge-multiple: true
+      # The release body is this version's section of RELEASE_NOTES.md (the
+      # release PR writes it); without one, a pointer to the file.
+      - uses: actions/checkout@v6
+        with:
+          path: src
+          sparse-checkout: |
+            RELEASE_NOTES.md
+            .github/scripts/release_notes_section.py
+          sparse-checkout-cone-mode: false
+      - name: Extract release notes
+        run: python3 src/.github/scripts/release_notes_section.py "$GITHUB_REF_NAME" src/RELEASE_NOTES.md > release-notes.md
       - uses: softprops/action-gh-release@v3
         with:
           files: dist-extras/*.whl
+          body_path: release-notes.md

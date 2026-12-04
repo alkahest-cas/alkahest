@@ -218,7 +218,7 @@ fn main() {
     // Compile time of a large, call-heavy expression: the shape of the
     // website's `jit_compile_large` case (2000 damped oscillatory terms in
     // x, y, z). 3.15.0 took ~3.7x as long as 3.14 on it (vector loop,
-    // inline `sqrt`, quadratic Horner bookkeeping); see the CHANGELOG.
+    // inline `sqrt`, quadratic Horner bookkeeping); fixed in 3.15.1.
     let zs3: Vec<f64> = (0..n).map(|_| 0.05 + 0.9 * unit()).collect();
     let big = damped_terms(&pool, [x, y, z], 2000);
     // Cranelift explicitly: with `--features jit` a large batch hint would

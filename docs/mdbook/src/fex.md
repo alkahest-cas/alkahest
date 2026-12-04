@@ -135,7 +135,7 @@ through `Alkahest.Kernel.Pde`, with a tactic `HasDerivAt` fallback for Poisson
 and transport. Boundary conditions are not part of the theorem. See
 [PDE residuals](./lean-kernel.md#pde-residuals-fex-solutions).
 
-On the FEX paper's problems (from the 3.15.0 CHANGELOG): Poisson at
+On the FEX paper's problems (from the [3.15.0 changelog](https://github.com/alkahest-cas/alkahest/blob/v3.15.0/CHANGELOG.md#3150--2026-11-27)): Poisson at
 `d = 10, 20, 50` and the conservation law at `d = 5, 20` are recovered by
 `search` and proved for every `d`; with symbolic pruning (`u = e^v`), the cubic Schrödinger
 equation is solved at every `d` from 6 to 48 (24 of 24 runs, 7 of 24 without

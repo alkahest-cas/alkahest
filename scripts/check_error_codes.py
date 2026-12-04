@@ -2,20 +2,27 @@
 """CI validation for the Alkahest error-code registry.
 
 Checks:
-  1. Every code in REGISTRY appears in at least one Rust AlkahestError impl.
+  1. Every code in REGISTRY is used somewhere outside errors/codes.rs itself:
+     in alkahest-core/src, in the bindings (alkahest-py/src, e.g. E-INTERNAL-001
+     for a panic caught at the Python boundary) or in python/alkahest (e.g.
+     E-TENSOR-009, raised by the pure-Python index layer). codes.rs is the
+     registry, so counting it would make this check pass for every code. Codes
+     registered on purpose without a use go in RESERVED_CODES with the reason.
   2. No Rust impl returns a code that is absent from REGISTRY.
   3. No PyO3 error-raise path emits E-UNKNOWN.
   4. No code is returned by two different AlkahestError impls, except for the
      handful of deliberate aliases listed in DELIBERATE_ALIASES.
-  5. Every PyO3 exception class name (Py*Error) has a matching Python class in
-     alkahest/exceptions.py.
+  5. Every PyO3 exception class name (Py*Error) created by `create_exception!`
+     in any alkahest-py/src/*.rs file has a matching Python name in
+     alkahest/exceptions.py: a wrapper class, or an entry of that module's
+     _NATIVE_REEXPORTS tuple (the native class re-exported as is).
   6. Every code prefix in REGISTRY is named in the user-facing subsystem table in
      docs/mdbook/src/errors.md.
 
 Check 6 exists because a stable code is only useful if a caller can look it up. The
 guarantee is "branch on `.code` instead of matching English prose", and a prefix that
-appears in no user-facing table asks the caller to read `codes.rs`. Twenty-two of the forty-nine prefixes had
-accumulated that way before the 3.11 audit.
+appears in no user-facing table asks the caller to read `codes.rs`. Twenty-two of the
+forty-nine prefixes had accumulated that way before the 3.11 audit.
 
 Check 4 is not pedantry about tidiness. `E-ODE-021` meant "the adaptive step
 size fell below the floor" in `ode::numeric` and "the point is irregular
@@ -38,7 +45,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 CORE = REPO / "alkahest-core" / "src"
-PY_LIB = REPO / "alkahest-py" / "src" / "lib.rs"
+PY_SRC = REPO / "alkahest-py" / "src"
+PY_PKG = REPO / "python" / "alkahest"
 EXCEPTIONS_PY = REPO / "python" / "alkahest" / "exceptions.py"
 CODES_RS = CORE / "errors" / "codes.rs"
 ERRORS_MD = REPO / "docs" / "mdbook" / "src" / "errors.md"
@@ -47,10 +55,17 @@ ERRORS_MD = REPO / "docs" / "mdbook" / "src" / "errors.md"
 # Parse REGISTRY from codes.rs
 # ---------------------------------------------------------------------------
 
+
 def parse_registry(path: Path) -> set[str]:
     text = path.read_text()
     return set(re.findall(r'"(E-[A-Z]+-\d+)"', text))
 
+
+# Codes that stay in REGISTRY although no code path in alkahest-core uses them,
+# with the reason. A released code is never renumbered or reused (see
+# docs/mdbook/src/stability.md, "Error codes"), so retiring one means keeping
+# its registry entry rather than deleting it.
+RESERVED_CODES: dict[str, str] = {}
 
 # ---------------------------------------------------------------------------
 # Collect codes from Rust AlkahestError impls
@@ -102,14 +117,20 @@ def collect_rust_code_owners(core: Path) -> dict[str, set[str]]:
     return owners
 
 
-def collect_rust_codes(core: Path) -> tuple[set[str], set[str]]:
-    """Return (codes_in_impls, e_unknown_files)."""
+def collect_rust_codes(core: Path, registry: Path = CODES_RS) -> tuple[set[str], set[str]]:
+    """Return (codes mentioned in Rust sources under ``core``, e_unknown_files).
+
+    The registry file itself is skipped: every code is written there, so
+    counting it would make "this registered code is used" true by definition.
+    """
     codes: set[str] = set()
     unknown_files: set[str] = set()
     code_pat = re.compile(r'"(E-[A-Z]+-\d+)"')
     unknown_pat = re.compile(r'"E-UNKNOWN"')
 
     for rs in core.rglob("*.rs"):
+        if rs.resolve() == registry.resolve():
+            continue
         text = rs.read_text(errors="replace")
         codes.update(code_pat.findall(text))
         if unknown_pat.search(text):
@@ -118,38 +139,77 @@ def collect_rust_codes(core: Path) -> tuple[set[str], set[str]]:
     return codes, unknown_files
 
 
+def collect_binding_codes(py_src: Path, py_pkg: Path) -> set[str]:
+    """Codes written as string literals in the bindings and the Python package."""
+    pat = re.compile(r"""["'](E-[A-Z]+-\d+)["']""")
+    codes: set[str] = set()
+    for f in [*sorted(py_src.glob("*.rs")), *sorted(py_pkg.rglob("*.py"))]:
+        codes.update(pat.findall(f.read_text(errors="replace")))
+    return codes
+
+
 # ---------------------------------------------------------------------------
-# Collect PyO3 exception class names from lib.rs
+# Collect PyO3 exception class names from every binding file
 # ---------------------------------------------------------------------------
 
-def collect_pyo3_classes(lib_rs: Path) -> set[str]:
-    text = lib_rs.read_text()
-    return set(re.findall(r'create_exception!\s*\(\s*alkahest\s*,\s*(Py\w+Error)', text))
+
+def collect_pyo3_classes(py_src: Path) -> set[str]:
+    classes: set[str] = set()
+    pat = re.compile(r"create_exception!\s*\(\s*alkahest\s*,\s*(Py\w+Error)")
+    for rs in sorted(py_src.glob("*.rs")):
+        classes.update(pat.findall(rs.read_text(errors="replace")))
+    return classes
 
 
 # ---------------------------------------------------------------------------
 # Collect Python class names from exceptions.py
 # ---------------------------------------------------------------------------
 
+
 def collect_python_classes(exceptions: Path) -> set[str]:
+    """Wrapper classes defined in exceptions.py, plus its native re-exports."""
     text = exceptions.read_text()
-    return set(re.findall(r'^class\s+(\w+Error)\s*\(', text, re.MULTILINE))
+    names = set(re.findall(r"^class\s+(\w+Error)\s*\(", text, re.MULTILINE))
+    m = re.search(r"^_NATIVE_REEXPORTS\s*=\s*\((.*?)\)", text, re.MULTILINE | re.DOTALL)
+    if m:
+        names.update(re.findall(r'"(\w+Error)"', m.group(1)))
+    return names
+
+
+# Native classes deliberately given no name in exceptions.py, with the reason.
+NO_PYTHON_NAME: dict[str, str] = {
+    # Registered by the extension as `alkahest.ArithmeticError` (number-field
+    # arithmetic, a subclass of NumberTheoryError). Binding that name in
+    # exceptions.py would shadow the builtin `ArithmeticError` for anyone who
+    # star-imports the module; the native class is reachable from `alkahest`.
+    "ArithmeticError": "would shadow the builtin ArithmeticError",
+}
 
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
+
 def main() -> int:
     errors: list[str] = []
 
     registry = parse_registry(CODES_RS)
     rust_codes, unknown_files = collect_rust_codes(CORE)
+    used_codes = rust_codes | collect_binding_codes(PY_SRC, PY_PKG)
 
     # 1. Codes in REGISTRY but not used in any Rust impl
-    unused = registry - rust_codes
+    unused = registry - used_codes - set(RESERVED_CODES)
     for code in sorted(unused):
-        errors.append(f"REGISTRY code {code} is never returned by any AlkahestError impl")
+        errors.append(
+            f"REGISTRY code {code} is used nowhere outside errors/codes.rs "
+            "(alkahest-core/src, alkahest-py/src, python/alkahest); remove it if "
+            "it never shipped, otherwise list it in RESERVED_CODES with the reason"
+        )
+    for code in sorted(set(RESERVED_CODES) - registry):
+        errors.append(f"{code} is listed in RESERVED_CODES but is not in REGISTRY")
+    for code in sorted(set(RESERVED_CODES) & used_codes):
+        errors.append(f"{code} is listed in RESERVED_CODES but is used; drop the entry")
 
     # 2. Codes used in Rust but absent from REGISTRY
     unlisted = rust_codes - registry
@@ -161,7 +221,7 @@ def main() -> int:
 
     # 3. E-UNKNOWN in any Rust file
     for f in sorted(unknown_files):
-        errors.append(f'E-UNKNOWN found in {f} — every raised error must have a real code')
+        errors.append(f"E-UNKNOWN found in {f} — every raised error must have a real code")
 
     # 4. One code, one meaning — no code returned by two unrelated impls.
     owners = collect_rust_code_owners(CORE)
@@ -181,15 +241,16 @@ def main() -> int:
             )
 
     # 5. PyO3 class <→ Python class coverage
-    pyo3_classes = collect_pyo3_classes(PY_LIB)
+    pyo3_classes = collect_pyo3_classes(PY_SRC)
     py_classes = collect_python_classes(EXCEPTIONS_PY)
 
     # Map Py*Error → *Error for comparison
     pyo3_bare = {c[2:] for c in pyo3_classes}  # strip "Py"
-    missing_py = pyo3_bare - py_classes
+    missing_py = pyo3_bare - py_classes - set(NO_PYTHON_NAME)
     for cls in sorted(missing_py):
         errors.append(
-            f"PyO3 exception Py{cls} has no matching Python class {cls} in exceptions.py"
+            f"PyO3 exception Py{cls} has no matching Python name {cls} in exceptions.py "
+            "(add a wrapper class, or add it to _NATIVE_REEXPORTS there)"
         )
 
     # 6. Every prefix is named in the user-facing table.

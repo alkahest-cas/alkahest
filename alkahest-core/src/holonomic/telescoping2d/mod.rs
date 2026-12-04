@@ -126,8 +126,8 @@
 //!   sufficient in general. A search that finds nothing reports
 //!   `SearchExhausted`, never a false certificate. A genuine minimal
 //!   Gosper-style denominator (the roadmap's stated remaining-gap item 3) was
-//!   not attempted in this extension — see the crate-level changelog entry
-//!   for why (a real algorithm-design problem, not an engineering extension
+//!   not attempted in this extension — see the 3.9.0 CHANGELOG entry (in git
+//!   history) for why (a real algorithm-design problem, not an engineering extension
 //!   of what is here).
 //! - **Boundary**: only boxes with **constant** (not `n`-dependent) limits
 //!   are supported, and only the sufficient "each face vanishes pointwise"

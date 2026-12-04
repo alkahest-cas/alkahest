@@ -315,6 +315,10 @@ pub fn version() -> &'static str {
 /// is considered experimental unless it also appears below.
 ///
 /// See `README.md` ("Stability") for the full policy.
+///
+/// That is the promise. CI enforces more: `cargo semver-checks` compares every
+/// public item of the crate against `main`, not only this module, so a breaking
+/// change to any `pub` item fails the build (see `ARCHITECTURE.md`).
 pub mod stable {
     pub use crate::algebra::{
         clifford_orthogonal_rules, imag_unit_atom, pauli_product_rules, PauliSpinAlgebraRule,

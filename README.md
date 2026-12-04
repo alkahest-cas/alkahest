@@ -432,4 +432,4 @@ env = load_environment(difficulty_tier=0, n_train=1000, n_eval=100, adaptive=Tru
 
 ## Stability
 
-Alkahest follows semantic versioning from `1.0`. The stable surface is everything re-exported from `alkahest_cas::stable` (Rust) and `alkahest.__all__` (Python). Experimental APIs live under `alkahest_cas::experimental` and `alkahest.experimental` and may change in minor releases.
+Alkahest follows semantic versioning from `1.0`. The stable surface is everything re-exported from `alkahest_cas::stable` (Rust) and `alkahest.__all__` (Python). Experimental APIs live under `alkahest_cas::experimental` and `alkahest.experimental` and may change in minor releases. CI is stricter than that promise on the Rust side: `cargo semver-checks` rejects a breaking change to *any* public item of `alkahest-cas`, so in practice the whole Rust API changes additively. See the [stability policy](https://alkahest-cas.github.io/docs/guide/stability/) for details.

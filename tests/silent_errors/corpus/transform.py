@@ -346,7 +346,7 @@ CASES: list[Case] = [
             "the polynomial part would give."
         ),
         note=(
-            "Control for the refusal the changelog claims: the polynomial part is "
+            "Control for the documented refusal: the polynomial part is "
             "declined rather than quietly discarded, which would have produced a "
             "clean, plausible, wrong function."
         ),

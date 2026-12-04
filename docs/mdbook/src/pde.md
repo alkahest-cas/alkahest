@@ -189,6 +189,6 @@ available on their own.
 ## Corpora
 
 Each solver has a corpus in `tests/pde_corpus/` with Mathematica 14.3
-references; the CHANGELOG for 3.15.0 has the head-to-head tables. On 400
+references; the [3.15.0 changelog](https://github.com/alkahest-cas/alkahest/blob/v3.15.0/CHANGELOG.md#3150--2026-11-27) has the head-to-head tables. On 400
 problems of the first-order chapter of Abbasi's PDE benchmark, `pdsolve`
 answers 262 with no unverified answer, against 188 for Mathematica 14.3.
