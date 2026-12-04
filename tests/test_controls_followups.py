@@ -656,3 +656,69 @@ def test_structured_solvers_honour_the_budget(P):
     Q = [[Fraction(int(i == j)) for j in range(n)] for i in range(n)]
     with ak.context(budget=ak.Budget(wall_ms=1)), pytest.raises(ak.BudgetExceededError):
         lyapunov(mat(pool, A), mat(pool, Q))
+
+
+# ---------------------------------------------------------------------------
+# Matrix.inverse failures: only a proven singularity is a claim about the system
+# ---------------------------------------------------------------------------
+
+
+def _undecidable_zero(p):
+    # Γ(1/3)Γ(2/3) = 2π/√3 exactly, but the matrix zero test cannot decide it
+    # (Matrix.inverse refuses with E-MAT-004, not E-MAT-003).
+    return ak.parse("gamma(1/3)*gamma(2/3) - 2*pi/sqrt(3)", p)
+
+
+def _m(a):
+    return ak.Matrix([[a]])
+
+
+@pytest.mark.parametrize("decided", [True, False])
+def test_inverse_refusals_distinguish_singular_from_undecided(decided):
+    p = ak.ExprPool()
+    one, zero = p.integer(1), p.integer(0)
+    a = zero if decided else _undecidable_zero(p)
+    want = "E-CTRL-004" if decided else "E-CTRL-005"
+
+    ss = StateSpace(_m(a), _m(one), _m(one), _m(zero))
+    with pytest.raises(ControlsError) as ei:
+        ss.dc_gain()
+    assert ei.value.code == want
+
+    # feedback: I − sign·D₁·D₂ = 1 + (a − 1) = a under negative feedback.
+    g1 = StateSpace(_m(-one), _m(one), _m(one), _m(one))
+    g2 = StateSpace(_m(-one), _m(one), _m(one), _m(a - one))
+    with pytest.raises(ControlsError) as ei:
+        g1.feedback(g2)
+    assert ei.value.code == want
+
+    # d2c (Tustin): Ad + I = a.
+    sd = StateSpace(_m(a - one), _m(one), _m(one), _m(zero), dt=one)
+    with pytest.raises(ControlsError) as ei:
+        sd.d2c("tustin")
+    assert ei.value.code == want
+
+    # exact CARE: R = a.
+    with pytest.raises(ControlsError) as ei:
+        care(_m(zero), _m(one), _m(one), _m(a), method="exact")
+    assert ei.value.code == ("E-CTRL-001" if decided else "E-CTRL-005")
+
+
+def test_inverse_refusal_helper_reraises_unrelated_errors():
+    from alkahest.controls import _inverse_or_refuse
+
+    class Boom(Exception):
+        code = "E-BUDGET-001"
+
+    class Fake:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def inverse(self):
+            raise self.exc
+
+    # A budget trip or an internal failure is not "the matrix is singular".
+    with pytest.raises(Boom):
+        _inverse_or_refuse(Fake(Boom()), "singular", "M")
+    with pytest.raises(RuntimeError):
+        _inverse_or_refuse(Fake(RuntimeError("x")), "singular", "M")

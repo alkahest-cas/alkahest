@@ -391,12 +391,19 @@ def run_with_wall_fallback(
     # a cooperative callee stop on its own, promptly, and without touching
     # global state.
     handoff = capture_budget(budget)
+    # The rest of the caller's `context(...)` is thread-local too: without it
+    # the worker ran with no `require_certificate`, no assumptions, and the
+    # default pool/domain.
+    from ._context import _capture, _reentered
+
+    frame = _capture()
 
     def _run_on_worker() -> _T:
-        if handoff is None:  # pragma: no cover - budget.wall_ms is not None here
-            return fn(*args, **kwargs)
-        with handoff.applied():
-            return fn(*args, **kwargs)
+        with _reentered(frame, budget=budget):
+            if handoff is None:  # pragma: no cover - budget.wall_ms is not None here
+                return fn(*args, **kwargs)
+            with handoff.applied():
+                return fn(*args, **kwargs)
 
     # The cancellation flag is process-wide and sticky, so a timeout here must
     # not outlive this call: without the restore below, one expired candidate

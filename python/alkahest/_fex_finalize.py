@@ -1255,7 +1255,11 @@ def finalize(
     bd = boundary if boundary is not None else getattr(result, "boundary", None)
     if domain is None:
         default = (0.0, 1.0) if time is not None else (-1.0, 1.0)
-        src_pts = bd if bd is not None and time is None else pts
+        # As documented: the range of the boundary points, else [-1, 1].
+        # Falling back to the range of the *interior* samples (as this did)
+        # put the faces at, e.g., x = 0.003 and 0.998 for points drawn from
+        # [0, 1], and a correct solution then failed its boundary condition.
+        src_pts = bd if time is None else pts
         domain = _box_from_points(src_pts, default)
     if pts is None:
         pts = _fex.sample_box(2000, dim, domain[0], domain[1], rng)

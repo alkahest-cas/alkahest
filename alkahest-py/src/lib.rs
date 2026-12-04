@@ -1309,14 +1309,27 @@ fn make_structured_err<E: AlkahestErrorTrait>(
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn parse_domain(s: &str) -> Domain {
-    match s {
-        "complex" => Domain::Complex,
-        "integer" => Domain::Integer,
-        "positive" => Domain::Positive,
-        "nonneg" | "nonnegative" => Domain::NonNegative,
-        "nonzero" => Domain::NonZero,
-        _ => Domain::Real,
+/// Parse a domain name. Accepts the wire spellings (`str(Domain.X)`, e.g.
+/// `"nonneg"`), `"nonnegative"`, and the member names `repr(Domain.X)` prints
+/// (`"NonNegative"`), all case-insensitively.
+///
+/// Anything else is a `ValueError`: an unknown name used to fall through to
+/// `Domain::Real`, so a typo such as `"postive"` (or `"Complex"`) silently
+/// produced a real symbol and changed every answer that depends on the sign
+/// or the field.
+fn parse_domain(s: &str) -> PyResult<Domain> {
+    match s.to_ascii_lowercase().as_str() {
+        "real" => Ok(Domain::Real),
+        "complex" => Ok(Domain::Complex),
+        "integer" => Ok(Domain::Integer),
+        "positive" => Ok(Domain::Positive),
+        "nonneg" | "nonnegative" => Ok(Domain::NonNegative),
+        "nonzero" => Ok(Domain::NonZero),
+        _ => Err(PyValueError::new_err(format!(
+            "unknown domain {s:?}; expected one of 'real', 'complex', 'integer', \
+             'positive', 'nonneg' (or 'nonnegative'), 'nonzero' (case-insensitive), \
+             or an alkahest.Domain member"
+        ))),
     }
 }
 
@@ -1405,7 +1418,7 @@ fn parse_domain_arg(ob: Option<&Bound<'_, PyAny>>) -> PyResult<Domain> {
         return Ok(d.into());
     }
     if let Ok(s) = ob.extract::<String>() {
-        return Ok(parse_domain(&s));
+        return parse_domain(&s);
     }
     Err(PyTypeError::new_err(
         "domain must be a str (e.g. 'real') or alkahest.Domain",
@@ -1420,8 +1433,10 @@ fn parse_domain_arg(ob: Option<&Bound<'_, PyAny>>) -> PyResult<Domain> {
 /// of the state here could silently disagree with what `active_domain()` reports.
 /// Any failure to reach it — the pure-Python layer not importable, a
 /// non-domain value in the frame — degrades to `None`, i.e. the historical
-/// `Domain::Real` default.
-fn ambient_domain(py: Python<'_>) -> Option<Domain> {
+/// `Domain::Real` default. The exception is a frame whose domain *is* set but
+/// does not parse (e.g. `context(domain="postive")`): that is a caller error
+/// and is raised, rather than quietly producing a real symbol.
+fn ambient_domain(py: Python<'_>) -> PyResult<Option<Domain>> {
     // Fast path. `pool.symbol` is a hot path — interning is measured directly
     // by `bench_codspeed.py::test_intern_symbol_cached` — and calling into
     // Python to ask for the ambient domain costs ~2 µs per symbol, which made
@@ -1436,14 +1451,18 @@ fn ambient_domain(py: Python<'_>) -> Option<Domain> {
     // The stack itself stays the single source of truth — this counts frames,
     // it does not mirror their contents.
     if ACTIVE_CONTEXT_FRAMES.load(Ordering::Acquire) == 0 {
-        return None;
+        return Ok(None);
     }
-    let module = py.import("alkahest._context").ok()?;
-    let value = module.call_method0("active_domain").ok()?;
+    let Ok(module) = py.import("alkahest._context") else {
+        return Ok(None);
+    };
+    let Ok(value) = module.call_method0("active_domain") else {
+        return Ok(None);
+    };
     if value.is_none() {
-        return None;
+        return Ok(None);
     }
-    parse_domain_arg(Some(&value)).ok()
+    parse_domain_arg(Some(&value)).map(Some)
 }
 
 /// Number of live `alkahest._context` frames, across every thread.
@@ -1485,7 +1504,7 @@ fn py_note_context_pop() {
 fn resolve_domain_arg(py: Python<'_>, ob: Option<&Bound<'_, PyAny>>) -> PyResult<Domain> {
     match ob.filter(|o| !o.is_none()) {
         Some(explicit) => parse_domain_arg(Some(explicit)),
-        None => Ok(ambient_domain(py).unwrap_or(Domain::Real)),
+        None => Ok(ambient_domain(py)?.unwrap_or(Domain::Real)),
     }
 }
 
@@ -3602,6 +3621,15 @@ impl PyAssumptions {
             pool,
             inner: CoreAssumptionContext::new(),
         }
+    }
+
+    /// The pool this context's predicates live in.
+    ///
+    /// `alkahest.context(pool=...)` reads it so a nested block that switches
+    /// pools does not inherit assumptions scoped to the outer one.
+    #[getter]
+    fn pool(&self, py: Python<'_>) -> Py<PyExprPool> {
+        self.pool.clone_ref(py)
     }
 
     /// Add a predicate to this context.
@@ -6481,11 +6509,14 @@ fn parse_gauss_point(ob: &Bound<'_, PyAny>) -> PyResult<GaussRat> {
     }
     if let Ok(c) = ob.cast::<PyComplex>() {
         let (re, im) = (c.real(), c.imag());
+        // Integral parts only, converted exactly: `re as i64` saturated at
+        // ±2⁶³, so `complex(1e19, 0)` named a different point. Every finite
+        // f64 is a dyadic rational, so `from_f64` is exact; non-finite parts
+        // fail `fract() == 0.0` and fall through to the error below.
         if re.fract() == 0.0 && im.fract() == 0.0 {
-            return Ok(GaussRat::from_re_im(
-                Rational::from(re as i64),
-                Rational::from(im as i64),
-            ));
+            if let (Some(re), Some(im)) = (Rational::from_f64(re), Rational::from_f64(im)) {
+                return Ok(GaussRat::from_re_im(re, im));
+            }
         }
     }
     Ok(GaussRat::from_re_im(

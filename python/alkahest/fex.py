@@ -2083,6 +2083,22 @@ def solve(
                 )
                 for r2 in refits:
                     consider(r2.e, r2.theta, r2.loss)
+        if not scored_here:
+            # Every candidate had a non-finite loss or saturated on the
+            # sample: nothing to pick from. Skip the proposal (as a failed
+            # transform is skipped) instead of raising a bare ValueError out
+            # of `min()`; if every proposal ends here, the search refuses with
+            # its own coded error below.
+            attempts.append(
+                {
+                    "proposal": prop.name,
+                    "skipped": "no candidate with a finite, unsaturated loss",
+                    "seconds": time.perf_counter() - ta,
+                }
+            )
+            if verbose:
+                print(attempts[-1])
+            continue
         # Exact in the searched variables first, then the original loss.
         exact = [c for c in scored_here if _accepts(c[1], accept_loss, c[4], max_param)]
 

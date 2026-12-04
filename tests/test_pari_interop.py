@@ -369,3 +369,18 @@ def test_modular_forms_bad_input_and_empty_space():
     assert m.dimension == 0
     assert m.orbits == []
     assert m.basis == []
+
+
+@needs_pari
+def test_undecided_pic0_order_is_not_claimed_infinite(monkeypatch):
+    # A point whose Pic^0 order computation fails is undecided; the flag used
+    # to be set True regardless.
+    def undecided(ainvs, pt):
+        raise RuntimeError("order computation failed")
+
+    monkeypatch.setattr(pari, "_pic0_order", undecided)
+    e = pari.elliptic_curve_invariants([0, 1, 1, -2, 0])
+    assert len(e.mw_points) == 2
+    assert e.verification["mw_points_on_curve"]
+    assert e.verification["mw_points_infinite_order_pic0"] is False
+    assert any("Pic^0 order undecided" in s for s in e.verification["not_checked"])
