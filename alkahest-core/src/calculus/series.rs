@@ -161,6 +161,13 @@ pub fn series(
     pool: &ExprPool,
 ) -> Result<Series, SeriesError> {
     let frame = enter_series_frame();
+    // A wall-clock trip predicted by an earlier, unrelated call (only `limit`
+    // clears it, and only for its own run) must not be attached to this
+    // series' refusal as a stale `E-BUDGET-*`. Inside a `limit` the trip
+    // belongs to that limit, which reads it on failure, so leave it.
+    if frame.outermost && !crate::calculus::limits::limit_in_progress() {
+        PREDICTED_WALL_TRIP.with(|c| c.set(None));
+    }
     // The ceiling is what makes the loop stoppable at all: `local_expansion` is
     // one uninterruptible call from here, so there is nowhere else to put a
     // checkpoint. Unlike `limit`'s, this one refuses instead of settling for
@@ -1959,6 +1966,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A wall-clock trip predicted by an earlier call used to survive until
+    /// the next `limit`, so a later *unbudgeted* `series` that hit the node
+    /// ceiling reported that stale `E-BUDGET-*` instead of `E-SERIES-003`.
+    #[test]
+    fn series_does_not_report_a_stale_predicted_wall_trip() {
+        use crate::errors::AlkahestError;
+        let p = ExprPool::new();
+        let t = p.symbol("t", Domain::Real);
+        let inner = p.add(vec![p.pow(t, p.integer(-2)), p.pow(t, p.integer(-1))]);
+        let ex = p.func("sqrt", vec![inner]);
+        PREDICTED_WALL_TRIP.with(|c| {
+            c.set(Some(crate::budget::BudgetError::WallClock {
+                limit: std::time::Duration::from_millis(1),
+                elapsed: std::time::Duration::from_millis(2),
+            }))
+        });
+        match series(ex, t, p.integer(0), 32, &p) {
+            Ok(_) => assert_eq!(take_series_refusal(), None),
+            Err(_) => {
+                let refusal = take_series_refusal().expect("work-ceiling refusal recorded");
+                assert_eq!(refusal.code(), "E-SERIES-003");
+                assert_eq!(refusal.budget(), None, "no budget was active");
+            }
+        }
+        // And a successful series clears it too.
+        PREDICTED_WALL_TRIP.with(|c| c.set(Some(crate::budget::BudgetError::Cancelled)));
+        series(p.func("exp", vec![t]), t, p.integer(0), 3, &p).unwrap();
+        assert_eq!(take_predicted_wall_trip(), None);
     }
 
     /// The carrier variant keeps its original meaning: `order == 0` is a user

@@ -58,11 +58,12 @@
 //! consistent system into an inconsistent-looking one.
 
 use crate::ball::{ArbBall, IntervalEval};
+use crate::eval::symbols::is_named_constant;
 use crate::kernel::{Domain, ExprData, ExprId, ExprPool};
 use crate::simplify::engine::{
     simplify, simplify_expanded, simplify_log_exp, simplify_trig_normal_form,
 };
-use rug::{Float, Rational};
+use rug::Rational;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt;
@@ -422,8 +423,9 @@ fn has_opaque_constant(pool: &ExprPool, e: ExprId, depth: u32) -> bool {
     }
     let next = depth + 1;
     match pool.get(e) {
-        ExprData::Integer(_) | ExprData::Rational(_) | ExprData::Float(_) => false,
-        ExprData::Symbol { ref name, .. } => OPAQUE_CONSTANTS.contains(&name.as_str()),
+        ExprData::Float(ref f) => !f.inner.is_finite(),
+        ExprData::Integer(_) | ExprData::Rational(_) => false,
+        ExprData::Symbol { ref name, .. } => is_opaque_symbol(pool, e, name),
         ExprData::Add(args) | ExprData::Mul(args) => {
             args.iter().any(|&a| has_opaque_constant(pool, a, next))
         }
@@ -688,12 +690,15 @@ fn ball_excludes_zero(ball: &ArbBall) -> bool {
 
 /// The free symbols of `e`, or `None` when `e` must not be probed at all.
 ///
-/// Returns `None` when the expression mentions a symbol whose *value* is fixed
-/// by mathematics rather than free to vary. Binding `pi` to an arbitrary sample
-/// would report `sin(pi)` as non-zero; binding the imaginary unit `I` to a real
-/// sample would report `I² + 1` as non-zero. Both would be exactly the silent
-/// error this module exists to prevent, so those expressions get no certificate.
-/// `pi` itself is the one constant handled properly, in [`sample_ball`].
+/// A symbol whose *value* is fixed by mathematics is never a free symbol.
+/// Binding `pi` (or `GoldenRatio`, `EulerGamma`, …) to an arbitrary sample
+/// would report `sin(pi)` or `log(GoldenRatio) − asinh(1/2)` as non-zero, so
+/// the named real constants of [`crate::eval::symbols::is_named_constant`] are
+/// left out of the list and the ball evaluator encloses them at their true
+/// values. Returns `None` — no certificate at all — when the expression
+/// mentions the imaginary unit (a real sample would report `I² + 1` as
+/// non-zero), a non-finite value (`∞`, a `NaN`/`inf` float), or one of the
+/// [`OPAQUE_CONSTANTS`] spellings.
 /// Returns the symbols together with the number of distinct DAG nodes walked,
 /// which is what [`MAX_PROBE_NODES`] bounds.
 fn probe_symbols(pool: &ExprPool, e: ExprId) -> Option<(Vec<ExprId>, usize)> {
@@ -705,7 +710,19 @@ fn probe_symbols(pool: &ExprPool, e: ExprId) -> Option<(Vec<ExprId>, usize)> {
 }
 
 /// Symbol names that denote a specific number and are not handled rigorously.
+///
+/// The kernel's own `∞` symbol is covered by the pool's non-finite flag (see
+/// [`is_opaque_symbol`]); these are the user-facing spellings that are plain
+/// symbols to the pool.
 const OPAQUE_CONSTANTS: &[&str] = &["oo", "inf", "infinity", "zoo", "nan", "NaN"];
+
+/// A symbol the probe must not bind to a sample *and* cannot enclose: the
+/// imaginary unit, the kernel's `∞`, or an [`OPAQUE_CONSTANTS`] spelling.
+fn is_opaque_symbol(pool: &ExprPool, e: ExprId, name: &str) -> bool {
+    pool.is_imaginary_unit(e)
+        || crate::kernel::is_non_finite_atom(pool, e)
+        || OPAQUE_CONSTANTS.contains(&name)
+}
 
 fn collect_symbols(
     pool: &ExprPool,
@@ -717,12 +734,18 @@ fn collect_symbols(
         return Some(());
     }
     match pool.get(e) {
+        ExprData::Float(ref f) if !f.inner.is_finite() => None,
         ExprData::Integer(_) | ExprData::Rational(_) | ExprData::Float(_) => Some(()),
         ExprData::Symbol { ref name, .. } => {
-            if pool.is_imaginary_unit(e) || OPAQUE_CONSTANTS.contains(&name.as_str()) {
+            if is_opaque_symbol(pool, e, name) {
                 return None;
             }
-            out.push(e);
+            // A named constant is resolved by the ball evaluator itself
+            // (`named_constant_ball`); binding it to a sample would turn a
+            // true zero into a "certified" non-zero.
+            if !is_named_constant(e, pool) {
+                out.push(e);
+            }
             Some(())
         }
         ExprData::Add(args) | ExprData::Mul(args) => {
@@ -778,12 +801,6 @@ fn collect_symbols(
 /// the values. This is the substantive half of supporting the generic symbolic
 /// matrix; raising [`MAX_PROBE_SYMBOLS`] alone only got as far as *trying*.
 fn sample_ball(pool: &ExprPool, sym: ExprId, index: usize, round: usize) -> ArbBall {
-    if pool.with(
-        sym,
-        |data| matches!(data, ExprData::Symbol { name, .. } if name.as_str() == "pi"),
-    ) {
-        return pi_ball();
-    }
     let integral = pool.with(sym, |data| {
         matches!(
             data,
@@ -824,24 +841,6 @@ fn scrambled(index: usize, round: usize) -> i64 {
     x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^= x >> 31;
     (x % 7919) as i64
-}
-
-/// An enclosure of π that is honest about its own error.
-///
-/// `ArbBall::from_f64` would claim radius `0`, i.e. that the sample *is* π, and
-/// the enclosure would then no longer be rigorous.
-fn pi_ball() -> ArbBall {
-    // Same construction as `ArbBall::from_rational`: round at working
-    // precision, then take the distance to a much more accurate value as the
-    // radius.
-    let mid = Float::with_val(PROBE_PREC, rug::float::Constant::Pi);
-    let accurate = Float::with_val(PROBE_PREC * 2, rug::float::Constant::Pi);
-    let rad = Float::with_val(PROBE_PREC, &accurate - &mid).abs();
-    ArbBall {
-        mid,
-        rad,
-        prec: PROBE_PREC,
-    }
 }
 
 #[cfg(test)]
@@ -910,6 +909,61 @@ mod tests {
         let i = pool.imaginary_unit();
         let e = pool.add(vec![pool.mul(vec![i, i]), pool.integer(1_i32)]);
         assert_ne!(zero_status(&pool, e), ZeroStatus::NonZero);
+    }
+
+    /// `log(φ) = asinh(1/2)` exactly. Sampling `GoldenRatio` as a free
+    /// variable "certified" the difference non-zero, so
+    /// `Matrix([[log(GoldenRatio) - asinh(1/2)]]).rank()` was 1.
+    #[test]
+    fn named_constants_are_not_sampled_as_variables() {
+        let pool = p();
+        let phi = pool.symbol("GoldenRatio", Domain::Real);
+        let e = pool.add(vec![
+            pool.func("log", vec![phi]),
+            pool.mul(vec![
+                pool.integer(-1_i32),
+                pool.func("asinh", vec![pool.rational(1_i32, 2_i32)]),
+            ]),
+        ]);
+        assert_ne!(zero_status(&pool, e), ZeroStatus::NonZero);
+        // φ² − φ − 1 = 0 likewise.
+        let quad = pool.add(vec![
+            pool.pow(phi, pool.integer(2_i32)),
+            pool.mul(vec![pool.integer(-1_i32), phi]),
+            pool.integer(-1_i32),
+        ]);
+        assert_ne!(zero_status(&pool, quad), ZeroStatus::NonZero);
+        // The constants are still evaluated — at their true values — so a
+        // genuinely non-zero constant expression keeps its certificate.
+        for name in ["GoldenRatio", "EulerGamma", "Catalan", "pi"] {
+            let c = pool.symbol(name, Domain::Real);
+            let e = pool.add(vec![c, pool.integer(-3_i32)]);
+            assert_eq!(zero_status(&pool, e), ZeroStatus::NonZero, "{name} - 3");
+        }
+        // And `γ − 0.5772156649` is tiny but non-zero; a sampled `γ` could
+        // only get this right by accident.
+        let gamma = pool.symbol("EulerGamma", Domain::Real);
+        let near = pool.add(vec![
+            gamma,
+            pool.mul(vec![
+                pool.integer(-1_i32),
+                pool.rational(5_772_156_649_i64, 10_000_000_000_i64),
+            ]),
+        ]);
+        assert_eq!(zero_status(&pool, near), ZeroStatus::NonZero);
+    }
+
+    /// The kernel's `∞` has no ball; `exp(∞)` must not be called non-zero by
+    /// the structural rule, nor `∞` sampled as a variable.
+    #[test]
+    fn kernel_infinity_is_opaque() {
+        let pool = p();
+        let inf = pool.pos_infinity();
+        let x = pool.symbol("x", Domain::Real);
+        let e = pool.add(vec![inf, pool.mul(vec![pool.integer(-1_i32), x])]);
+        assert!(probe_symbols(&pool, e).is_none());
+        let neg = pool.mul(vec![pool.integer(-1_i32), inf]);
+        assert!(has_opaque_constant(&pool, pool.func("exp", vec![neg]), 0));
     }
 
     #[test]

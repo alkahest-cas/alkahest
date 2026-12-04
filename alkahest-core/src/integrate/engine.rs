@@ -4432,8 +4432,12 @@ fn definite_via_ftc_once(
         )));
     }
 
+    // The reality gate presumes a real integrand. A non-real *constant* part
+    // (`∫ (1/x + tanh(i)) dx`) makes a non-real FTC value the right answer;
+    // the pole scans above already look past such constants.
     if extended_numeric_bound(lower, pool).is_some()
         && extended_numeric_bound(upper, pool).is_some()
+        && !has_non_real_constant_part(expr, var, pool)
     {
         if let Some(reason) = non_real_closed_form(simplified.value, pool) {
             return Err(IntegrationError::NotImplemented(format!(
@@ -4487,6 +4491,26 @@ fn non_real_closed_form(expr: ExprId, pool: &ExprPool) -> Option<&'static str> {
             _ => None,
         },
     }
+}
+
+/// Whether some `var`-free summand of `expr`, or `var`-free factor of a
+/// summand, is a closed form that [`non_real_closed_form`] reports as not a
+/// finite real (a non-real constant such as `tanh(√−1)`).
+fn has_non_real_constant_part(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
+    let simplified = simplify(expr, pool).value;
+    let terms = match pool.get(simplified) {
+        ExprData::Add(xs) => xs,
+        _ => vec![simplified],
+    };
+    terms.into_iter().any(|t| {
+        let parts = match pool.get(t) {
+            ExprData::Mul(fs) => fs,
+            _ => vec![t],
+        };
+        parts
+            .into_iter()
+            .any(|f| !mentions_var(f, var, pool) && non_real_closed_form(f, pool).is_some())
+    })
 }
 
 /// Number of grid samples used to look for a blow-up of the integrand.

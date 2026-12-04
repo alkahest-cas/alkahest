@@ -992,6 +992,42 @@ mod tests {
     ///
     /// This is the routine `rational_canonical_form` reads its invariant
     /// factors off, and its only test was `diag(x, x)`.
+    /// `diag(x, x+1)` is coprime on the diagonal, so it runs the divisibility
+    /// fix-up that the random matrices above normally skip. That branch used
+    /// to scale `col_j` by `−β` instead of adding `−β·col_i` to it, giving
+    /// `det V = −(x+1)` and `U·M·V ≠ S`.
+    #[test]
+    fn smith_form_poly_divisibility_fixup_keeps_v_unimodular() {
+        let x = RatUniPoly {
+            coeffs: vec![Rational::from(0), Rational::from(1)],
+        };
+        let x1 = RatUniPoly {
+            coeffs: vec![Rational::from(1), Rational::from(1)],
+        };
+        let m = PolyMatrixQ::from_nested(vec![
+            vec![x.clone(), RatUniPoly::zero()],
+            vec![RatUniPoly::zero(), x1.clone()],
+        ])
+        .unwrap();
+        let (s, u, v) = smith_form_poly(&m);
+        assert_eq!(u.mul(&m).unwrap().mul(&v).unwrap(), s, "S = U·M·V");
+        for (name, t) in [("U", &u), ("V", &v)] {
+            let d = poly_det(&poly_rows(t));
+            assert!(
+                !d.is_zero() && d.degree() == 0,
+                "det {name} must be a non-zero constant, got degree {}",
+                d.degree()
+            );
+        }
+        // S = diag(1, x(x+1)) up to units.
+        assert_eq!(s.get(0, 0).clone().trim().degree(), 0);
+        assert!(!s.get(0, 0).clone().trim().is_zero());
+        let prod = (&x * &x1).trim();
+        let (_, r) = RatUniPoly::div_rem(&s.get(1, 1).clone().trim(), &prod);
+        assert!(r.trim().is_zero());
+        assert_eq!(s.get(1, 1).clone().trim().degree(), 2);
+    }
+
     #[test]
     fn smith_form_poly_is_a_unimodular_equivalence() {
         let mut st = 0x1357_9BDF_2468_ACE0u64;

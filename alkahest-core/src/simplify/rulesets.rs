@@ -57,9 +57,18 @@ fn is_real_valued(expr: ExprId, pool: &ExprPool) -> bool {
                 // conservatively refuse rather than prove the argument's range.
                 "asin" | "arcsin" | "acos" | "arccos" | "acosh" | "arccosh" | "atanh"
                 | "arctanh" => false,
-                // Remaining functions (exp, sin, cos, sinh, cosh, tan, …) are
-                // real-valued on real arguments.
-                _ => args.iter().all(|&a| is_real_valued(a, pool)),
+                // Functions known to map real arguments to real values (where
+                // defined). Anything else — a complex-valued special function
+                // such as `hankel1`, an unregistered or undefined `f(x)` — is
+                // not assumed real: `hankel1(0, x)` is complex for real `x`,
+                // and `log(exp(hankel1(0, x))) → hankel1(0, x)` was wrong.
+                "exp" | "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "sinh" | "cosh"
+                | "tanh" | "coth" | "sech" | "csch" | "atan" | "arctan" | "acot" | "arccot"
+                | "asinh" | "arcsinh" | "atan2" | "abs" | "sign" | "floor" | "ceiling" | "ceil"
+                | "erf" | "erfc" | "heaviside" | "min" | "max" => {
+                    args.iter().all(|&a| is_real_valued(a, pool))
+                }
+                _ => false,
             }
         }
         ExprData::Pow { base, exp } => {
@@ -2611,6 +2620,36 @@ mod tests {
         let expr = pool.func("log", vec![pool.func("exp", vec![root])]);
         let r = simplify_with(expr, &pool, &log_exp_rules(), SimplifyConfig::default());
         assert_eq!(r.value, expr, "got {}", pool.display(r.value));
+    }
+
+    /// `hankel1(0, x)` is complex for real `x`, and an unregistered `f(x)` may
+    /// be; `is_real_valued` used to call both real because their arguments
+    /// are, and `log(exp(hankel1(0, x)))` folded to `hankel1(0, x)`.
+    #[test]
+    fn log_of_exp_stays_for_complex_valued_or_unknown_functions() {
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        for f in [
+            pool.func("hankel1", vec![pool.integer(0_i32), x]),
+            pool.func("hankel2", vec![pool.integer(0_i32), x]),
+            pool.func("mystery", vec![x]),
+        ] {
+            let expr = pool.func("log", vec![pool.func("exp", vec![f])]);
+            let r = simplify_with(expr, &pool, &log_exp_rules(), SimplifyConfig::default());
+            assert_eq!(r.value, expr, "got {}", pool.display(r.value));
+            let full = crate::simplify::simplify_full(expr, &pool);
+            assert_ne!(
+                full.value,
+                f,
+                "simplify_full folded log(exp({}))",
+                pool.display(f)
+            );
+        }
+        // A real-on-reals function still folds.
+        let s = pool.func("sin", vec![x]);
+        let expr = pool.func("log", vec![pool.func("exp", vec![s])]);
+        let r = simplify_with(expr, &pool, &log_exp_rules(), SimplifyConfig::default());
+        assert_eq!(r.value, s, "got {}", pool.display(r.value));
     }
 
     #[test]

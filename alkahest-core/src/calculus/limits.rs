@@ -175,6 +175,11 @@ fn enter_work_frame(pool: &ExprPool) -> WorkFrame {
     })
 }
 
+/// `true` while a [`limit`] call is running on this thread (at any depth).
+pub(crate) fn limit_in_progress() -> bool {
+    WORK_BASELINE.with(|c| c.get().is_some())
+}
+
 /// `true` once this `limit` call has interned more than
 /// [`MAX_LIMIT_POOL_GROWTH`] nodes.
 fn work_exhausted(pool: &ExprPool) -> bool {
@@ -2982,20 +2987,28 @@ fn try_lhopital(
         }
     }
 
-    let dn = diff(nume, var, pool)?.value;
-    let dd = diff(deno, var, pool)?.value;
+    // A failed sub-problem means "this rule does not apply", as for every
+    // other rule here (see [`attribute_failure`]): the cascade's later rules
+    // still get their turn. Two failures are conclusions rather than
+    // non-applicability and still propagate — running out of room
+    // (`DepthExceeded`, or any failure once the budget / work ceiling has
+    // tripped), and `NeedsOneSided`: L'Hôpital holds for one-sided limits,
+    // infinite ones included, so when `f'/g'` tends to different infinities
+    // from the two sides so does `f/g`.
+    let (Ok(dn), Ok(dd)) = (diff(nume, var, pool), diff(deno, var, pool)) else {
+        return Ok(None);
+    };
+    let (dn, dd) = (dn.value, dd.value);
     if dn == nume && dd == deno {
         return Ok(None);
     }
     let quot = rational_quotient(dn, dd, pool);
-    Ok(Some(limit_inner(
-        quot,
-        var,
-        point,
-        direction,
-        pool,
-        depth + 1,
-    )?))
+    match limit_inner(quot, var, point, direction, pool, depth + 1) {
+        Ok(v) => Ok(Some(v)),
+        Err(e @ (LimitError::DepthExceeded | LimitError::NeedsOneSided)) => Err(e),
+        Err(e) if BUDGET_TRIP.with(|c| c.get()).is_some() || work_exhausted(pool) => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// `true` when `expr → 0` as `var → point`, as L'Hôpital needs of both parts.
@@ -3391,6 +3404,27 @@ mod lcm_small_tests {
 mod tests {
     use super::*;
     use crate::kernel::Domain;
+
+    /// A failed L'Hôpital sub-limit means "this rule does not apply", so the
+    /// cascade's later rules still run. `(x + x²·sin(1/x))/x` at `0` is `0/0`,
+    /// and `f'/g' = 1 + 2x·sin(1/x) − cos(1/x)` has no limit: the rule must
+    /// decline (`Ok(None)`), where it used to abort the whole limit with that
+    /// sub-limit's `Unsupported`.
+    #[test]
+    fn lhopital_declines_when_its_sub_limit_fails() {
+        let pool = ExprPool::new();
+        let x = pool.symbol("x", Domain::Real);
+        let wiggle = pool.mul(vec![
+            pool.pow(x, pool.integer(2)),
+            pool.func("sin", vec![pool.pow(x, pool.integer(-1))]),
+        ]);
+        let expr = pool.mul(vec![
+            pool.add(vec![x, wiggle]),
+            pool.pow(x, pool.integer(-1)),
+        ]);
+        let r = try_lhopital(expr, x, pool.integer(0), LimitDirection::Plus, &pool, 0);
+        assert!(matches!(r, Ok(None)), "{r:?}");
+    }
 
     /// report10-21 N12: `(σ·√0)⁻¹` is not a value however `σ` is chosen, and
     /// the numeric half of the usability check cannot see it (it has `σ` in

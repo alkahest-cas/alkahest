@@ -381,14 +381,18 @@ fn assumed_sign_at(expr: ExprId, pool: &ExprPool, depth: u32) -> Option<Sign> {
                 // An odd power preserves the base's sign; `x^{-1}` too.
                 return base_sign;
             }
-            // A positive base raised to anything real stays positive.
+            // A positive base raised to anything real stays positive — and
+            // only to something real: `2^i` is not a positive number.
             match base_sign {
-                Some(Sign::Positive) => Some(Sign::Positive),
+                Some(Sign::Positive) if provably_real(exp, pool, depth + 1) => Some(Sign::Positive),
                 _ => None,
             }
         }
         ExprData::Func { name, args } => match name.as_str() {
-            "exp" | "cosh" => Some(Sign::Positive),
+            // Positive on the real line only: `exp(iπ) = −1`, `cosh(iπ) = −1`.
+            "exp" | "cosh" if args.len() == 1 && provably_real(args[0], pool, depth + 1) => {
+                Some(Sign::Positive)
+            }
             // `log x` has the sign of `x − 1`, for a real `x > 0`.
             "log" | "ln" if args.len() == 1 => {
                 let shifted = pool.add(vec![args[0], pool.integer(-1_i32)]);
@@ -411,6 +415,45 @@ fn assumed_sign_at(expr: ExprId, pool: &ExprPool, depth: u32) -> Option<Sign> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// Whether `expr` is certainly a real number (`false` = not established).
+///
+/// A decided sign is a proof of reality; otherwise the structure has to show
+/// it: real literals, real-domain symbols, sums and products of reals, a real
+/// base to an integer power, a positive base to a real power, and functions
+/// that map the whole real line into ℝ.
+fn provably_real(expr: ExprId, pool: &ExprPool, depth: u32) -> bool {
+    if depth > MAX_SIGN_DEPTH {
+        return false;
+    }
+    match pool.get(expr) {
+        ExprData::Integer(_) | ExprData::Rational(_) => true,
+        ExprData::Float(f) => f.inner.is_finite(),
+        ExprData::Symbol { domain, .. } => {
+            matches!(
+                domain,
+                Domain::Real | Domain::Integer | Domain::Positive | Domain::NonNegative
+            ) || stated_sign(expr, pool).is_some()
+        }
+        ExprData::Add(xs) | ExprData::Mul(xs) => {
+            xs.iter().all(|&x| provably_real(x, pool, depth + 1))
+        }
+        ExprData::Pow { base, exp } => {
+            let int_exp = matches!(pool.get(exp), ExprData::Integer(_));
+            (int_exp && provably_real(base, pool, depth + 1))
+                || (assumed_sign_at(base, pool, depth + 1) == Some(Sign::Positive)
+                    && provably_real(exp, pool, depth + 1))
+        }
+        ExprData::Func { name, args } => {
+            matches!(
+                name.as_str(),
+                "exp" | "sin" | "cos" | "sinh" | "cosh" | "tanh" | "atan" | "abs" | "erf"
+            ) && args.len() == 1
+                && provably_real(args[0], pool, depth + 1)
+        }
+        _ => false,
     }
 }
 
@@ -905,6 +948,50 @@ pub(crate) fn collect_static_domain_facts_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `exp`, `cosh` and `b^e` (`b > 0`) are positive only on real arguments:
+    /// `exp(iπ) = cosh(iπ) = −1` and `2^i` is not real. These used to be
+    /// reported `Positive` whatever the argument.
+    #[test]
+    fn exp_and_cosh_are_positive_only_on_real_arguments() {
+        let pool = ExprPool::new();
+        let x = pool.symbol("x", Domain::Real);
+        let z = pool.symbol("z", Domain::Complex);
+        let w = pool.symbol("w", Domain::NonZero);
+        let i = pool.imaginary_unit();
+        for f in ["exp", "cosh"] {
+            assert_eq!(
+                assumed_sign(pool.func(f, vec![x]), &pool),
+                Some(Sign::Positive)
+            );
+            let real_arg = pool.add(vec![
+                pool.func("sin", vec![x]),
+                pool.pow(x, pool.integer(2_i32)),
+            ]);
+            assert_eq!(
+                assumed_sign(pool.func(f, vec![real_arg]), &pool),
+                Some(Sign::Positive)
+            );
+            for bad in [
+                z,
+                w,
+                i,
+                pool.mul(vec![i, x]),
+                pool.func("hankel1", vec![pool.integer(0_i32), x]),
+            ] {
+                assert_eq!(assumed_sign(pool.func(f, vec![bad]), &pool), None, "{f}");
+            }
+        }
+        let two = pool.integer(2_i32);
+        assert_eq!(assumed_sign(pool.pow(two, x), &pool), Some(Sign::Positive));
+        assert_eq!(assumed_sign(pool.pow(two, z), &pool), None);
+        assert_eq!(assumed_sign(pool.pow(two, i), &pool), None);
+        // A product with such a factor is undecided, not positive.
+        assert_eq!(
+            assumed_sign(pool.mul(vec![pool.func("exp", vec![z]), two]), &pool),
+            None
+        );
+    }
 
     #[test]
     fn positive_refinement_enables_conditional_rewrites() {

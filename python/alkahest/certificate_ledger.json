@@ -79,7 +79,8 @@
       },
       "blocking_rules": [
         "diff_log",
-        "diff_nonsmooth"
+        "diff_nonsmooth",
+        "nonsmooth_a_e"
       ],
       "examples": [
         "log(abs(x))"
@@ -850,6 +851,7 @@
       "blocking_rules": [
         "diff_log",
         "diff_nonsmooth",
+        "nonsmooth_a_e",
         "product_rule"
       ],
       "examples": [
@@ -876,6 +878,7 @@
       "blocking_rules": [
         "diff_log",
         "diff_nonsmooth",
+        "nonsmooth_a_e",
         "product_rule"
       ],
       "examples": [
@@ -1539,6 +1542,7 @@
       "blocking_rules": [
         "diff_log",
         "diff_nonsmooth",
+        "nonsmooth_a_e",
         "product_rule",
         "sum_rule"
       ],
@@ -1566,6 +1570,7 @@
       "blocking_rules": [
         "diff_log",
         "diff_nonsmooth",
+        "nonsmooth_a_e",
         "power_rule",
         "product_rule",
         "sum_rule"
@@ -1594,6 +1599,7 @@
       "blocking_rules": [
         "diff_log",
         "diff_nonsmooth",
+        "nonsmooth_a_e",
         "product_rule",
         "sum_rule"
       ],
