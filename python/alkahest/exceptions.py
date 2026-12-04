@@ -1502,13 +1502,17 @@ _NATIVE_REEXPORTS = (
     "UnitError",
 )
 
-try:
-    from . import alkahest as _native
-except ImportError:  # pragma: no cover - pure-Python fallback (no extension)
-    _native = None
 
-for _name in _NATIVE_REEXPORTS:
-    _cls = getattr(_native, _name, None)
-    if _cls is not None:
-        globals()[_name] = _cls
-del _name, _cls, _native
+def _bind_native_reexports() -> None:
+    try:
+        from . import alkahest as native
+    except ImportError:  # pragma: no cover - pure-Python fallback (no extension)
+        return
+    for name in _NATIVE_REEXPORTS:
+        cls = getattr(native, name, None)
+        if cls is not None:
+            globals()[name] = cls
+
+
+_bind_native_reexports()
+del _bind_native_reexports
