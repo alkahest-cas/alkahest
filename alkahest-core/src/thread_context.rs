@@ -4,8 +4,8 @@
 //! thread-locals: the active [`crate::budget`] frame (and whether interrupt
 //! points are armed), and the ambient assumptions of
 //! [`crate::simplify::assumptions::enter_assumptions`]. A thread that moves
-//! work elsewhere — a fresh stack segment in [`crate::simplify::stack`], a rayon
-//! worker in [`crate::simplify::parallel`] or [`crate::simplify::redex`] — must
+//! work elsewhere — a fresh stack segment in `simplify::stack`, a rayon
+//! worker in `simplify::parallel` or `simplify::redex` — must
 //! carry them, or the work below the hand-off runs unbudgeted and forgets
 //! `assuming(x > 0)`.
 //!
@@ -15,6 +15,9 @@
 //! thread, once the workers are joined) charges the steps the workers spent to
 //! the captured budget frame and passes on a trip they recorded under an
 //! armed block — so a hand-off is invisible to the budget's accounting.
+//!
+//! Public so that a binding which moves a call onto a worker thread of its own
+//! (the Python layer's interruptible workers) can carry the same state.
 //!
 //! Memo tables are deliberately not carried: a memo is keyed by the thread
 //! that fills it, and sharing one would need locking that costs more than the
@@ -27,14 +30,14 @@ use crate::simplify::assumptions::{AmbientScope, AmbientSnapshot};
 /// The ambient state of one thread, for the threads it hands work to.
 ///
 /// `Send + Sync`: one capture may be entered by several workers at once.
-pub(crate) struct ThreadContext {
+pub struct ThreadContext {
     budget: Handoff,
     ambient: AmbientSnapshot,
 }
 
 /// The state a [`ThreadContext`] put in place; restores the thread on drop.
 #[must_use = "the context is only in place while the guard lives"]
-pub(crate) struct Entered<'a> {
+pub struct Entered<'a> {
     // Dropped in declaration order: assumptions first, then the budget frame —
     // the reverse of `enter`.
     _ambient: AmbientScope,
@@ -43,7 +46,7 @@ pub(crate) struct Entered<'a> {
 
 impl ThreadContext {
     /// Snapshot the current thread's budget frame and ambient assumptions.
-    pub(crate) fn capture() -> Self {
+    pub fn capture() -> Self {
         ThreadContext {
             budget: Handoff::capture(),
             ambient: AmbientSnapshot::capture(),
@@ -52,7 +55,7 @@ impl ThreadContext {
 
     /// Put the captured state in place on the current thread until the guard
     /// is dropped.
-    pub(crate) fn enter(&self) -> Entered<'_> {
+    pub fn enter(&self) -> Entered<'_> {
         let budget = self.budget.enter();
         let ambient = self.ambient.enter();
         Entered {
@@ -62,8 +65,7 @@ impl ThreadContext {
     }
 
     /// Run `f` under the captured state.
-    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-    pub(crate) fn run<R>(&self, f: impl FnOnce() -> R) -> R {
+    pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
         let _entered = self.enter();
         f()
     }
