@@ -11,6 +11,69 @@ use crate::simplify::zero::{zero_test, ZeroStatus};
 
 use super::super::jet::{push_children, symbols_of};
 
+/// How hard the `pdsolve` helpers try: whether the special-function
+/// quadratures ([`special_quadrature`]) and the power-normalising retry of
+/// [`is_zero`] are enabled, and whether either has produced a result.
+///
+/// The dispatcher owns one in its `Ctx` and runs a tier first with
+/// [`Quadrature::standard`]; when that tier used either and none of its
+/// candidates verified, it runs the tier again with
+/// [`Quadrature::without_special`] (an unevaluated integral that verifies
+/// beats a closed form the final zero test cannot confirm).
+///
+/// Clones share the "used" mark, so a tier can hand copies to helpers that
+/// outlive a borrow of the `Ctx` (an atomic, so `Ctx` stays `Send + Sync`).
+#[derive(Clone, Debug)]
+pub(crate) struct Quadrature {
+    special: bool,
+    used: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Quadrature {
+    /// Everything enabled.
+    pub(crate) fn standard() -> Self {
+        Quadrature {
+            special: true,
+            used: Default::default(),
+        }
+    }
+
+    /// No special-function quadratures, no power-normalising zero test.
+    pub(crate) fn without_special() -> Self {
+        Quadrature {
+            special: false,
+            used: Default::default(),
+        }
+    }
+
+    /// Whether a special quadrature or the power-normalising retry produced
+    /// a result since the last call (clears the mark).
+    pub(crate) fn take_used(&self) -> bool {
+        self.used.swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// The policy-dependent helpers with [`Quadrature::standard`], for the PDE
+/// modules outside the `pdsolve` dispatcher (symmetries, conservation laws,
+/// reductions), which have no tier retry.
+pub(crate) mod standard {
+    use crate::kernel::{ExprId, ExprPool};
+
+    use super::Quadrature;
+
+    pub(crate) fn is_zero(e: ExprId, pool: &ExprPool) -> bool {
+        super::is_zero(&Quadrature::standard(), e, pool)
+    }
+
+    pub(crate) fn isolate(eq: ExprId, v: ExprId, pool: &ExprPool) -> Vec<ExprId> {
+        super::isolate(&Quadrature::standard(), eq, v, pool)
+    }
+
+    pub(crate) fn integrate(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
+        super::integrate(&Quadrature::standard(), e, v, pool)
+    }
+}
+
 pub(crate) fn simp(e: ExprId, pool: &ExprPool) -> ExprId {
     simplify(e, pool).value
 }
@@ -37,7 +100,7 @@ pub(crate) fn d(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
 }
 
 /// Proved identically zero (symbolic; numeric evidence never counts).
-pub(crate) fn is_zero(e: ExprId, pool: &ExprPool) -> bool {
+pub(crate) fn is_zero(pol: &Quadrature, e: ExprId, pool: &ExprPool) -> bool {
     let s = simp(e, pool);
     if s == pool.integer(0) {
         return true;
@@ -53,13 +116,13 @@ pub(crate) fn is_zero(e: ExprId, pool: &ExprPool) -> bool {
     // The same expression with powers merged (identities only; see
     // `normalize_powers`), which the normal form does not do for symbolic
     // exponents.
-    if !SPECIAL_QUADRATURE.with(|c| c.get().0) {
+    if !pol.special {
         return false;
     }
     let n = crate::pde::verify::normalize_powers(s, pool);
     let ok = n != s && zero_test(n, pool, None).status == ZeroStatus::ProvedZero;
     if ok {
-        SPECIAL_QUADRATURE.with(|c| c.set((true, true)));
+        pol.used.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     ok
 }
@@ -68,17 +131,17 @@ pub(crate) fn is_zero(e: ExprId, pool: &ExprPool) -> bool {
 /// integrals are alpha-normalised, the expression distributed, and
 /// `Σ cᵢ ∫ fᵢ` combined into one integral before the zero test (as in
 /// verification).
-pub(crate) fn is_zero_with_integrals(e: ExprId, pool: &ExprPool) -> bool {
+pub(crate) fn is_zero_with_integrals(pol: &Quadrature, e: ExprId, pool: &ExprPool) -> bool {
     if !crate::pde::integral::has_integral(e, pool) {
-        return is_zero(e, pool);
+        return is_zero(pol, e, pool);
     }
-    if is_zero(e, pool) {
+    if is_zero(pol, e, pool) {
         return true;
     }
     let a = crate::pde::integral::alpha_normalize_integrals(e, pool);
     let x = crate::simplify::engine::simplify_expanded(a, pool).value;
     let c = crate::pde::integral::combine_integrals(x, pool);
-    is_zero(c, pool)
+    is_zero(pol, c, pool)
 }
 
 pub(crate) fn is_number(e: ExprId, pool: &ExprPool) -> bool {
@@ -206,7 +269,7 @@ pub(crate) fn as_rational(e: ExprId, pool: &ExprPool) -> Option<rug::Rational> {
 /// (2) structural peeling of invertible heads, (3) the polynomial /
 /// transcendental solver when available.  Candidates are **not** verified
 /// here; every caller substitutes them back (or verifies the final answer).
-pub(crate) fn isolate(eq: ExprId, v: ExprId, pool: &ExprPool) -> Vec<ExprId> {
+pub(crate) fn isolate(pol: &Quadrature, eq: ExprId, v: ExprId, pool: &ExprPool) -> Vec<ExprId> {
     let eq = simp(eq, pool);
     if !contains(eq, v, pool) {
         return Vec::new();
@@ -214,7 +277,7 @@ pub(crate) fn isolate(eq: ExprId, v: ExprId, pool: &ExprPool) -> Vec<ExprId> {
     let mut out = Vec::new();
     // 1. Linear in v.
     if let Some(dv) = d(eq, v, pool) {
-        if !contains(dv, v, pool) && !is_zero(dv, pool) {
+        if !contains(dv, v, pool) && !is_zero(pol, dv, pool) {
             let at0 = simp(subs1(eq, v, pool.integer(0), pool), pool);
             let sol = simp(neg(div(at0, dv, pool), pool), pool);
             if !contains(sol, v, pool) {
@@ -248,7 +311,7 @@ pub(crate) fn isolate(eq: ExprId, v: ExprId, pool: &ExprPool) -> Vec<ExprId> {
                     // Several terms: try linearity of the combined form.
                     let comb = simp(sub(lhs, rhs, pool), pool);
                     if let Some(dv) = d(comb, v, pool) {
-                        if !contains(dv, v, pool) && !is_zero(dv, pool) {
+                        if !contains(dv, v, pool) && !is_zero(pol, dv, pool) {
                             let at0 = simp(subs1(comb, v, pool.integer(0), pool), pool);
                             let s = simp(neg(div(at0, dv, pool), pool), pool);
                             if !contains(s, v, pool) && !out.contains(&s) {
@@ -412,8 +475,13 @@ fn solver_isolate(eq: ExprId, v: ExprId, pool: &ExprPool) -> Vec<ExprId> {
 
 /// The first candidate of [`isolate`] that is free of `v`, preferring ones
 /// without `RootOf`, Lambert-W or a periodic index.
-pub(crate) fn isolate_one(eq: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
-    let c = isolate(eq, v, pool);
+pub(crate) fn isolate_one(
+    pol: &Quadrature,
+    eq: ExprId,
+    v: ExprId,
+    pool: &ExprPool,
+) -> Option<ExprId> {
+    let c = isolate(pol, eq, v, pool);
     c.into_iter().min_by_key(|&s| pool.depth(s))
 }
 
@@ -423,11 +491,17 @@ pub(crate) fn isolate_one(eq: ExprId, v: ExprId, pool: &ExprPool) -> Option<Expr
 
 /// `∫ e dv` (no constant) through the verified integrator; `None` on any
 /// refusal.  A free-of-`v` integrand is done directly.
-pub(crate) fn integrate(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
-    integrate_depth(e, v, 2, pool)
+pub(crate) fn integrate(pol: &Quadrature, e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
+    integrate_depth(pol, e, v, 2, pool)
 }
 
-fn integrate_depth(e: ExprId, v: ExprId, depth: u32, pool: &ExprPool) -> Option<ExprId> {
+fn integrate_depth(
+    pol: &Quadrature,
+    e: ExprId,
+    v: ExprId,
+    depth: u32,
+    pool: &ExprPool,
+) -> Option<ExprId> {
     let e = simp(e, pool);
     if e == pool.integer(0) {
         return Some(e);
@@ -455,19 +529,19 @@ fn integrate_depth(e: ExprId, v: ExprId, depth: u32, pool: &ExprPool) -> Option<
             return Some(r);
         }
     }
-    if let Some(r) = special_quadrature(t, v, pool) {
+    if let Some(r) = special_quadrature(pol, t, v, pool) {
         return Some(r);
     }
     if depth > 0 && pool.depth(t) < 14 {
         let ex = crate::simplify::engine::simplify_expanded(t, pool).value;
         if ex != t && ex != e {
             if let ExprData::Add(_) = pool.get(ex) {
-                if let Some(r) = integrate_depth(ex, v, depth - 1, pool) {
+                if let Some(r) = integrate_depth(pol, ex, v, depth - 1, pool) {
                     return Some(r);
                 }
             }
         }
-        if let Some(r) = exp_substitution(t, v, pool) {
+        if let Some(r) = exp_substitution(pol, t, v, pool) {
             return Some(r);
         }
         let tc = rewrite_tan(t, pool);
@@ -483,12 +557,12 @@ fn integrate_depth(e: ExprId, v: ExprId, depth: u32, pool: &ExprPool) -> Option<
     if let ExprData::Add(xs) = pool.get(e) {
         let mut parts = Vec::new();
         for x in xs {
-            parts.push(integrate_depth(x, v, depth, pool)?);
+            parts.push(integrate_depth(pol, x, v, depth, pool)?);
         }
         return Some(simp(pool.add(parts), pool));
     }
     if depth > 0 {
-        if let Some(r) = by_parts(e, v, depth, pool) {
+        if let Some(r) = by_parts(pol, e, v, depth, pool) {
             return Some(r);
         }
     }
@@ -509,11 +583,11 @@ fn integrate_depth(e: ExprId, v: ExprId, depth: u32, pool: &ExprPool) -> Option<
         _ => return None,
     };
     let a = d(base, v, pool)?;
-    if contains(a, v, pool) || is_zero(a, pool) {
+    if contains(a, v, pool) || is_zero(pol, a, pool) {
         return None;
     }
     let n1 = simp(pool.add(vec![n, pool.integer(1)]), pool);
-    if is_zero(n1, pool) {
+    if is_zero(pol, n1, pool) {
         let r = div(pool.func("log", vec![base]), a, pool);
         return Some(simp(pool.mul(vec![coef, r]), pool));
     }
@@ -526,8 +600,8 @@ fn integrate_depth(e: ExprId, v: ExprId, depth: u32, pool: &ExprPool) -> Option<
 /// answers containing it are verified exactly through the fundamental
 /// theorem of calculus.  The lower limit is the first of `1, 0, 2, −1` where
 /// the integrand evaluates to a finite number at a sample point.
-pub(crate) fn quad(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
-    if let Some(r) = integrate(e, v, pool) {
+pub(crate) fn quad(pol: &Quadrature, e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
+    if let Some(r) = integrate(pol, e, v, pool) {
         return Some(r);
     }
     unevaluated(e, v, pool)
@@ -667,56 +741,18 @@ fn replace_apps(e: ExprId, name: &str, params: &[ExprId], body: ExprId, pool: &E
 /// * `∫ Wᵏ` for `W′ = λ(1 + σW²)`, `σ = ±1` (`W = tan, cot, tanh, coth` of a
 ///   linear argument), symbolic `k`:
 ///   `W^{k+1}/(λ(k+1)) ₂F₁(1, (k+1)/2; (k+3)/2; −σW²)`.
-fn special_quadrature(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
-    if !SPECIAL_QUADRATURE.with(|c| c.get().0) {
+fn special_quadrature(pol: &Quadrature, e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
+    if !pol.special {
         return None;
     }
-    let r = gaussian_quadrature(e, v, pool)
-        .or_else(|| incomplete_gamma_quadrature(e, v, pool))
-        .or_else(|| exp_of_exp_quadrature(e, v, pool))
-        .or_else(|| tangent_power_quadrature(e, v, pool));
+    let r = gaussian_quadrature(pol, e, v, pool)
+        .or_else(|| incomplete_gamma_quadrature(pol, e, v, pool))
+        .or_else(|| exp_of_exp_quadrature(pol, e, v, pool))
+        .or_else(|| tangent_power_quadrature(pol, e, v, pool));
     if r.is_some() {
-        SPECIAL_QUADRATURE.with(|c| c.set((true, true)));
+        pol.used.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     r
-}
-
-thread_local! {
-    /// `(enabled, used since the last reset)` for [`special_quadrature`] and
-    /// the power-normalising retry of [`is_zero`].
-    static SPECIAL_QUADRATURE: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((true, false)) };
-}
-
-/// Clear the "a special quadrature was used" mark (the dispatcher does this
-/// before each tier).
-pub(crate) fn reset_special_quadrature_used() {
-    SPECIAL_QUADRATURE.with(|c| c.set((c.get().0, false)));
-}
-
-/// Whether [`special_quadrature`] produced a closed form since the last
-/// reset.
-pub(crate) fn special_quadrature_used() -> bool {
-    SPECIAL_QUADRATURE.with(|c| c.get().1)
-}
-
-/// Disables the special-function quadratures (and the power-normalising
-/// retry of [`is_zero`]) until dropped: a tier whose candidates all failed
-/// verification after either was used is re-run without them, so a closed
-/// form or first integral the final zero test cannot confirm never displaces
-/// an unevaluated integral that verifies.
-pub(crate) struct WithoutSpecialQuadrature;
-
-impl WithoutSpecialQuadrature {
-    pub(crate) fn new() -> Self {
-        SPECIAL_QUADRATURE.with(|c| c.set((false, c.get().1)));
-        WithoutSpecialQuadrature
-    }
-}
-
-impl Drop for WithoutSpecialQuadrature {
-    fn drop(&mut self) {
-        SPECIAL_QUADRATURE.with(|c| c.set((true, c.get().1)));
-    }
 }
 
 /// `(rest, Σ args)` of a product whose exponential factors in `v` are
@@ -746,13 +782,19 @@ fn split_exp(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<(ExprId, ExprId)> 
 
 /// Taylor coefficients `[p₀, …, p_d]` of a polynomial `p` in `v` of degree
 /// `d ≤ max`; `None` when `p` is not one.
-fn poly_coeffs(p: ExprId, v: ExprId, max: usize, pool: &ExprPool) -> Option<Vec<ExprId>> {
+fn poly_coeffs(
+    pol: &Quadrature,
+    p: ExprId,
+    v: ExprId,
+    max: usize,
+    pool: &ExprPool,
+) -> Option<Vec<ExprId>> {
     let zero = pool.integer(0);
     let mut out = Vec::new();
     let mut cur = p;
     let mut fact = rug::Integer::from(1);
     for k in 0..=max + 1 {
-        if is_zero(cur, pool) {
+        if is_zero(pol, cur, pool) {
             return Some(out);
         }
         if k == max + 1 {
@@ -769,21 +811,21 @@ fn poly_coeffs(p: ExprId, v: ExprId, max: usize, pool: &ExprPool) -> Option<Vec<
     None
 }
 
-fn gaussian_quadrature(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
+fn gaussian_quadrature(pol: &Quadrature, e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
     let (p, q) = split_exp(e, v, pool)?;
     if contains(p, v, pool) && has_undefined(p, pool) {
         return None;
     }
     let q1 = d(q, v, pool)?;
     let q2 = d(q1, v, pool)?;
-    if contains(q2, v, pool) || is_zero(q2, pool) {
+    if contains(q2, v, pool) || is_zero(pol, q2, pool) {
         return None;
     }
     let zero = pool.integer(0);
     let alpha = simp(pool.mul(vec![pool.rational(1, 2), q2]), pool);
     let beta = simp(subs1(q1, v, zero, pool), pool);
     let gamma = simp(subs1(q, v, zero, pool), pool);
-    let coeffs = poly_coeffs(p, v, 4, pool)?;
+    let coeffs = poly_coeffs(pol, p, v, 4, pool)?;
     if coeffs.iter().any(|&c| contains(c, v, pool)) {
         return None;
     }
@@ -903,7 +945,12 @@ fn monomial_syntactic(r: ExprId, v: ExprId, pool: &ExprPool) -> Option<(ExprId, 
 
 /// `q = a vᵖ + γ` read off the terms of `q`: one term `a·vᵖ` (or `a·v`), the
 /// others free of `v`.
-fn power_term(q: ExprId, v: ExprId, pool: &ExprPool) -> Option<(ExprId, ExprId, ExprId)> {
+fn power_term(
+    pol: &Quadrature,
+    q: ExprId,
+    v: ExprId,
+    pool: &ExprPool,
+) -> Option<(ExprId, ExprId, ExprId)> {
     let q = crate::simplify::engine::simplify_expanded(q, pool).value;
     let terms = match pool.get(q) {
         ExprData::Add(xs) => xs,
@@ -915,7 +962,7 @@ fn power_term(q: ExprId, v: ExprId, pool: &ExprPool) -> Option<(ExprId, ExprId, 
         return None;
     }
     let (a, p) = monomial_syntactic(with[0], v, pool)?;
-    if is_zero(p, pool) {
+    if is_zero(pol, p, pool) {
         return None;
     }
     Some((a, p, simp(pool.add(without), pool)))
@@ -949,18 +996,23 @@ fn upper_gamma_form(
     )
 }
 
-fn incomplete_gamma_quadrature(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
+fn incomplete_gamma_quadrature(
+    pol: &Quadrature,
+    e: ExprId,
+    v: ExprId,
+    pool: &ExprPool,
+) -> Option<ExprId> {
     let (r, q) = split_exp(e, v, pool)?;
     if has_undefined(r, pool) {
         return None;
     }
     let (k, m) = monomial(r, v, pool)?;
-    if let Some((a, p, gamma)) = power_term(q, v, pool) {
+    if let Some((a, p, gamma)) = power_term(pol, q, v, pool) {
         return Some(upper_gamma_form(k, m, a, p, gamma, v, pool));
     }
     // q = a vᵖ + γ: p = 1 + v q″/q′.
     let q1 = d(q, v, pool)?;
-    if is_zero(q1, pool) {
+    if is_zero(pol, q1, pool) {
         return None;
     }
     let q2 = d(q1, v, pool)?;
@@ -968,7 +1020,7 @@ fn incomplete_gamma_quadrature(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<
         pool.add(vec![pool.integer(1), div(pool.mul(vec![v, q2]), q1, pool)]),
         pool,
     );
-    if contains(p, v, pool) || is_zero(p, pool) {
+    if contains(p, v, pool) || is_zero(pol, p, pool) {
         return None;
     }
     // A linear exponent with an integer power is the integrator's (it
@@ -984,7 +1036,7 @@ fn incomplete_gamma_quadrature(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<
         ),
         pool,
     );
-    if contains(a, v, pool) || is_zero(a, pool) {
+    if contains(a, v, pool) || is_zero(pol, a, pool) {
         return None;
     }
     let gamma = simp(sub(q, pool.mul(vec![a, pool.pow(v, p)]), pool), pool);
@@ -994,7 +1046,12 @@ fn incomplete_gamma_quadrature(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<
     Some(upper_gamma_form(k, m, a, p, gamma, v, pool))
 }
 
-fn exp_of_exp_quadrature(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
+fn exp_of_exp_quadrature(
+    pol: &Quadrature,
+    e: ExprId,
+    v: ExprId,
+    pool: &ExprPool,
+) -> Option<ExprId> {
     let (r, s) = split_exp(e, v, pool)?;
     if contains(r, v, pool) {
         return None;
@@ -1002,12 +1059,12 @@ fn exp_of_exp_quadrature(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId
     // s = βv + γ + T, T = c e^{λv + μ}: λ = T‴/T″ on s.
     let s1 = d(s, v, pool)?;
     let s2 = d(s1, v, pool)?;
-    if is_zero(s2, pool) {
+    if is_zero(pol, s2, pool) {
         return None;
     }
     let s3 = d(s2, v, pool)?;
     let lam = simp(div(s3, s2, pool), pool);
-    if contains(lam, v, pool) || is_zero(lam, pool) {
+    if contains(lam, v, pool) || is_zero(pol, lam, pool) {
         return None;
     }
     let t = simp(div(s2, pool.pow(lam, pool.integer(2)), pool), pool);
@@ -1035,7 +1092,12 @@ fn exp_of_exp_quadrature(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId
     Some(simp(subs1(iw, w, ev, pool), pool))
 }
 
-fn tangent_power_quadrature(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
+fn tangent_power_quadrature(
+    pol: &Quadrature,
+    e: ExprId,
+    v: ExprId,
+    pool: &ExprPool,
+) -> Option<ExprId> {
     let xs = match pool.get(e) {
         ExprData::Mul(xs) => xs,
         _ => vec![e],
@@ -1071,11 +1133,11 @@ fn tangent_power_quadrature(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<Exp
             pool.mul(vec![pool.integer(sigma), w2]),
         ]);
         let lam = simp(super::tidy(div(wp, den, pool), pool), pool);
-        if contains(lam, v, pool) || is_zero(lam, pool) {
+        if contains(lam, v, pool) || is_zero(pol, lam, pool) {
             continue;
         }
         let k1 = simp(pool.add(vec![k, pool.integer(1)]), pool);
-        if is_zero(k1, pool) {
+        if is_zero(pol, k1, pool) {
             return None;
         }
         let b = simp(pool.mul(vec![pool.rational(1, 2), k1]), pool);
@@ -1115,7 +1177,7 @@ fn integrate_core(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
 /// rational `r`, and the integrand becomes `R(t)/(λ t)` in `t`.  The
 /// integrator often declines the original form when `λ` is symbolic
 /// (`∫ dy/sinh(μy)`); the answer is verified by every caller.
-fn exp_substitution(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
+fn exp_substitution(pol: &Quadrature, e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
     let e = rewrite_hyperbolic(e, v, pool);
     let e = super::tidy(e, pool);
     // Exponential nodes in v.
@@ -1144,7 +1206,7 @@ fn exp_substitution(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
         _ => n,
     };
     let lam = d(arg_of(nodes[0]), v, pool)?;
-    if contains(lam, v, pool) || is_zero(lam, pool) {
+    if contains(lam, v, pool) || is_zero(pol, lam, pool) {
         return None;
     }
     let mut taken = names_in(&[e], pool);
@@ -1231,7 +1293,7 @@ fn rewrite_hyperbolic(e: ExprId, v: ExprId, pool: &ExprPool) -> ExprId {
 
 /// `∫ A·L dv = (∫A)·L − ∫ (∫A)·L′ dv` for a logarithmic or inverse
 /// trigonometric factor `L` (`∫ eˣ log x dx = eˣ log x − Ei(x)`).
-fn by_parts(e: ExprId, v: ExprId, depth: u32, pool: &ExprPool) -> Option<ExprId> {
+fn by_parts(pol: &Quadrature, e: ExprId, v: ExprId, depth: u32, pool: &ExprPool) -> Option<ExprId> {
     let xs = match pool.get(e) {
         ExprData::Mul(xs) => xs,
         _ => return None,
@@ -1251,13 +1313,13 @@ fn by_parts(e: ExprId, v: ExprId, depth: u32, pool: &ExprPool) -> Option<ExprId>
             .map(|(_, &x)| x)
             .collect();
         let a = pool.mul(rest);
-        let Some(ga) = integrate_depth(a, v, depth - 1, pool) else {
+        let Some(ga) = integrate_depth(pol, a, v, depth - 1, pool) else {
             continue;
         };
         let Some(dl) = d(l, v, pool) else {
             continue;
         };
-        let Some(second) = integrate_depth(pool.mul(vec![ga, dl]), v, depth - 1, pool) else {
+        let Some(second) = integrate_depth(pol, pool.mul(vec![ga, dl]), v, depth - 1, pool) else {
             continue;
         };
         return Some(simp(sub(pool.mul(vec![ga, l]), second, pool), pool));
@@ -1389,6 +1451,7 @@ mod special_quadrature_tests {
     #[test]
     fn special_quadratures_differentiate_back() {
         let pool = ExprPool::new();
+        let pol = &Quadrature::standard();
         let mut syms = HashMap::new();
         let t = pool.symbol("t", Domain::Real);
         syms.insert("t".to_string(), t);
@@ -1406,7 +1469,7 @@ mod special_quadrature_tests {
             ("(tan(mu*t)^n)^(-1)", "hyper"),
         ] {
             let f = simp(crate::parse::parse(src, &pool, &mut syms).unwrap(), &pool);
-            let Some(r) = special_quadrature(super::super::tidy(f, &pool), t, &pool) else {
+            let Some(r) = special_quadrature(pol, super::super::tidy(f, &pool), t, &pool) else {
                 failures.push(format!("{src}: no special quadrature"));
                 continue;
             };
@@ -1415,7 +1478,7 @@ mod special_quadrature_tests {
                 continue;
             }
             let dr = d(r, t, &pool).unwrap();
-            if !is_zero(sub(dr, f, &pool), &pool) {
+            if !is_zero(pol, sub(dr, f, &pool), &pool) {
                 failures.push(format!(
                     "{src}: d/dt[{}] − f = {} not proved zero",
                     pool.display(r),

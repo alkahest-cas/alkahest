@@ -154,6 +154,7 @@ fn det(m: &[Vec<ExprId>], pool: &ExprPool) -> ExprId {
 
 /// Solve `σₘ(s) = Σₘ` for the parameters `s`.
 fn solve_params(
+    pol: &Quadrature,
     sig: &[ExprId],
     targets: &[ExprId],
     params: &[ExprId],
@@ -178,7 +179,7 @@ fn solve_params(
                 continue;
             }
             let v = present[0];
-            let Some(val) = isolate_one(eqs[ei], v, pool) else {
+            let Some(val) = isolate_one(pol, eqs[ei], v, pool) else {
                 continue;
             };
             for e2 in eqs.iter_mut() {
@@ -216,6 +217,7 @@ pub(crate) fn impose(
     cand: Candidate,
     pool: &ExprPool,
 ) -> Result<Vec<Candidate>, PdeError> {
+    let pol = &ctx.quad.clone();
     let Some(general) = cand.general.clone() else {
         return Err(PdeError::CauchyUnsupported(format!(
             "a {} answer cannot be fitted to data",
@@ -244,7 +246,7 @@ pub(crate) fn impose(
                 })
                 .collect();
             let j = det(&jac, pool);
-            if is_zero(j, pool) {
+            if is_zero(pol, j, pool) {
                 return Err(PdeError::CharacteristicData(format!(
                     "the integrals {} are constant on the data manifold",
                     integrals
@@ -259,7 +261,7 @@ pub(crate) fn impose(
                 side.push(SideCondition::NonZero(back_to_originals(j, &data, pool)));
             }
             let sigmas: Vec<ExprId> = integrals.iter().map(|_| ctx.fresh_internal(pool)).collect();
-            let Some(s_of) = solve_params(&sig, &sigmas, &data.params, pool) else {
+            let Some(s_of) = solve_params(pol, &sig, &sigmas, &data.params, pool) else {
                 return Err(PdeError::CauchyUnsupported(
                     "could not solve the data manifold for its parameters".into(),
                 ));
@@ -271,7 +273,7 @@ pub(crate) fn impose(
                 .map_err(|e| PdeError::CauchyUnsupported(e.to_string()))?;
             let eq = sub(on_data(ctx, val_phi, &data, pool), data.phi, pool);
             let mut out = Vec::new();
-            for f_of_s in isolate(eq, phi_sym, pool) {
+            for f_of_s in isolate(pol, eq, phi_sym, pool) {
                 let body = simp(subs_map(f_of_s, &s_of, pool), pool);
                 let Ok(fitted) = replace_function(value, pattern, body, pool) else {
                     continue;
@@ -326,7 +328,7 @@ pub(crate) fn impose(
                         .collect(),
                 );
                 let j = det(&rows, pool);
-                if is_zero(j, pool) {
+                if is_zero(pol, j, pool) {
                     return Err(PdeError::CharacteristicData(
                         "the data curve is tangent to the characteristic direction everywhere"
                             .into(),
@@ -374,7 +376,7 @@ pub(crate) fn impose(
                     let chosen: Vec<usize> = (0..n).filter(|&i| i != rest).collect();
                     let csig: Vec<ExprId> = chosen.iter().map(|&i| sig[i]).collect();
                     let targets: Vec<ExprId> = chosen.iter().map(|&i| integrals[i]).collect();
-                    let Some(s_of) = solve_params(&csig, &targets, &data.params, pool) else {
+                    let Some(s_of) = solve_params(pol, &csig, &targets, &data.params, pool) else {
                         continue;
                     };
                     let rel = simp(
@@ -389,7 +391,7 @@ pub(crate) fn impose(
                     } else {
                         &mut good
                     };
-                    for e in isolate(rel, ctx.w, pool) {
+                    for e in isolate(pol, rel, ctx.w, pool) {
                         let mut st = steps.clone();
                         st.push(format!(
                             "data imposed; solved for u: u = {}",
@@ -474,7 +476,8 @@ type Breaking = (Option<(ExprId, ExprId)>, String);
 /// `u_t + c(u) u_x = 0` with data at `t = t₀`: the breaking time
 /// `t_b = t₀ − 1/min g′(s)`, `g = c(φ(s))`.
 fn breaking_time(ctx: &Ctx, aff: &Affine, data: &Data, pool: &ExprPool) -> Option<Breaking> {
-    if ctx.indep.len() != 2 || !is_zero(aff.c, pool) {
+    let pol = &ctx.quad.clone();
+    if ctx.indep.len() != 2 || !is_zero(pol, aff.c, pool) {
         return None;
     }
     // The "time" slot is the one held constant by the data.
@@ -542,9 +545,8 @@ fn breaking_time(ctx: &Ctx, aff: &Affine, data: &Data, pool: &ExprPool) -> Optio
             ),
         ));
     }
-    let mut taken = ctx.taken.clone();
     let zero = pool.integer(0);
-    for crit in isolate(gpp, s, pool) {
+    for crit in isolate(pol, gpp, s, pool) {
         // A periodic family's index symbol is set to 0.
         let syms: Vec<ExprId> = symbols(crit, pool).into_iter().collect();
         let mut m = HashMap::new();
@@ -558,7 +560,6 @@ fn breaking_time(ctx: &Ctx, aff: &Affine, data: &Data, pool: &ExprPool) -> Optio
         };
         if (v - best).abs() <= 1e-6 * (1.0 + best.abs()) {
             let tb = simp(sub(t0, recip(val, pool), pool), pool);
-            let _ = &mut taken;
             return Some((
                 Some((t, tb)),
                 format!(
