@@ -253,3 +253,25 @@ fn debug_strings() {
         }
     }
 }
+
+#[test]
+fn every_tier_answers_with_f1() {
+    // Each tier starts from the same fresh names: the quasilinear answer of
+    // `pdsolve_all` is written with F1, not with F2 because the linear tier
+    // already took F1.
+    let f = fx();
+    let p = &f.pool;
+    let eq = p.add(vec![dd(&f, f.x), dd(&f, f.y)]);
+    let prob = PdeProblem::new(&[eq], &[f.u], p).unwrap();
+    let all = pdsolve_all(&prob, &PdsolveOptions::default(), p).unwrap();
+    assert!(all.len() >= 2);
+    for s in &all {
+        assert_eq!(
+            s.arbitrary_functions,
+            vec!["F1".to_string()],
+            "{}: {}",
+            s.method,
+            p.display(s.value)
+        );
+    }
+}
