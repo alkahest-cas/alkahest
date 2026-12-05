@@ -259,6 +259,28 @@ def test_ball_cylinder_annulus_sector():
     assert sol.verified
 
 
+def test_split_mode_group_leaves_no_hypotheses():
+    # u_r + a u = cos(theta)^2 on the unit sphere: the data is a polynomial in
+    # cos(theta), so the generic Legendre group (index n) is split into the
+    # members n = 0, 1, 2.  The generic group's own hypothesis
+    # (a - 1/2 + sqrt(1 + 4n + 4n^2)/2 != 0, on an index the answer does not
+    # have) used to stay in the answer; with a > 0 none is needed.
+    p = ak.ExprPool()
+    r, th = p.symbol("r", "positive"), p.symbol("theta")
+    a = p.symbol("a", "positive")
+    v = akx.Function("u")(r, th)
+    pde = (
+        akx.PDE(akx.curvilinear_laplacian(v, "spherical", [r, th, None]), v)
+        .on(akx.SphericalBall(r, th, None, 1))
+        .bc(ak.subs(akx.D(v, r) + a * v, {r: p.integer(1)}), ak.cos(th) ** 2)
+    )
+    sol = akx.separation_solve(pde)
+    assert sol.verified
+    assert sol.kind == "closed_form"
+    assert any("polynomial of degree 2" in n for n in sol.notes), sol.notes
+    assert not sol.side_conditions, [str(c) for c in sol.side_conditions]
+
+
 def test_errors():
     p = ak.ExprPool()
     x, t = p.symbol("x"), p.symbol("t")
