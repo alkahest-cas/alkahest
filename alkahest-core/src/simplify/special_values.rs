@@ -1240,10 +1240,7 @@ fn is_real(e: ExprId, pool: &ExprPool, depth: u32) -> bool {
         K::All(a) => a.iter().all(|&x| is_real(x, pool, depth - 1)),
         K::IntPow(b) => is_real(b, pool, depth - 1),
         K::Func(name, a) => {
-            matches!(
-                name.as_str(),
-                "sin" | "cos" | "exp" | "sinh" | "cosh" | "tanh" | "atan" | "erf"
-            ) && is_real(a, pool, depth - 1)
+            crate::primitive::builtin().real_on_reals(&name) && is_real(a, pool, depth - 1)
         }
     }
 }
