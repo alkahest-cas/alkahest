@@ -289,6 +289,8 @@ from .alkahest import (  # noqa: F401
     gcd_sparse,
     gegenbauer_c,
     glaisher,
+    # Acausal reference node
+    ground,
     # V2-6: Approximate integer relations (LLL-backed heuristic — not Ferguson–Bailey PSLQ)
     guess_relation,
     # F24 — Hankel functions (complex-valued), zeta'(s), real spherical harmonics
@@ -3719,6 +3721,7 @@ __all__ = [
     "get_context_value",
     "glaisher",
     "grad",
+    "ground",
     # M2 — fit a P-recursive recurrence to a sequence, guarded
     "guess_holonomic",
     # V2-6

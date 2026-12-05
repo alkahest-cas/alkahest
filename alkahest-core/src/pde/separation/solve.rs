@@ -671,19 +671,7 @@ fn finish(part: Part, ctx: &mut Ctx<'_>) -> SeriesSolution {
     let pool = ctx.pool;
     let value = simp(pool.add(part.value.clone()), pool);
     let mut checks = part.checks;
-    let statuses: Vec<ZeroStatus> = checks.iter().map(|c| c.status).collect();
-    let status = if statuses.iter().all(|s| *s == ZeroStatus::ProvedZero) {
-        VerificationStatus::ExactlyVerified
-    } else if statuses.contains(&ZeroStatus::ProvedNonzero) {
-        VerificationStatus::Refuted
-    } else if statuses
-        .iter()
-        .all(|s| matches!(s, ZeroStatus::ProvedZero | ZeroStatus::ProbablyZero))
-    {
-        VerificationStatus::NumericallyChecked
-    } else {
-        VerificationStatus::Unverified
-    };
+    let status = VerificationStatus::from_checks(checks.iter().map(|c| c.status));
     checks.sort_by_key(|c| c.group);
     let kind = if super::super::sum::sum_parts(value, pool).is_some() || contains_sum(value, pool) {
         "series"
@@ -2450,27 +2438,13 @@ fn process_group(
                     acc.track("source", src_t, &proj, phi, nrm, &mut coefs, pool)
                 };
                 let data = if p.coords[sd.slot].kind == CoordKind::Time {
-                    if sd.ics.is_empty() {
-                        return Err(PdeError::SeparationMissingData(format!(
-                            "no initial condition at {} = {}",
-                            pool.display(s),
-                            pool.display(p.coords[sd.slot].lo)
-                        )));
-                    }
-                    if mo.order == 2 && !sd.ics.iter().any(|ic| ic.0 == 1) {
-                        // u_t(x, 0) not given: refuse rather than assume 0.
-                        return Err(PdeError::SeparationMissingData(format!(
-                            "the equation is of second order in {}: give u and its first \
-                             derivative at {} = {}",
-                            pool.display(s),
-                            pool.display(s),
-                            pool.display(p.coords[sd.slot].lo)
-                        )));
-                    }
-                    let mut values = vec![pool.integer(0); 2];
-                    for &(k, c, h) in &sd.ics {
+                    // Exactly one condition for each of u, …, ∂ₛ^{order−1}u:
+                    // refuse rather than drop, ignore or assume 0.
+                    let ics = time_ics(&sd.ics, mo.order as usize, s, p.coords[sd.slot].lo, pool)?;
+                    let mut values = Vec::with_capacity(ics.len());
+                    for (k, &(c, h)) in ics.iter().enumerate() {
                         let name = if k == 0 { "ic" } else { "ic1" };
-                        let cv = acc.track(
+                        values.push(acc.track(
                             name,
                             simp(div(h, c, pool), pool),
                             &proj,
@@ -2478,12 +2452,8 @@ fn process_group(
                             nrm,
                             &mut coefs,
                             pool,
-                        );
-                        if k < 2 {
-                            values[k] = cv;
-                        }
+                        ));
                     }
-                    values.truncate(mo.order as usize);
                     SData::Initial {
                         t0: p.coords[sd.slot].lo,
                         values,
@@ -2838,17 +2808,8 @@ fn process_group(
     for (&(idx, first), &hi) in indices.iter().zip(&uppers).rev() {
         value = super::super::sum::sum(value, idx, first, hi, pool)?;
     }
-    let statuses: Vec<ZeroStatus> = checks.iter().map(|c| c.status).collect();
-    let status = if statuses.iter().all(|s| *s == ZeroStatus::ProvedZero) {
-        VerificationStatus::ExactlyVerified
-    } else if statuses
-        .iter()
-        .all(|s| matches!(s, ZeroStatus::ProvedZero | ZeroStatus::ProbablyZero))
-    {
-        VerificationStatus::NumericallyChecked
-    } else {
-        VerificationStatus::Unverified
-    };
+    // A proved-nonzero check was refused above, so `Refuted` cannot occur.
+    let status = VerificationStatus::from_checks(checks.iter().map(|c| c.status));
     part.checks.extend(checks);
     part.groups.push(ModeGroup {
         indices,
@@ -2928,6 +2889,61 @@ fn vanishes_on_grid(b: ExprId, indices: &[(ExprId, ExprId)], pool: &ExprPool) ->
             k += 1;
         }
     }
+}
+
+/// The initial data `(coefficient, data)` of an equation of order `order` in
+/// the evolution variable `s`, by derivative order: exactly one condition for
+/// each of `u, …, ∂ₛ^{order−1} u` at `s = t0`.
+fn time_ics(
+    ics: &[(usize, ExprId, ExprId)],
+    order: usize,
+    s: ExprId,
+    t0: ExprId,
+    pool: &ExprPool,
+) -> Result<Vec<(ExprId, ExprId)>, PdeError> {
+    use crate::pde::cauchy::{CauchyIssue, CauchySlots};
+    let at = || format!("{} = {}", pool.display(s), pool.display(t0));
+    let mut slots = CauchySlots::new(order);
+    for &(k, c, h) in ics {
+        slots.put(k, (c, h)).map_err(|e| match e {
+            CauchyIssue::TooHigh(k) => PdeError::SeparationCondition(format!(
+                "the equation is of order {order} in {}: an initial condition on the \
+                 derivative of order {k} cannot be imposed",
+                pool.display(s)
+            )),
+            CauchyIssue::Duplicate(k) => PdeError::SeparationMissingData(format!(
+                "more than one initial condition on the derivative of order {k} at {}",
+                at()
+            )),
+        })?;
+    }
+    match slots.first_missing() {
+        None => {}
+        Some(_) if ics.is_empty() => {
+            return Err(PdeError::SeparationMissingData(format!(
+                "no initial condition at {}",
+                at()
+            )));
+        }
+        Some(k) => {
+            return Err(PdeError::SeparationMissingData(if order == 2 {
+                format!(
+                    "the equation is of second order in {}: give u and its first \
+                     derivative at {} (the derivative of order {k} is missing)",
+                    pool.display(s),
+                    at()
+                )
+            } else {
+                format!(
+                    "the equation is of order {order} in {}: give u at {} (the derivative \
+                     of order {k} is missing)",
+                    pool.display(s),
+                    at()
+                )
+            }));
+        }
+    }
+    Ok(slots.into_slots().into_iter().flatten().collect())
 }
 
 /// `(name, data)` pairs the coefficients project, matching the names used in

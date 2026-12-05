@@ -381,18 +381,7 @@ pub(crate) fn prove_harder(e: ExprId, pool: &ExprPool) -> bool {
 }
 
 fn combine(checks: &[TransformCheck]) -> VerificationStatus {
-    if checks.iter().all(|c| c.status == ZeroStatus::ProvedZero) {
-        VerificationStatus::ExactlyVerified
-    } else if checks.iter().any(|c| c.status == ZeroStatus::ProvedNonzero) {
-        VerificationStatus::Refuted
-    } else if checks
-        .iter()
-        .all(|c| matches!(c.status, ZeroStatus::ProvedZero | ZeroStatus::ProbablyZero))
-    {
-        VerificationStatus::NumericallyChecked
-    } else {
-        VerificationStatus::Unverified
-    }
+    VerificationStatus::from_checks(checks.iter().map(|c| c.status))
 }
 
 fn status_to_zero(s: VerificationStatus) -> ZeroStatus {
@@ -877,7 +866,7 @@ fn fourier_inner(problem: &PdeProblem, pool: &ExprPool) -> Result<TransformSolut
     let k = inp.order();
     let (basis, mut notes) = solve_ode(&inp, pool)?;
     // Initial data at t = 0, ordered by t-derivative.
-    let mut data: Vec<Option<ExprId>> = vec![None; k];
+    let mut data = crate::pde::cauchy::CauchySlots::new(k);
     for c in problem.conditions() {
         let dt = datum(c, &s, pool)?;
         if dt.slot != tslot || !is_zero(dt.at, pool) {
@@ -892,8 +881,7 @@ fn fourier_inner(problem: &PdeProblem, pool: &ExprPool) -> Result<TransformSolut
             .iter()
             .enumerate()
             .any(|(i, &o)| i != tslot && o > 0)
-            || j >= k
-            || data[j].is_some()
+            || data.put(j, dt.rhs).is_err()
         {
             return Err(PdeError::TransformData(format!(
                 "{}: expected u(x, 0){}",
@@ -901,8 +889,8 @@ fn fourier_inner(problem: &PdeProblem, pool: &ExprPool) -> Result<TransformSolut
                 if k > 1 { " and u_t(x, 0)" } else { "" }
             )));
         }
-        data[j] = Some(dt.rhs);
     }
+    let data = data.into_slots();
     let m = data.iter().take_while(|d| d.is_some()).count();
     if m == 0 || data.iter().skip(m).any(|d| d.is_some()) {
         return Err(PdeError::TransformData(
@@ -1545,7 +1533,7 @@ fn laplace_table(big_f: ExprId, s: ExprId, t: ExprId, pool: &ExprPool) -> Option
                 ),
             ]);
             Some(simp(
-                pool.mul(vec![cc, pool.func("Heaviside", vec![shifted]), poly]),
+                pool.mul(vec![cc, pool.func("heaviside", vec![shifted]), poly]),
                 pool,
             ))
         }
@@ -1721,7 +1709,7 @@ fn laplace_inner(problem: &PdeProblem, pool: &ExprPool) -> Result<TransformSolut
         let shifted = sub(t, a, pool);
         let v = simp(
             pool.mul(vec![
-                pool.func("Heaviside", vec![shifted]),
+                pool.func("heaviside", vec![shifted]),
                 subs1(g, t, shifted, pool),
             ]),
             pool,

@@ -154,7 +154,7 @@ Experimental (`alkahest.experimental`); see the [probability guide](./mdbook/src
 - Symbolic matrices (`Matrix`), determinant, inverse, transpose, Jacobian
 - ODE representation and first-order lowering (`ODE`, `lower_to_first_order`)
 - DAE structural analysis: Pantelides index reduction (`DAE`, `pantelides`)
-- Acausal component modeling (`AcausalSystem`, `Port`, `Component`, `resistor`, `capacitor`, `voltage_source`)
+- Acausal component modeling (`AcausalSystem`, `Port`, `Component`, `resistor`, `capacitor`, `voltage_source`, `ground`)
 - Laplace transform (`alkahest.experimental.laplace_transform` / `inverse_laplace_transform`); hypotheses assumed about a symbolic parameter are published out of band on `experimental.transform_side_conditions()`
 - Vector calculus over orthogonal charts (`experimental.Coordinates` + `gradient`, `divergence`, `curl`, `laplacian`, `vector_laplacian`, `dot`, `cross`, `norm`): physical components in the local orthonormal frame; `Coordinates.from_embedding` **refuses** a chart it cannot prove orthogonal (`E-VEC-004`) rather than applying formulas that do not hold there
 - Hamilton quaternions (`experimental.Quaternion`): non-commutative product, conjugate, inverse, the active rotation `q v q⁻¹`, and conversions to and from a rotation matrix and axis–angle form. `to_axis_angle` refuses the identity rotation (`E-QUAT-002`, which has no axis) and `from_rotation_matrix` refuses anything it cannot check is a proper rotation (`E-QUAT-003`)

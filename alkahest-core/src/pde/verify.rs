@@ -58,6 +58,40 @@ impl VerificationStatus {
     pub fn is_verified(self) -> bool {
         self == VerificationStatus::ExactlyVerified
     }
+
+    /// The verdict of a list of residual checks: refuted if any is proved
+    /// nonzero, exactly verified if every one is proved zero, numerically
+    /// checked if every one is proved or probably zero, else unverified.
+    ///
+    /// An empty list is [`VerificationStatus::Unverified`]: nothing was
+    /// checked, so nothing is verified (`.all()` over no checks would say
+    /// otherwise).
+    pub(crate) fn from_checks(statuses: impl IntoIterator<Item = ZeroStatus>) -> Self {
+        let mut any = false;
+        let mut all_proved = true;
+        let mut all_probable = true;
+        for s in statuses {
+            any = true;
+            match s {
+                ZeroStatus::ProvedNonzero => return VerificationStatus::Refuted,
+                ZeroStatus::ProvedZero => {}
+                ZeroStatus::ProbablyZero => all_proved = false,
+                _ => {
+                    all_proved = false;
+                    all_probable = false;
+                }
+            }
+        }
+        if !any {
+            VerificationStatus::Unverified
+        } else if all_proved {
+            VerificationStatus::ExactlyVerified
+        } else if all_probable {
+            VerificationStatus::NumericallyChecked
+        } else {
+            VerificationStatus::Unverified
+        }
+    }
 }
 
 /// One residual: an equation or a condition with the candidate substituted.
@@ -246,18 +280,7 @@ pub fn verify_solution(
         }
         checks.push(check);
     }
-    let status = if checks.iter().all(|c| c.status == ZeroStatus::ProvedZero) {
-        VerificationStatus::ExactlyVerified
-    } else if checks.iter().any(|c| c.status == ZeroStatus::ProvedNonzero) {
-        VerificationStatus::Refuted
-    } else if checks
-        .iter()
-        .all(|c| matches!(c.status, ZeroStatus::ProvedZero | ZeroStatus::ProbablyZero))
-    {
-        VerificationStatus::NumericallyChecked
-    } else {
-        VerificationStatus::Unverified
-    };
+    let status = VerificationStatus::from_checks(checks.iter().map(|c| c.status));
     Ok(PdeVerification {
         status,
         checks,
@@ -692,6 +715,21 @@ fn refute_by_instances(
 mod tests {
     use super::*;
     use crate::kernel::Domain;
+
+    #[test]
+    fn verdict_fold_of_no_checks_is_unverified() {
+        use VerificationStatus as V;
+        use ZeroStatus::*;
+        assert_eq!(V::from_checks([]), V::Unverified);
+        assert_eq!(V::from_checks([ProvedZero, ProvedZero]), V::ExactlyVerified);
+        assert_eq!(
+            V::from_checks([ProvedZero, ProbablyZero]),
+            V::NumericallyChecked
+        );
+        assert_eq!(V::from_checks([ProbablyZero, Unknown]), V::Unverified);
+        assert_eq!(V::from_checks([Unknown, ProvedNonzero]), V::Refuted);
+        assert_eq!(V::from_checks([ProvedZero, ProvedNonzero]), V::Refuted);
+    }
 
     #[test]
     fn dalembert_general_solution_verifies() {

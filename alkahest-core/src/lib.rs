@@ -96,7 +96,7 @@ pub mod specfun;
 // Tensor calculus: metric → Christoffel → Riemann/Ricci/Einstein/Weyl (F27)
 pub mod tensor;
 
-pub use acausal::{capacitor, resistor, voltage_source, Component, Port, System};
+pub use acausal::{capacitor, ground, resistor, voltage_source, Component, Port, System};
 pub use calculus::{limit, series, LimitDirection, LimitError, Series, SeriesError};
 pub use dae::{pantelides, pantelides_checked, DaeError, DaeStructureError, PantelidesResult, DAE};
 pub use deriv::{DerivationLog, DerivedExpr, RewriteStep, SideCondition};
@@ -416,7 +416,9 @@ pub mod stable {
 /// Anything here is subject to redesign.  Pin a point-release if you rely
 /// on it.
 pub mod experimental {
-    pub use crate::acausal::{capacitor, resistor, voltage_source, Component, Port, System};
+    pub use crate::acausal::{
+        capacitor, ground, resistor, voltage_source, Component, Port, System,
+    };
     /// Hamilton quaternions and the active rotation operator `q v q⁻¹`, with
     /// conversions to and from a rotation matrix and axis–angle form.
     pub use crate::algebra::quaternion::{Quaternion, QuaternionError};

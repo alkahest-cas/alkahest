@@ -763,3 +763,85 @@ fn convection_term_removed_by_exponential_shift() {
         );
     }
 }
+
+#[test]
+fn initial_data_is_one_condition_per_time_order() {
+    // Each case used to be solved: u_t(x, 0) alone for the heat equation was
+    // truncated away and gave u = 0 "exactly verified"; u_t alone for the
+    // wave equation assumed u(x, 0) = 0; a duplicate was resolved by "last
+    // wins".  All are refused now.
+    let heat = "Derivative(u, t) - k*Derivative(u, x, x)";
+    let wave = "Derivative(u, t, t) - c^2*Derivative(u, x, x)";
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+    let cases: [Case; 5] = [
+        (
+            heat,
+            &[("Subs(Derivative(u, t), t, 0)", "sin(x)")],
+            "E-PDE-202",
+        ),
+        (
+            heat,
+            &[("Subs(u, t, 0)", "sin(x)"), ("Subs(u, t, 0)", "sin(2*x)")],
+            "E-PDE-203",
+        ),
+        (
+            wave,
+            &[("Subs(Derivative(u, t), t, 0)", "sin(x)")],
+            "E-PDE-203",
+        ),
+        (
+            wave,
+            &[
+                ("Subs(u, t, 0)", "sin(x)"),
+                ("Subs(Derivative(u, t), t, 0)", "0"),
+                ("Subs(Derivative(u, t), t, 0)", "sin(x)"),
+            ],
+            "E-PDE-203",
+        ),
+        (
+            wave,
+            &[
+                ("Subs(u, t, 0)", "sin(x)"),
+                ("Subs(Derivative(u, t), t, 0)", "0"),
+                ("Subs(Derivative(u, t, t), t, 0)", "0"),
+            ],
+            "E-PDE-202",
+        ),
+    ];
+    for (eq, ics, code) in cases {
+        let mut pb = Pb::new(&["x", "t"]);
+        let dom = {
+            let i = pb.interval("x", "0", "pi");
+            let t = pb.time("t");
+            pb.product(vec![i, t])
+        };
+        let prob = pb.problem(
+            eq,
+            dom,
+            &[("Subs(u, x, 0)", "0"), ("Subs(u, x, pi)", "0")],
+            ics,
+        );
+        match separation_solve(&prob, &pb.pool) {
+            Ok(sol) => panic!("{eq} with {ics:?}: solved as {}", pb.show(sol.value)),
+            Err(e) => assert_eq!(e.code(), code, "{eq} with {ics:?}: {e}"),
+        }
+    }
+    // The complete data still solve.
+    let mut pb = Pb::new(&["x", "t"]);
+    let dom = {
+        let i = pb.interval("x", "0", "pi");
+        let t = pb.time("t");
+        pb.product(vec![i, t])
+    };
+    let prob = pb.problem(
+        wave,
+        dom,
+        &[("Subs(u, x, 0)", "0"), ("Subs(u, x, pi)", "0")],
+        &[
+            ("Subs(Derivative(u, t), t, 0)", "sin(x)"),
+            ("Subs(u, t, 0)", "0"),
+        ],
+    );
+    let sol = separation_solve(&prob, &pb.pool).unwrap();
+    verified(&sol, &pb);
+}
