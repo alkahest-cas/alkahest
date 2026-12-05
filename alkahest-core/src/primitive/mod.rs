@@ -54,10 +54,12 @@ use std::fmt;
 pub mod elliptic_fn;
 pub mod erfi;
 pub mod expint;
+mod facts;
 pub mod fresnel;
 pub mod polylog;
 pub mod taylor_support;
 
+pub use facts::{Family, Parity, UnitsRule};
 pub use taylor_support::{
     taylor_model_blockers, taylor_model_refusal, taylor_model_supports, taylor_model_supports_call,
 };
@@ -185,6 +187,58 @@ pub trait Primitive: 'static + Send + Sync {
     fn lean_theorem(&self) -> Option<&'static str> {
         None
     }
+
+    // ── Facts about the name ────────────────────────────────────────────────
+    //
+    // The defaults read the built-in row for `self.name()` in
+    // [`facts::BUILTIN`]; a primitive with no row gets the conservative
+    // answer (no arity constraint, no parity, not known real, refused by the
+    // units checker, no family).
+
+    /// `(min, max)` argument count; `max == usize::MAX` means unbounded.
+    /// `None`: no constraint is known.
+    fn arity(&self) -> Option<(usize, usize)> {
+        facts::lookup(self.name()).map(|f| f.arity)
+    }
+
+    /// Other spellings of this function accepted by the parsers and the arity
+    /// table (`ln` for `log`). An alias is never a node name.
+    fn aliases(&self) -> &'static [&'static str] {
+        facts::lookup(self.name()).map_or(&[], |f| f.aliases)
+    }
+
+    /// LaTeX operator name used for a plain call `name(args…)`; `None` means
+    /// `\operatorname{name}`. Forms with their own layout (`J_ν(x)`,
+    /// `F(φ|m)`, `|x|`) are the renderer's.
+    fn latex_head(&self) -> Option<&'static str> {
+        facts::lookup(self.name()).and_then(|f| f.latex)
+    }
+
+    /// Unicode operator name used for a plain call; `None` means the node name.
+    fn unicode_head(&self) -> Option<&'static str> {
+        facts::lookup(self.name()).and_then(|f| f.unicode)
+    }
+
+    /// Symmetry under `x ↦ −x` (unary functions only).
+    fn parity(&self) -> Parity {
+        facts::lookup(self.name()).map_or(Parity::Neither, |f| f.parity)
+    }
+
+    /// The value is real at every real argument where the function is defined
+    /// (isolated poles allowed, a complex-valued region not).
+    fn real_on_reals(&self) -> bool {
+        facts::lookup(self.name()).is_some_and(|f| f.real_on_reals)
+    }
+
+    /// How the units checker treats a call.
+    fn units_rule(&self) -> UnitsRule {
+        facts::lookup(self.name()).map_or(UnitsRule::Unsupported, |f| f.units)
+    }
+
+    /// Coarse classification (elementary, special function, …).
+    fn family(&self) -> Option<Family> {
+        facts::lookup(self.name()).map(|f| f.family)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -245,6 +299,10 @@ impl CoverageReport {
 
 struct Entry {
     primitive: Box<dyn Primitive>,
+    /// The primitive's name facts, read from its methods once, on first use:
+    /// every dispatch call checks the arity, and the printers and oracles ask
+    /// the rest per node, but building a registry should not pay for them.
+    facts: std::sync::OnceLock<EntryFacts>,
     /// Whether this entry's capabilities are probed at all
     /// ([`PrimitiveRegistry::register_unprobed`] entries report `empty()`).
     probed: bool,
@@ -256,13 +314,46 @@ struct Entry {
     caps: std::sync::OnceLock<Capabilities>,
 }
 
+/// [`Entry`]'s copy of the primitive's fact methods.
+struct EntryFacts {
+    arity: Option<(usize, usize)>,
+    latex: Option<&'static str>,
+    unicode: Option<&'static str>,
+    parity: Parity,
+    real_on_reals: bool,
+    units: UnitsRule,
+    family: Option<Family>,
+}
+
 impl Entry {
     fn new(primitive: Box<dyn Primitive>, probed: bool) -> Self {
         Entry {
+            facts: std::sync::OnceLock::new(),
             primitive,
             probed,
             caps: std::sync::OnceLock::new(),
         }
+    }
+
+    fn facts(&self) -> &EntryFacts {
+        self.facts.get_or_init(|| {
+            let p = &*self.primitive;
+            EntryFacts {
+                arity: p.arity(),
+                latex: p.latex_head(),
+                unicode: p.unicode_head(),
+                parity: p.parity(),
+                real_on_reals: p.real_on_reals(),
+                units: p.units_rule(),
+                family: p.family(),
+            }
+        })
+    }
+
+    fn arity_ok(&self, n: usize) -> bool {
+        self.facts()
+            .arity
+            .map_or(true, |(lo, hi)| (lo..=hi).contains(&n))
     }
 
     fn caps(&self) -> Capabilities {
@@ -277,29 +368,43 @@ impl Entry {
 // PrimitiveRegistry
 // ---------------------------------------------------------------------------
 
+/// Name-keyed maps: looked up on every dispatch and every arity check, with
+/// keys fixed at compile time, so the fast fixed-seed hasher (no per-map
+/// seeding, nothing an attacker chooses).
+type NameMap<V> = HashMap<&'static str, V, foldhash::fast::FixedState>;
+
 /// Central registry mapping function names to their [`Primitive`]
 /// implementations.
 ///
 /// Use [`default_registry`](PrimitiveRegistry::default_registry) to get a
 /// registry pre-populated with Alkahest's built-in functions.
 pub struct PrimitiveRegistry {
-    map: HashMap<&'static str, Entry>,
+    map: NameMap<Entry>,
+    /// [`Primitive::aliases`] of every entry, alias → canonical name; built
+    /// on first use, so constructing a registry asks no primitive for facts.
+    aliases: std::sync::OnceLock<NameMap<&'static str>>,
 }
 
 impl PrimitiveRegistry {
     /// Create an empty registry.
     pub fn new() -> Self {
         PrimitiveRegistry {
-            map: HashMap::new(),
+            map: NameMap::default(),
+            aliases: std::sync::OnceLock::new(),
         }
+    }
+
+    fn insert(&mut self, p: Box<dyn Primitive>, probed: bool) {
+        let name = p.name();
+        self.aliases.take();
+        self.map.insert(name, Entry::new(p, probed));
     }
 
     /// Register a primitive.  Its capabilities are probed by calling each
     /// optional method with canonical inputs and recording which ones return
     /// `Some` — on the first read of them, not here (see `Entry::caps`).
     pub fn register(&mut self, p: Box<dyn Primitive>) {
-        let name = p.name();
-        self.map.insert(name, Entry::new(p, true));
+        self.insert(p, true);
     }
 
     /// Register without probing capabilities.
@@ -311,8 +416,7 @@ impl PrimitiveRegistry {
     /// to touch the registry first. `capabilities()` on such a registry reports
     /// `empty()`; use [`Self::default_registry`] if you need the bits.
     pub fn register_unprobed(&mut self, p: Box<dyn Primitive>) {
-        let name = p.name();
-        self.map.insert(name, Entry::new(p, false));
+        self.insert(p, false);
     }
 
     /// Look up a primitive by name.
@@ -358,10 +462,10 @@ impl PrimitiveRegistry {
         wrt: ExprId,
         pool: &ExprPool,
     ) -> Option<ExprId> {
-        if !crate::kernel::func_arity_ok(name, args.len()) {
+        let entry = self.map.get(name)?;
+        if !entry.arity_ok(args.len()) {
             return None;
         }
-        let entry = self.map.get(name)?;
         entry.primitive.diff_forward(args, wrt, pool)
     }
 
@@ -373,28 +477,28 @@ impl PrimitiveRegistry {
         cotan: ExprId,
         pool: &ExprPool,
     ) -> Option<Vec<ExprId>> {
-        if !crate::kernel::func_arity_ok(name, args.len()) {
+        let entry = self.map.get(name)?;
+        if !entry.arity_ok(args.len()) {
             return None;
         }
-        let entry = self.map.get(name)?;
         entry.primitive.diff_reverse(args, cotan, pool)
     }
 
     /// Call `numeric_f64` on a registered primitive.
     pub fn numeric_f64(&self, name: &str, args: &[f64]) -> Option<f64> {
-        if !crate::kernel::func_arity_ok(name, args.len()) {
+        let entry = self.map.get(name)?;
+        if !entry.arity_ok(args.len()) {
             return None;
         }
-        let entry = self.map.get(name)?;
         entry.primitive.numeric_f64(args)
     }
 
     /// Call `numeric_ball` on a registered primitive.
     pub fn numeric_ball(&self, name: &str, args: &[ArbBall]) -> Option<ArbBall> {
-        if !crate::kernel::func_arity_ok(name, args.len()) {
+        let entry = self.map.get(name)?;
+        if !entry.arity_ok(args.len()) {
             return None;
         }
-        let entry = self.map.get(name)?;
         entry.primitive.numeric_ball(args)
     }
 
@@ -417,7 +521,8 @@ impl PrimitiveRegistry {
         // re-hashes every name, and this runs on first use of `simplify`,
         // `diff` and interval evaluation.
         let mut reg = PrimitiveRegistry {
-            map: HashMap::with_capacity(112),
+            map: NameMap::with_capacity_and_hasher(112, Default::default()),
+            aliases: std::sync::OnceLock::new(),
         };
         reg.register_unprobed(Box::new(builtins::SinPrimitive));
         reg.register_unprobed(Box::new(builtins::CosPrimitive));
@@ -530,6 +635,86 @@ impl PrimitiveRegistry {
         self.map.contains_key(name)
     }
 
+    /// The canonical name `name` denotes: itself if registered, the primitive
+    /// it is an alias of (`ln` → `log`), else `None`.
+    pub fn resolve(&self, name: &str) -> Option<&'static str> {
+        if let Some((&k, _)) = self.map.get_key_value(name) {
+            return Some(k);
+        }
+        self.alias_map().get(name).copied()
+    }
+
+    fn alias_map(&self) -> &NameMap<&'static str> {
+        self.aliases.get_or_init(|| {
+            let mut m = NameMap::default();
+            for (&name, e) in &self.map {
+                for &alias in e.primitive.aliases() {
+                    m.insert(alias, name);
+                }
+            }
+            m
+        })
+    }
+
+    /// The primitive `name` denotes, through an alias if need be.
+    fn entry_resolved(&self, name: &str) -> Option<&Entry> {
+        self.map
+            .get(name)
+            .or_else(|| self.map.get(self.alias_map().get(name)?))
+    }
+
+    /// Every registered name, sorted.
+    pub fn names(&self) -> Vec<&'static str> {
+        let mut v: Vec<&'static str> = self.map.keys().copied().collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Every alias with the canonical name it denotes, sorted by alias.
+    pub fn aliases(&self) -> Vec<(&'static str, &'static str)> {
+        let mut v: Vec<_> = self.alias_map().iter().map(|(&a, &n)| (a, n)).collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// [`Primitive::arity`] of the primitive `name` denotes (aliases resolved).
+    pub fn arity(&self, name: &str) -> Option<(usize, usize)> {
+        self.entry_resolved(name)?.facts().arity
+    }
+
+    /// [`Primitive::parity`] of a registered primitive; `Neither` otherwise.
+    pub fn parity(&self, name: &str) -> Parity {
+        self.map
+            .get(name)
+            .map_or(Parity::Neither, |e| e.facts().parity)
+    }
+
+    /// [`Primitive::real_on_reals`] of a registered primitive; `false` otherwise.
+    pub fn real_on_reals(&self, name: &str) -> bool {
+        self.map.get(name).is_some_and(|e| e.facts().real_on_reals)
+    }
+
+    /// [`Primitive::units_rule`] of the primitive `name` denotes (aliases
+    /// resolved); `None` for a name that is not a primitive.
+    pub fn units_rule(&self, name: &str) -> Option<UnitsRule> {
+        Some(self.entry_resolved(name)?.facts().units)
+    }
+
+    /// [`Primitive::family`] of a registered primitive.
+    pub fn family(&self, name: &str) -> Option<Family> {
+        self.map.get(name)?.facts().family
+    }
+
+    /// [`Primitive::latex_head`] of a registered primitive.
+    pub fn latex_head(&self, name: &str) -> Option<&'static str> {
+        self.map.get(name)?.facts().latex
+    }
+
+    /// [`Primitive::unicode_head`] of a registered primitive.
+    pub fn unicode_head(&self, name: &str) -> Option<&'static str> {
+        self.map.get(name)?.facts().unicode
+    }
+
     /// Iterate over all registered (name, capabilities) pairs.
     pub fn iter(&self) -> impl Iterator<Item = (&str, Capabilities)> {
         self.map
@@ -542,6 +727,15 @@ impl Default for PrimitiveRegistry {
     fn default() -> Self {
         Self::default_registry()
     }
+}
+
+/// The process-wide built-in registry, for questions about a name (its
+/// facts, or a slot called as dispatch). Unprobed, like
+/// [`PrimitiveRegistry::dispatch_registry`]; build a
+/// [`PrimitiveRegistry::default_registry`] for capability bits.
+pub(crate) fn builtin() -> &'static PrimitiveRegistry {
+    static REGISTRY: std::sync::OnceLock<PrimitiveRegistry> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(PrimitiveRegistry::dispatch_registry)
 }
 
 // ---------------------------------------------------------------------------

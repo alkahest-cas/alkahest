@@ -8,7 +8,8 @@
 //! it is a panic waiting for the first printer, differentiator or integrator
 //! to look at it.
 //!
-//! [`known_func_arity`] is the single table of those counts.  The checked
+//! [`known_func_arity`] reads those counts from the primitive registry
+//! ([`crate::primitive::Primitive::arity`]).  The checked
 //! constructor [`ExprPool::try_func`](crate::kernel::ExprPool::try_func), the
 //! Python `pool.func` and both parsers refuse a built-in name at the wrong
 //! arity with [`FuncArityError`] (`E-POOL-002`); the renderers and the
@@ -25,46 +26,12 @@ use crate::errors::AlkahestError;
 /// name the kernel attaches no meaning to (user functions such as `f`, and
 /// the handful of internal markers).  `max == usize::MAX` means "no upper
 /// bound".
+///
+/// Read from the primitive registry ([`crate::primitive::Primitive::arity`]),
+/// so a registered primitive and its aliases (`ln` for `log`) always have an
+/// entry.
 pub fn known_func_arity(name: &str) -> Option<(usize, usize)> {
-    let one = Some((1, 1));
-    match name {
-        // Elementary.
-        "sin" | "cos" | "tan" | "sinh" | "cosh" | "tanh" | "asin" | "acos" | "atan" | "asinh"
-        | "acosh" | "atanh" | "exp" | "log" | "ln" | "sqrt" => one,
-        // Piecewise-elementary and complex parts.
-        "abs" | "sign" | "floor" | "ceil" | "round" | "heaviside" | "diracdelta" | "conjugate"
-        | "re" | "im" | "arg" => one,
-        // Special functions.
-        "erf" | "erfc" | "erfi" | "gamma" | "digamma" | "trigamma" | "lambert_w"
-        | "lambert_wm1" | "bessel_j0" | "bessel_j1" | "EllipticK" | "Ei" | "li" | "Si" | "Ci"
-        | "Shi" | "Chi" | "fresnels" | "fresnelc" | "dilog" => one,
-        // Complete (1 argument) or incomplete (2 arguments) second kind.
-        "EllipticE" => Some((1, 2)),
-        "EllipticF" | "atan2" => Some((2, 2)),
-        "EllipticPi" => Some((3, 3)),
-        // Jacobi elliptic functions `(u, m)` and Weierstrass `(z, g2, g3)`.
-        "JacobiSN" | "JacobiCN" | "JacobiDN" | "JacobiAmplitude" => Some((2, 2)),
-        "WeierstrassP" | "WeierstrassPPrime" => Some((3, 3)),
-        // Orthogonal polynomials (`crate::orthopoly`): `[n, params…, x]`.
-        "legendre_p" | "hermite_h" | "hermite_he" | "laguerre_l" | "chebyshev_t"
-        | "chebyshev_u" => Some((2, 2)),
-        "assoc_legendre_p" | "assoc_laguerre_l" | "gegenbauer_c" => Some((3, 3)),
-        "jacobi_p" => Some((4, 4)),
-        // Bessel, Airy, zeta, polylog (`crate::specfun`): `[order, x]` / `[x]`.
-        "bessel_j" | "bessel_y" | "bessel_i" | "bessel_k" | "spherical_jn" | "spherical_yn"
-        | "hurwitz_zeta" | "polylog" | "hankel1" | "hankel2" | "zeta_deriv" => Some((2, 2)),
-        "airy_ai" | "airy_bi" | "airy_ai_prime" | "airy_bi_prime" | "zeta" | "zeta_prime"
-        | "loggamma" => one,
-        // G11c: `polygamma(n, x)`; `hyper(p, q, a1..ap, b1..bq, z)` — the
-        // count must also equal `p + q + 3`, which `crate::specfun::hyper`
-        // checks (a malformed node is kept and declined, never indexed).
-        "polygamma" => Some((2, 2)),
-        // F11: `beta(a, b)`, `uppergamma(s, z)`, `lowergamma(s, z)`.
-        "beta" | "uppergamma" | "lowergamma" => Some((2, 2)),
-        "hyper" => Some((3, usize::MAX)),
-        "min" | "max" => Some((2, usize::MAX)),
-        _ => None,
-    }
+    crate::primitive::builtin().arity(name)
 }
 
 /// Whether `name(args…)` with `n` arguments has the arity its name requires.
@@ -167,7 +134,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_covers_the_registered_primitives() {
+    fn table_covers_the_registered_primitives_and_their_aliases() {
         let reg = crate::primitive::PrimitiveRegistry::dispatch_registry();
         for row in reg.coverage_report().rows {
             assert!(
@@ -176,6 +143,11 @@ mod tests {
                 row.name
             );
         }
+        for (alias, name) in reg.aliases() {
+            assert_eq!(known_func_arity(alias), known_func_arity(name), "{alias}");
+        }
+        assert_eq!(known_func_arity("ln"), Some((1, 1)));
+        assert_eq!(known_func_arity("f"), None);
     }
 
     #[test]
