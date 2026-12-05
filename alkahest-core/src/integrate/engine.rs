@@ -4869,8 +4869,12 @@ fn definite_via_ftc_once(
         Some(folded) => DerivedExpr::with_log(folded.value, simplified.log.merge(folded.log)),
         None => simplified,
     };
+    // Powers of one base merged (`t·(4πt)^{−1/2}·√(4πt)` → `t`): exact on the
+    // principal branch wherever the base is nonzero, and the gates above have
+    // already established that the value is finite.
+    let merged = simplify(merge_like_powers(simplified.value, pool), pool).value;
     // F11: re-collect exponents for display (`e^{−bt + t(b−a)}` → `e^{−at}`).
-    let value = super::beta_family::tidy_exponents(simplified.value, pool);
+    let value = super::beta_family::tidy_exponents(merged, pool);
     let mut log = DerivationLog::new();
     log.push(RewriteStep::simple(
         "fundamental_theorem_of_calculus",
@@ -6504,7 +6508,8 @@ fn substitution_pole_points(
 /// finite value, so it must not be used as an endpoint in the FTC subtraction.
 /// Merge, in every product, the powers of one base with rational exponents
 /// (`sqrt(b)` read as `b^{1/2}`): `b^p·b^q → b^{p+q}`.  Exact on the principal
-/// branch wherever `b ≠ 0`, since both sides are `exp((p+q)·Log b)`.
+/// branch wherever `b ≠ 0`, since both sides are `exp((p+q)·Log b)`; a literal
+/// `0` base is left alone.
 fn merge_like_powers(e: ExprId, pool: &ExprPool) -> ExprId {
     match pool.get(e) {
         ExprData::Mul(args) => {
@@ -6526,6 +6531,12 @@ fn merge_like_powers(e: ExprId, pool: &ExprPool) -> ExprId {
                     }
                     _ => (a, rug::Rational::from(1)),
                 };
+                // A literal `0` base is never nonzero: `0^{-1/2}·√0` is a pole
+                // artifact, not `1`.
+                if matches!(pool.get(base), ExprData::Integer(z) if z.0 == 0) {
+                    rest.push(a);
+                    continue;
+                }
                 match powers.iter_mut().find(|(b, _)| *b == base) {
                     Some(slot) => slot.1 += exp,
                     None => powers.push((base, exp)),
@@ -6772,14 +6783,10 @@ fn try_u_substitution(
                 Err(_) => continue,
             };
 
-            // Back-substitute u ↦ g, merging powers of one base: a reduced
-            // integrand that was a constant in disguise (`u^{-1/2}·√u`) comes
-            // back as `c·g` with `c = g^{-1/2}·√g`, which is `g` — and left as
-            // it is, its value at `g = 0` is `0·0^{-1/2}` instead of `0`.
+            // Back-substitute u ↦ g.
             let mut back = HashMap::new();
             back.insert(u, g);
             let result = simplify(crate::kernel::subs(inner.value, &back, pool), pool).value;
-            let result = simplify(merge_like_powers(result, pool), pool).value;
 
             // Soundness gate: d/dx(result) must equal the original integrand.
             if verify_antiderivative(result, expr, var, pool) {
