@@ -41,8 +41,8 @@
 //! returned: its generators would be written in the opaque symbols.
 
 use super::{
-    assume_nonzero, solve_polynomial_system, substitute_solution, take_solve_side_conditions,
-    verify, Solution, SolutionSet, SolverError,
+    solve_polynomial_system_with, substitute_solution, verify, Solution, SolutionSet, SolveReport,
+    SolverError,
 };
 use crate::eval::{eval_complex_f64, ComplexF64};
 use crate::kernel::{Domain, ExprData, ExprId, ExprPool};
@@ -212,6 +212,7 @@ pub(super) fn solve_with_opaque_coefficients(
     equations: &[ExprId],
     vars: &[ExprId],
     pool: &ExprPool,
+    report: &mut SolveReport,
 ) -> Option<Result<SolutionSet, SolverError>> {
     let mut fz = Freezer {
         pool,
@@ -244,8 +245,17 @@ pub(super) fn solve_with_opaque_coefficients(
     let (inner, frozen_hyps) = match solve_affine_system(&frozen_eqs, vars, pool) {
         Some(out) => out,
         None => {
-            let r = solve_polynomial_system(frozen_eqs, vars.to_vec(), pool);
-            let h: Vec<ExprId> = take_solve_side_conditions()
+            let mut frozen_report = report.nested();
+            let r =
+                solve_polynomial_system_with(frozen_eqs, vars.to_vec(), pool, &mut frozen_report);
+            report.absorb_status(&frozen_report);
+            // Only the `≠ 0` hypotheses are re-recorded. The frozen system is
+            // polynomial in the unknowns (checked above), so the only other
+            // shape its solve can record is a declared-domain membership of a
+            // solved value, stated in the frozen placeholders; the caller's
+            // own domain filter re-derives it from the thawed solution.
+            let h: Vec<ExprId> = frozen_report
+                .take_conditions()
                 .into_iter()
                 .filter_map(|c| match c {
                     crate::deriv::log::SideCondition::NonZero(e) => Some(e),
@@ -332,7 +342,7 @@ pub(super) fn solve_with_opaque_coefficients(
 
     for h in hypotheses {
         if !crate::matrix::zero_test::settled_nonzero(h, pool) {
-            assume_nonzero(h);
+            report.assume_nonzero(h);
         }
     }
     Some(Ok(SolutionSet::Finite(thawed)))
@@ -570,6 +580,7 @@ fn term_scale(eq: ExprId, pool: &ExprPool, bind: &HashMap<ExprId, ComplexF64>) -
 mod tests {
     use super::*;
     use crate::jit::eval_interp;
+    use crate::solver::{solve_polynomial_system, take_solve_side_conditions};
 
     /// A rotation by `q`: `[sin q, cos q; −cos q, sin q]·[x; y] = [a; b]`,
     /// linear in `x, y` with transcendental coefficients.

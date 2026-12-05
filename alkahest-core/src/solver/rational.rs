@@ -104,10 +104,30 @@ pub(crate) fn clear_denominators(
     expr: ExprId,
     vars: &[ExprId],
     pool: &ExprPool,
-) -> Result<ClearedEquation, SolverError> {
+) -> Result<ClearedEquation, ClearError> {
     let n = vars.len();
     let (numer, _denom, domain) = rec(expr, vars, n, pool)?;
     Ok(ClearedEquation { numer, domain })
+}
+
+/// Why [`clear_denominators`] failed.
+///
+/// The two cases need different answers from the solver — a non-polynomial
+/// equation may still be solved another way, an undefined one never can — so
+/// they are kept apart here rather than both folded into
+/// [`SolverError::NotPolynomial`] with the difference left in a side channel.
+#[derive(Debug)]
+pub(crate) enum ClearError {
+    /// A denominator is identically zero: the equation denotes no function.
+    Undefined(super::UndefinedEquation),
+    /// Not polynomial (or not representable) once divisions are accounted for.
+    Solver(SolverError),
+}
+
+impl From<SolverError> for ClearError {
+    fn from(e: SolverError) -> Self {
+        ClearError::Solver(e)
+    }
 }
 
 /// `(numerator, denominator, domain)` of `expr`, maintaining the invariant
@@ -122,7 +142,7 @@ fn rec(
     vars: &[ExprId],
     n_vars: usize,
     pool: &ExprPool,
-) -> Result<(GbPoly, GbPoly, GbPoly), SolverError> {
+) -> Result<(GbPoly, GbPoly, GbPoly), ClearError> {
     let one = || GbPoly::constant(Rational::from(1), n_vars);
 
     if let Some(idx) = vars.iter().position(|&v| v == expr) {
@@ -166,7 +186,8 @@ fn rec(
         }
         Node::FreeSymbol(name) => Err(SolverError::NotPolynomial(format!(
             "free symbol '{name}' not in variable list"
-        ))),
+        ))
+        .into()),
         Node::Add(args) => {
             // `n₁/d₁ + n₂/d₂ = (n₁·d₂ + n₂·d₁)/(d₁·d₂)`, left-folded.  A sum is
             // defined exactly where both summands are, so the domains multiply
@@ -212,7 +233,8 @@ fn rec(
             let Some(n) = exp_node else {
                 return Err(SolverError::NotPolynomial(
                     "symbolic or non-integer exponent".to_string(),
-                ));
+                )
+                .into());
             };
             // Exponent vectors are `u32`. Expanding past that range would wrap
             // in a release build — silently returning a polynomial that is not
@@ -221,10 +243,10 @@ fn rec(
             // basis over these polynomials could be asked to do.
             let too_wide = "integer exponent too large to expand";
             let Some(n_val) = n.to_i64() else {
-                return Err(SolverError::NotPolynomial(too_wide.to_string()));
+                return Err(SolverError::NotPolynomial(too_wide.to_string()).into());
             };
             if u32::try_from(n_val.unsigned_abs()).is_err() {
-                return Err(SolverError::NotPolynomial(too_wide.to_string()));
+                return Err(SolverError::NotPolynomial(too_wide.to_string()).into());
             }
             let (bn, bd, bdom) = rec(base, vars, n_vars, pool)?;
             if n_val >= 0 {
@@ -240,21 +262,21 @@ fn rec(
                 // zero makes the equation undefined everywhere rather than
                 // merely non-polynomial.
                 if bn.is_zero() {
-                    return Err(super::refuse_undefined_equation(
+                    return Err(ClearError::Undefined(super::UndefinedEquation::new(
                         "a denominator is identically zero",
-                    ));
+                    )));
                 }
                 let k = n_val.unsigned_abs();
                 let dom = combine_domains(bdom, bn.clone())?;
                 Ok((pow_poly(&bd, k)?, pow_poly(&bn, k)?, dom))
             }
         }
-        Node::Func(name) => Err(SolverError::NotPolynomial(format!(
-            "function '{name}' is not a polynomial"
-        ))),
-        Node::Other => Err(SolverError::NotPolynomial(
-            "unsupported expression node".to_string(),
-        )),
+        Node::Func(name) => {
+            Err(SolverError::NotPolynomial(format!("function '{name}' is not a polynomial")).into())
+        }
+        Node::Other => {
+            Err(SolverError::NotPolynomial("unsupported expression node".to_string()).into())
+        }
     }
 }
 
@@ -410,7 +432,9 @@ mod tests {
         let pool = ExprPool::new();
         let x = pool.symbol("x", Domain::Real);
         let e = pool.add(vec![pool.func("exp", vec![x]), pool.integer(-2_i32)]);
-        let err = clear_denominators(e, &[x], &pool).unwrap_err();
+        let ClearError::Solver(err) = clear_denominators(e, &[x], &pool).unwrap_err() else {
+            panic!("a transcendental is not an undefined equation");
+        };
         assert!(matches!(err, SolverError::NotPolynomial(_)), "{err}");
         assert_eq!(
             err.to_string(),
@@ -427,7 +451,9 @@ mod tests {
         let x = pool.symbol("x", Domain::Real);
         for e in [5_000_000_000_i64, -5_000_000_000_i64] {
             let expr = pool.pow(x, pool.integer(e));
-            let err = clear_denominators(expr, &[x], &pool).unwrap_err();
+            let ClearError::Solver(err) = clear_denominators(expr, &[x], &pool).unwrap_err() else {
+                panic!("an oversized exponent is not an undefined equation");
+            };
             assert!(matches!(err, SolverError::NotPolynomial(_)), "{err}");
             assert!(err.to_string().contains("too large"), "{err}");
         }
@@ -444,14 +470,11 @@ mod tests {
         let zero = pool.add(vec![x, pool.mul(vec![pool.integer(-1_i32), x])]);
         let e = pool.pow(zero, pool.integer(-1_i32));
         let err = clear_denominators(e, &[x], &pool).unwrap_err();
-        // The refusal travels inside `NotPolynomial` (the enum is public and
-        // exhaustive) and carries its own code out of band.
-        assert!(matches!(err, SolverError::NotPolynomial(_)), "{err}");
-        let refusal = crate::solver::take_undefined_equation().expect("refusal recorded");
+        // The refusal is its own case, carrying its own code; the solver puts
+        // it out of band behind `NotPolynomial` only at the public boundary.
+        let ClearError::Undefined(refusal) = err else {
+            panic!("expected the undefined-equation refusal, got {err:?}");
+        };
         assert_eq!(crate::errors::AlkahestError::code(&refusal), "E-SOLVE-005");
-        assert!(
-            crate::solver::take_undefined_equation().is_none(),
-            "consuming"
-        );
     }
 }

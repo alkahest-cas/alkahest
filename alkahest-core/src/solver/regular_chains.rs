@@ -280,7 +280,35 @@ pub fn triangularize(
     vars: Vec<ExprId>,
     pool: &ExprPool,
 ) -> Result<Vec<RegularChain>, SolverError> {
-    forget_triangularize_refusal();
+    let out = triangularize_inner(equations, vars, pool);
+    // Published once, here: `Some` exactly when this call refused.
+    let (out, refusal) = match out {
+        Ok(chains) => (Ok(chains), None),
+        Err(Stop::Solver(e)) => (Err(e), None),
+        Err(Stop::Refused(r)) => (Err(SolverError::NotPolynomial(r.to_string())), Some(r)),
+    };
+    LAST_TRIANGULARIZE_REFUSAL.with(|c| *c.borrow_mut() = refusal);
+    out
+}
+
+/// Why [`triangularize_inner`] stopped: an ordinary solver error, or the
+/// containment refusal that the public entry point reports out of band.
+enum Stop {
+    Solver(SolverError),
+    Refused(TriangularizeRefusal),
+}
+
+impl From<SolverError> for Stop {
+    fn from(e: SolverError) -> Self {
+        Stop::Solver(e)
+    }
+}
+
+fn triangularize_inner(
+    equations: Vec<ExprId>,
+    vars: Vec<ExprId>,
+    pool: &ExprPool,
+) -> Result<Vec<RegularChain>, Stop> {
     // Budget interrupt points in the Gröbner basis and the containment checks
     // are armed for this call; a trip is reported like `solve_polynomial_system`
     // reports one (`NotPolynomial`, with the trip in `budget::take_trip`).
@@ -298,7 +326,7 @@ pub fn triangularize(
 
     let gb = GroebnerBasis::compute(polys, MonomialOrder::Lex);
     if let Some(trip) = interrupts.trip() {
-        return Err(super::budget_stopped(trip));
+        return Err(super::budget_stopped(trip).into());
     }
     let gens = gb.generators();
 
@@ -312,10 +340,13 @@ pub fn triangularize(
     for c in &chains {
         let contained = chain_contains_ideal(c, gens);
         if let Some(trip) = interrupts.trip() {
-            return Err(super::budget_stopped(trip));
+            return Err(super::budget_stopped(trip).into());
         }
         if !contained {
-            return Err(refuse_triangularize(gens.len(), c.polys.len()));
+            return Err(Stop::Refused(TriangularizeRefusal {
+                basis_len: gens.len(),
+                chain_len: c.polys.len(),
+            }));
         }
     }
     Ok(chains)
@@ -393,27 +424,12 @@ impl crate::errors::AlkahestError for TriangularizeRefusal {
 }
 
 thread_local! {
-    /// The refusal behind the `SolverError::NotPolynomial` the current thread is
-    /// about to return, when that variant is a carrier rather than what it
-    /// usually means.
+    /// The refusal behind the `SolverError::NotPolynomial` the last
+    /// [`triangularize`] on this thread returned, when that variant is a
+    /// carrier rather than what it usually means. Written once per call, by
+    /// the public entry point.
     static LAST_TRIANGULARIZE_REFUSAL: std::cell::RefCell<Option<TriangularizeRefusal>> =
         const { std::cell::RefCell::new(None) };
-}
-
-/// Drop any recorded refusal, so a later unrelated `NotPolynomial` — a genuinely
-/// non-polynomial equation, say — can never be re-attributed to it.
-fn forget_triangularize_refusal() {
-    LAST_TRIANGULARIZE_REFUSAL.with(|c| *c.borrow_mut() = None);
-}
-
-fn refuse_triangularize(basis_len: usize, chain_len: usize) -> SolverError {
-    let refusal = TriangularizeRefusal {
-        basis_len,
-        chain_len,
-    };
-    let message = refusal.to_string();
-    LAST_TRIANGULARIZE_REFUSAL.with(|c| *c.borrow_mut() = Some(refusal));
-    SolverError::NotPolynomial(message)
 }
 
 /// Take the refusal behind the error that just came back, if there was one.
