@@ -6262,7 +6262,12 @@ fn eval_bound(
             Some(Side::Below) => crate::calculus::LimitDirection::Minus,
             None => crate::calculus::LimitDirection::Bidirectional,
         };
-        let lim = crate::calculus::limit(f, var, bound, dir, pool);
+        // `b^p·b^q = b^{p+q}` on the principal branch for `b ≠ 0`, so merging
+        // powers of one base changes nothing near the endpoint and lets the
+        // limit see `σ·(4πσ)^0 = σ`.
+        let merged = simplify(merge_like_powers(f, pool), pool).value;
+        let lim = crate::calculus::limit(f, var, bound, dir, pool)
+            .or_else(|e| crate::calculus::limit(merged, var, bound, dir, pool).map_err(|_| e));
         // A trip inside `limit` is a trip, not a failed limit.
         if let Some(stop) = crate::budget::tripped() {
             return Err(stop.into());
@@ -6497,6 +6502,53 @@ fn substitution_pole_points(
 /// True when `expr` is (or contains) `±∞` (the canonical [`ExprPool::pos_infinity`]
 /// symbol) or an unresolved `0^{negative integer}` pole artifact — i.e. is not a
 /// finite value, so it must not be used as an endpoint in the FTC subtraction.
+/// Merge, in every product, the powers of one base with rational exponents
+/// (`sqrt(b)` read as `b^{1/2}`): `b^p·b^q → b^{p+q}`.  Exact on the principal
+/// branch wherever `b ≠ 0`, since both sides are `exp((p+q)·Log b)`.
+fn merge_like_powers(e: ExprId, pool: &ExprPool) -> ExprId {
+    match pool.get(e) {
+        ExprData::Mul(args) => {
+            let args: Vec<ExprId> = args.iter().map(|&a| merge_like_powers(a, pool)).collect();
+            let mut powers: Vec<(ExprId, rug::Rational)> = Vec::new();
+            let mut rest = Vec::new();
+            for a in args {
+                let (base, exp) = match pool.get(a) {
+                    ExprData::Pow { base, exp } => match pool.get(exp) {
+                        ExprData::Integer(n) => (base, rug::Rational::from(n.0.clone())),
+                        ExprData::Rational(r) => (base, r.0.clone()),
+                        _ => {
+                            rest.push(a);
+                            continue;
+                        }
+                    },
+                    ExprData::Func { name, args } if name == "sqrt" && args.len() == 1 => {
+                        (args[0], rug::Rational::from((1, 2)))
+                    }
+                    _ => (a, rug::Rational::from(1)),
+                };
+                match powers.iter_mut().find(|(b, _)| *b == base) {
+                    Some(slot) => slot.1 += exp,
+                    None => powers.push((base, exp)),
+                }
+            }
+            for (b, q) in powers {
+                if q == 0 {
+                    continue;
+                }
+                let exp = if *q.denom() == 1 {
+                    pool.integer(q.numer().clone())
+                } else {
+                    pool.rational(q.numer().clone(), q.denom().clone())
+                };
+                rest.push(if q == 1 { b } else { pool.pow(b, exp) });
+            }
+            pool.mul(rest)
+        }
+        ExprData::Add(args) => pool.add(args.iter().map(|&a| merge_like_powers(a, pool)).collect()),
+        _ => e,
+    }
+}
+
 /// `0^e` with a literal negative exponent, integer or rational: a pole, not a
 /// value (`0^(−1/2)` as much as `0^(−1)`).
 fn is_zero_power_pole(base: ExprId, exp: ExprId, pool: &ExprPool) -> bool {
@@ -6720,10 +6772,14 @@ fn try_u_substitution(
                 Err(_) => continue,
             };
 
-            // Back-substitute u ↦ g.
+            // Back-substitute u ↦ g, merging powers of one base: a reduced
+            // integrand that was a constant in disguise (`u^{-1/2}·√u`) comes
+            // back as `c·g` with `c = g^{-1/2}·√g`, which is `g` — and left as
+            // it is, its value at `g = 0` is `0·0^{-1/2}` instead of `0`.
             let mut back = HashMap::new();
             back.insert(u, g);
             let result = simplify(crate::kernel::subs(inner.value, &back, pool), pool).value;
+            let result = simplify(merge_like_powers(result, pool), pool).value;
 
             // Soundness gate: d/dx(result) must equal the original integrand.
             if verify_antiderivative(result, expr, var, pool) {
@@ -7441,11 +7497,13 @@ mod tests {
                 _ => false,
             }
         }
-        // A value or a refusal, never the substituted pole artifact.
-        if let Ok(at_zero) = eval_bound(anti, sg, pool.integer(0_i32), None, &pool) {
-            let at_zero = simplify(at_zero, &pool).value;
-            assert!(!pole(at_zero, &pool), "{}", pool.display(at_zero));
-        }
+        // The endpoint value is the limit, `0`; never the substituted artifact.
+        let at_zero = eval_bound(anti, sg, pool.integer(0_i32), None, &pool)
+            .expect("lim σ·(4πσ)^(-1/2)·√(4πσ) = 0 at σ = 0");
+        let at_zero = simplify(at_zero, &pool).value;
+        assert!(!pole(at_zero, &pool), "{}", pool.display(at_zero));
+        assert_eq!(at_zero, pool.integer(0_i32), "{}", pool.display(at_zero));
+        // The definite integral: a value without a pole artifact, or a refusal.
         if let Ok(v) = integrate_definite(f, sg, pool.integer(0_i32), t, &pool) {
             let v = simplify(v.value, &pool).value;
             assert!(!pole(v, &pool), "{}", pool.display(v));
