@@ -2203,12 +2203,7 @@ fn core(p: &Prob, s: Option<usize>, ctx: &mut Ctx<'_>) -> Result<Part, PdeError>
                 part.groups.push(group);
             }
             GroupResult::Empty(delta) => part.add_delta(delta),
-            GroupResult::Split {
-                groups,
-                notes,
-                discarded,
-            } => {
-                part.add_delta(discarded);
+            GroupResult::Split { groups, notes } => {
                 part.notes.extend(notes);
                 work.extend(groups);
             }
@@ -2246,8 +2241,9 @@ struct AcceptedGroup {
 }
 
 /// The outcome of [`process_group`].  Only `Accepted` and `Empty` carry a
-/// delta for the answer; a split group is replaced by its pieces, which are
-/// processed (and contribute their own hypotheses) in its place.
+/// delta for the answer; a split group leaves no trace (no hypothesis, note,
+/// constant or fresh name of its own) and is replaced by its pieces, which
+/// are processed, and contribute their own, in its place.
 enum GroupResult {
     /// A verified group.
     Accepted(Box<AcceptedGroup>),
@@ -2259,8 +2255,6 @@ enum GroupResult {
         groups: Vec<Vec<DirMember>>,
         /// Notes that explain the split (they hold for the pieces).
         notes: Vec<String>,
-        /// The speculative delta of the discarded group.
-        discarded: GroupDelta,
     },
 }
 
@@ -3055,14 +3049,17 @@ fn process_group(
     ctx: &mut Ctx<'_>,
 ) -> Result<GroupResult, PdeError> {
     let pool = ctx.pool;
+    let names = ctx.taken.len();
     let prep = prepare(p, dirs, sdir, members, gi, pool)?;
     let mut delta = GroupDelta::default();
     let fit = fit_amplitudes(p, sdir, kappa, &prep, ctx, &mut delta)?;
     if let Some(plan) = analyse_indices(p, dirs, members, &prep, &fit, &mut delta, pool)? {
+        // The group is discarded: so are its delta and the names its
+        // amplitudes took.
+        ctx.taken.truncate(names);
         return Ok(GroupResult::Split {
             groups: plan.groups,
             notes: plan.notes,
-            discarded: delta,
         });
     }
     verify_group(p, dirs, sdir, members, kappa, &prep, fit, delta, ctx)
