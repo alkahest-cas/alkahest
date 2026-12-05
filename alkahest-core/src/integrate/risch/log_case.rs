@@ -168,7 +168,7 @@ fn integrate_log_poly(
     // log_gen — it's the final "rest" term and is combined with term_top.
     if n == 0 {
         let c0 = coeffs[0];
-        return integrate_base_unchecked(ctx, c0, log_gen, var, pool, log);
+        return integrate_base(ctx, c0, log_gen, var, pool, log, Generator::Allowed);
     }
 
     // General step: work from degree n down to 0.
@@ -222,7 +222,7 @@ fn integrate_log_poly_recursive(
         // Only a constant (in log) term.  Result may contain log_gen — safe here.
         let c0 = simplify(coeffs[0], pool).value;
         let (k_alg0, c0_rest) = split_const_factor(c0, var, pool);
-        let integral0 = integrate_base_unchecked(ctx, c0_rest, log_gen, var, pool, log)?;
+        let integral0 = integrate_base(ctx, c0_rest, log_gen, var, pool, log, Generator::Allowed)?;
         return Ok(apply_const(k_alg0, integral0, pool));
     }
 
@@ -287,7 +287,15 @@ fn integrate_log_poly_recursive(
         let (ibp_top, mut new_coeffs) = if is_zero(hermite_part, pool) {
             (pool.integer(0_i32), coeffs[..n].to_vec())
         } else {
-            let p_h = integrate_base(ctx, hermite_part, log_gen, var, pool, log)?;
+            let p_h = integrate_base(
+                ctx,
+                hermite_part,
+                log_gen,
+                var,
+                pool,
+                log,
+                Generator::Excluded,
+            )?;
             let p_h_full = apply_const(k_alg, p_h, pool);
             let p_h_s = simplify(p_h_full, pool).value;
             let log_n = log_power(log_gen, n as i64, pool);
@@ -331,7 +339,7 @@ fn integrate_log_poly_recursive(
         return Ok(s.value);
     }
 
-    let p_rest_raw = integrate_base(ctx, c_n_rest, log_gen, var, pool, log)?;
+    let p_rest_raw = integrate_base(ctx, c_n_rest, log_gen, var, pool, log, Generator::Excluded)?;
     let p_n_raw = apply_const(k_alg, p_rest_raw, pool);
     // Simplify P_n to avoid propagating complex unsimplified forms.
     let p_n = simplify(p_n_raw, pool).value;
@@ -394,85 +402,6 @@ fn integrate_log_poly_recursive(
 // Base-field integration (no log)
 // ---------------------------------------------------------------------------
 
-/// Integrate `expr` with respect to `var` in the base differential field ℚ(x).
-///
-/// First simplifies `expr`, then tries the rule-based engine, then falls back
-/// to the rational-function integrator (Hermite + Rothstein–Trager) for
-/// coefficients that arise from the IBP reduction and are not simple enough for
-/// the rule engine alone (e.g. `x²/(x+1)`, `1/(x+1)²`).
-///
-/// **Correctness note (multi-level tower, Gap B):** `excluded_gen` is the
-/// ExprId of the current log generator (e.g. `log(log(x))` when integrating
-/// at the outer level).  The IBP recursion requires P_n ∉ k(excluded_gen);
-/// if any integration path returns a result *containing* excluded_gen the
-/// recursion would diverge.  The safety check below catches this: if the
-/// fast paths introduce excluded_gen we fall back to the full engine only
-/// when excluded_gen is NOT in the lower tower.
-///
-/// When `expr` itself has lower-tower transcendental generators (e.g. `1/x`
-/// in the context of `∫ log(log(x))/x dx`), we fall through to
-/// `engine::integrate` so the lower-level Risch algorithm handles it.
-/// Like [`integrate_base`] but without the safety guard.  Used for the
-/// degree-0 base case and the corrected lower-degree terms, where the result
-/// is allowed to contain the current log generator (it is combined with other
-/// terms in the running sum and the degree cannot increase).
-fn integrate_base_unchecked(
-    ctx: &mut IntegrateCtx,
-    expr: ExprId,
-    excluded_gen: ExprId,
-    var: ExprId,
-    pool: &ExprPool,
-    log: &mut DerivationLog,
-) -> Result<ExprId, IntegrationError> {
-    use crate::integrate::engine::{integrate_raw, IntegrationError as IE};
-    use crate::integrate::risch::rational_integrate::try_integrate_rational_with;
-
-    let expr = crate::simplify::engine::simplify(expr, pool).value;
-    if is_zero(expr, pool) {
-        return Ok(pool.integer(0_i32));
-    }
-
-    let mut inner_log = DerivationLog::new();
-    match integrate_raw(ctx, expr, var, pool, &mut inner_log) {
-        Ok(r) => {
-            let r = crate::simplify::engine::simplify(r, pool).value;
-            *log = log.clone().merge(inner_log);
-            return Ok(r);
-        }
-        Err(e) if e.is_budget() => return Err(e),
-        Err(IE::NotImplemented(_)) => {}
-        Err(other) => return Err(other),
-    }
-
-    if let Some(r) = try_integrate_rational_with(ctx.root_sum, expr, var, pool) {
-        return Ok(crate::simplify::engine::simplify(r, pool).value);
-    }
-
-    // Gap E: K-rational integration for constant algebraic coefficients (e.g. √2).
-    if let Some(r) = try_integrate_k_rational(expr, var, pool) {
-        return Ok(crate::simplify::engine::simplify(r, pool).value);
-    }
-
-    // Gap E (follow-up): K-rational integration WITH new K-log terms, e.g.
-    // ∫ 1/(x·(x+√2)) dx = (1/√2)·[log(x) − log(x+√2)].
-    if let Some(r) = try_integrate_k_rational_with_logs(expr, var, pool) {
-        return Ok(crate::simplify::engine::simplify(r, pool).value);
-    }
-
-    // Full engine for lower-tower generators (Gap B). A guard makes accidental
-    // re-entry into this same tower a controlled decline rather than recursion.
-    match lower_tower_dispatch(ctx, expr, excluded_gen, var, pool) {
-        Ok(d) => Ok(crate::simplify::engine::simplify(d.value, pool).value),
-        Err(IE::NonElementary(msg)) => Err(coefficient_verdict(expr, excluded_gen, var, msg, pool)),
-        // A budget trip is not "not integrable in the base field": keep it.
-        Err(e) if e.is_budget() => Err(e),
-        Err(_) => Err(IE::NotImplemented(format!(
-            "integrate_base: {} is not integrable in the base field",
-            pool.display(expr)
-        ))),
-    }
-}
-
 /// What a coefficient's `NonElementary` may say about the whole integrand.
 ///
 /// The structure theorem behind the IBP recursion — "if `∫ c_n` is not
@@ -506,13 +435,41 @@ fn coefficient_verdict(
     }
 }
 
+/// Whether the result of [`integrate_base`] may contain the current log
+/// generator.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Generator {
+    /// The IBP recursion requires `∫c ∉ k(θ)`: a path whose result contains
+    /// `θ` is skipped, and the full engine's such a result is a decline.
+    Excluded,
+    /// The degree-0 base case and the corrected lower-degree terms: the result
+    /// joins the running sum, where `θ` cannot raise the degree.
+    Allowed,
+}
+
+/// Integrate `expr` with respect to `var` in the base differential field ℚ(x).
+///
+/// First simplifies `expr`, then tries the rule-based engine, then falls back
+/// to the rational-function integrator (Hermite + Rothstein–Trager) for
+/// coefficients that arise from the IBP reduction and are not simple enough for
+/// the rule engine alone (e.g. `x²/(x+1)`, `1/(x+1)²`), the K-rational
+/// integrators, and last the full engine.
+///
+/// **Multi-level tower (Gap B):** `excluded_gen` is the current log generator
+/// `θ` (e.g. `log(log(x))` when integrating at the outer level).  With
+/// [`Generator::Excluded`], the IBP recursion requires `P_n ∉ k(θ)`, so a
+/// result *containing* `θ` would make it diverge: every path's result is
+/// checked, and one that reintroduces `θ` is skipped.  When `expr` itself has
+/// lower-tower transcendental generators (`1/x` in `∫ log(log(x))/x dx`), the
+/// full engine handles it (`lower_tower_dispatch`).
 fn integrate_base(
     ctx: &mut IntegrateCtx,
     expr: ExprId,
-    excluded_gen: ExprId, // current log generator — must not appear in the result
+    excluded_gen: ExprId,
     var: ExprId,
     pool: &ExprPool,
     log: &mut DerivationLog,
+    generator: Generator,
 ) -> Result<ExprId, IntegrationError> {
     use crate::integrate::engine::{integrate_raw, IntegrationError as IE};
     use crate::integrate::risch::rational_integrate::try_integrate_rational_with;
@@ -524,9 +481,11 @@ fn integrate_base(
         return Ok(pool.integer(0_i32));
     }
 
-    // Helper: check whether a candidate result is safe to use (doesn't
-    // re-introduce the current log generator into the IBP recursion).
-    let is_safe = |r: ExprId| -> bool { !contains_subexpr(r, excluded_gen, pool) };
+    // Whether a candidate result may be used (does not re-introduce the
+    // current log generator into the IBP recursion).
+    let is_safe = |r: ExprId| -> bool {
+        generator == Generator::Allowed || !contains_subexpr(r, excluded_gen, pool)
+    };
 
     let mut inner_log = DerivationLog::new();
 
