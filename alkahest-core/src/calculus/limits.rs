@@ -1394,15 +1394,26 @@ fn limit_inner(
         return Ok(r);
     }
 
+    if let Some(r) = try_log_factor_split(expr, var, point, direction, pool, ctx, depth)? {
+        return Ok(r);
+    }
+    if let Some(r) = try_log_term_sum(expr, var, point, direction, pool, ctx, depth)? {
+        return Ok(r);
+    }
+
+    // Ahead of L'Hôpital and the integer-power expansion: both work in integer
+    // powers, and on a fractional power (`(√x + x)/x^{1/3}`) they spend the
+    // whole work allowance differentiating radicals before this exact
+    // substitution gets its turn.
+    if let Some(r) = try_puiseux_substitution(expr, var, point, direction, pool, ctx, depth)? {
+        return Ok(r);
+    }
+
     if let Some(r) = try_lhopital(expr, var, point, direction, pool, ctx, depth)? {
         return Ok(r);
     }
 
     if let Some(r) = try_expansion_limit(expr, var, point, direction, pool, ctx, SERIES_ORDER)? {
-        return Ok(r);
-    }
-
-    if let Some(r) = try_puiseux_substitution(expr, var, point, direction, pool, ctx, depth)? {
         return Ok(r);
     }
 
@@ -1718,6 +1729,10 @@ fn try_puiseux_substitution(
         let mut m = HashMap::new();
         m.insert(var, pool.add(vec![point, offset]));
         let substituted = simplify(subs(expr, &m, pool), pool).value;
+        // `(h⁶)^{1/3}`, `√(h⁶)`: the simplifier does not merge a power of a
+        // power with a fractional outer exponent, which is right in general
+        // and safe here, where `h > 0`.
+        let substituted = simplify(collapse_positive_powers(substituted, h, pool), pool).value;
         // Termination: this rule may not hand itself back a problem of the
         // same shape. If a fractional power survived the substitution (it can,
         // for a nested radical such as `√(x + √x)`), decline rather than
@@ -1835,6 +1850,81 @@ fn fractional_power_denominator(expr: ExprId, var: ExprId, pool: &ExprPool) -> O
         return None;
     }
     (acc > 1).then_some(acc)
+}
+
+/// `(hᵃ)ᵇ ↦ h^{ab}`, `√(hᵃ) ↦ h^{a/2}`, `∛(hᵃ) ↦ h^{a/3}` for rational
+/// `a`, `b`, everywhere in `expr`. Sound only because `h > 0`: for a positive
+/// base every real power is the principal one and the exponents multiply.
+fn collapse_positive_powers(expr: ExprId, h: ExprId, pool: &ExprPool) -> ExprId {
+    fn exponent_of_h(e: ExprId, h: ExprId, pool: &ExprPool) -> Option<rug::Rational> {
+        if e == h {
+            return Some(rug::Rational::from(1));
+        }
+        let ExprData::Pow { base, exp } = pool.get(e) else {
+            return None;
+        };
+        if base != h {
+            return None;
+        }
+        match pool.get(exp) {
+            ExprData::Integer(n) => Some(rug::Rational::from(n.0.clone())),
+            ExprData::Rational(r) => Some(r.0.clone()),
+            _ => None,
+        }
+    }
+    fn h_pow(h: ExprId, q: rug::Rational, pool: &ExprPool) -> ExprId {
+        let (n, d) = q.into_numer_denom();
+        if d == 1 {
+            pool.pow(h, pool.integer(n))
+        } else {
+            pool.pow(h, pool.rational(n, d))
+        }
+    }
+    if !depends_on(expr, h, pool) {
+        return expr;
+    }
+    match pool.get(expr) {
+        ExprData::Pow { base, exp } => {
+            let base = collapse_positive_powers(base, h, pool);
+            let outer = match pool.get(exp) {
+                ExprData::Integer(n) => Some(rug::Rational::from(n.0.clone())),
+                ExprData::Rational(r) => Some(r.0.clone()),
+                _ => None,
+            };
+            if let (Some(a), Some(b)) = (exponent_of_h(base, h, pool), outer) {
+                return h_pow(h, a * b, pool);
+            }
+            pool.pow(base, collapse_positive_powers(exp, h, pool))
+        }
+        ExprData::Func { name, args } => {
+            let args: Vec<ExprId> = args
+                .iter()
+                .map(|&a| collapse_positive_powers(a, h, pool))
+                .collect();
+            let root = match name.as_str() {
+                "sqrt" => Some(2),
+                "cbrt" => Some(3),
+                _ => None,
+            };
+            if let (Some(k), [a]) = (root, args.as_slice()) {
+                if let Some(e) = exponent_of_h(*a, h, pool) {
+                    return h_pow(h, e / rug::Rational::from(k), pool);
+                }
+            }
+            pool.func(name, args)
+        }
+        ExprData::Add(xs) => pool.add(
+            xs.iter()
+                .map(|&x| collapse_positive_powers(x, h, pool))
+                .collect(),
+        ),
+        ExprData::Mul(xs) => pool.mul(
+            xs.iter()
+                .map(|&x| collapse_positive_powers(x, h, pool))
+                .collect(),
+        ),
+        _ => expr,
+    }
 }
 
 /// Largest Puiseux index [`try_puiseux_substitution`] will substitute.
@@ -2017,6 +2107,123 @@ fn try_x_log_x_at_zero(
         ctx,
         depth + 1,
     )?))
+}
+
+/// `lim Σ tᵢ = Σ lim tᵢ` for a sum with a logarithmic term, when every term
+/// has a limit and no two of them are infinities of opposite sign.
+///
+/// The counterpart of [`try_log_factor_split`] for sums: `log x + 1` at `0⁺`
+/// has no Laurent expansion and no quotient form, and every general route
+/// declined it, although it is `−∞ + 1`. Finite terms add; one-signed
+/// infinities absorb the finite terms; `∞ − ∞` declines.
+fn try_log_term_sum(
+    expr: ExprId,
+    var: ExprId,
+    point: ExprId,
+    direction: LimitDirection,
+    pool: &ExprPool,
+    ctx: &mut LimitCtx,
+    depth: u32,
+) -> Result<Option<ExprId>, LimitError> {
+    let ExprData::Add(terms) = pool.get(expr) else {
+        return Ok(None);
+    };
+    if !terms.iter().any(|&t| mentions_log_of(t, var, pool)) {
+        return Ok(None);
+    }
+    let mut finite = Vec::with_capacity(terms.len());
+    let mut infinity: Option<i8> = None;
+    for &t in &terms {
+        let l = match limit_inner(t, var, point, direction, pool, ctx, depth + 1) {
+            Ok(l) => l,
+            Err(LimitError::DepthExceeded) => return Err(LimitError::DepthExceeded),
+            Err(_) => return Ok(None),
+        };
+        let sign = if is_pos_infinity(l, pool) {
+            1
+        } else if is_neg_infinity(l, pool) {
+            -1
+        } else if is_finite_limit_value(l, pool) {
+            finite.push(l);
+            continue;
+        } else {
+            return Ok(None);
+        };
+        match infinity {
+            Some(s) if s != sign => return Ok(None),
+            _ => infinity = Some(sign),
+        }
+    }
+    if let Some(sign) = infinity {
+        return Ok(Some(signed_infinity(pool, sign)));
+    }
+    Ok(Some(simplify(pool.add(finite), pool).value))
+}
+
+/// `lim f·g = lim f · lim g` for a product split into its logarithmic factors
+/// `g` and the rest `f`, when `f` tends to a **finite non-zero** limit of known
+/// sign.
+///
+/// A logarithm is what the integer-power machinery cannot expand: neither the
+/// Laurent route nor L'Hôpital's quotient form sees through `log x` at `0`, so
+/// `(x − sin x)·log(x)/x³` (`= (x − sin x)/x³ · log x → ⅙ · (−∞)`) and
+/// `xˣ·(log x + 1)` (L'Hôpital's step for `(xˣ − 1)/x`) were refused or ran
+/// out of room although each factor's limit is elementary. With `lim f = c`,
+/// `c ≠ 0` finite, the product has limit `c · lim g` whether `lim g` is finite
+/// or `±∞` (the sign of `c` decides which infinity), so no indeterminate form
+/// is ever multiplied out: a zero or infinite `lim f` declines.
+fn try_log_factor_split(
+    expr: ExprId,
+    var: ExprId,
+    point: ExprId,
+    direction: LimitDirection,
+    pool: &ExprPool,
+    ctx: &mut LimitCtx,
+    depth: u32,
+) -> Result<Option<ExprId>, LimitError> {
+    let ExprData::Mul(args) = pool.get(expr) else {
+        return Ok(None);
+    };
+    let (logs, rest): (Vec<ExprId>, Vec<ExprId>) =
+        args.iter().partition(|&&a| mentions_log_of(a, var, pool));
+    if logs.is_empty() || rest.is_empty() || !rest.iter().any(|&a| depends_on(a, var, pool)) {
+        return Ok(None);
+    }
+    let regroup = |factors: Vec<ExprId>| match factors.len() {
+        1 => factors[0],
+        _ => pool.mul(factors),
+    };
+    let (g, f) = (regroup(logs), regroup(rest));
+    let declined = |e: LimitError| match e {
+        LimitError::DepthExceeded => Err(LimitError::DepthExceeded),
+        _ => Ok(None),
+    };
+    let c = match limit_inner(f, var, point, direction, pool, ctx, depth + 1) {
+        Ok(c) => simplify(c, pool).value,
+        Err(e) => return declined(e),
+    };
+    if !is_finite_limit_value(c, pool) || !is_usable_limit_value(c, pool) {
+        return Ok(None);
+    }
+    let c_sign = match factor_sign(c, pool) {
+        Some(Sign::Positive) => 1_i8,
+        Some(Sign::Negative) => -1_i8,
+        _ => return Ok(None),
+    };
+    let l = match limit_inner(g, var, point, direction, pool, ctx, depth + 1) {
+        Ok(l) => l,
+        Err(e) => return declined(e),
+    };
+    if is_pos_infinity(l, pool) {
+        return Ok(Some(signed_infinity(pool, c_sign)));
+    }
+    if is_neg_infinity(l, pool) {
+        return Ok(Some(signed_infinity(pool, -c_sign)));
+    }
+    if !is_finite_limit_value(l, pool) {
+        return Ok(None);
+    }
+    Ok(Some(simplify(pool.mul(vec![c, l]), pool).value))
 }
 
 /// Detect an indeterminate power `base^exp` as `var → ±∞` and rewrite it to
@@ -3836,6 +4043,37 @@ mod termination_tests {
         let r = limit(ex, x, p.pos_infinity(), LimitDirection::Bidirectional, &p).unwrap();
         assert_eq!(r, p.rational(1, 2));
         assert_eq!(last_budget_trip(), None, "stale trip left behind");
+    }
+
+    fn parse_x(src: &str, p: &ExprPool) -> (ExprId, ExprId) {
+        let x = p.symbol("x", Domain::Real);
+        let mut syms = HashMap::from([("x".to_string(), x)]);
+        (crate::parse::parse(src, p, &mut syms).unwrap(), x)
+    }
+
+    /// Limits the engine used to give up on (review leftovers): a product
+    /// with a logarithmic factor, a product with a logarithmic sum (the step
+    /// L'Hôpital takes for `(xˣ − 1)/x`), and a quotient of fractional powers
+    /// that ran out of room before the exact `x = h^q` substitution got its
+    /// turn.
+    #[test]
+    fn leftover_limits_at_zero_from_the_right() {
+        for (src, want) in [
+            ("(x-sin(x))*log(x)/x^3", "-inf"),
+            ("x^x*(log(x)+1)", "-inf"),
+            ("(sqrt(x)+x)/x^(1/3)", "0"),
+        ] {
+            let p = ExprPool::new();
+            let (e, x) = parse_x(src, &p);
+            let r = limit(e, x, p.integer(0), LimitDirection::Plus, &p)
+                .unwrap_or_else(|err| panic!("{src}: {err}"));
+            let want = match want {
+                "-inf" => neg_infinity(&p),
+                "0" => p.integer(0),
+                _ => unreachable!(),
+            };
+            assert_eq!(r, want, "{src}: {}", p.display(r));
+        }
     }
 
     /// Gruntz's sub-limits continue the recursion count of the frame that
