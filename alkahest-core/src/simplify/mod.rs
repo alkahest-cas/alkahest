@@ -13,6 +13,7 @@ pub mod parallel;
 pub mod piecewise_lower;
 pub(crate) mod poly_expand;
 pub mod real_form;
+pub(crate) mod reality;
 #[cfg(feature = "parallel")]
 pub mod redex;
 pub mod rules;
