@@ -688,3 +688,29 @@ fn invalid_solver_options_are_refused() {
         assert!(matches!(r, Err(MolError::BadArgument(_))), "{so:?}");
     }
 }
+
+#[test]
+fn rk45_rejection_of_a_step_cut_to_an_output_time_shrinks_the_cut_step() {
+    // A huge initial step is cut to land on t = 0.05, and that cut step is
+    // rejected.  The retry must be shorter than the cut step: then the run is
+    // the same as one that started with the cut step itself.  Shrinking the
+    // controller's (uncut) step instead retried the same 0.05 step, with the
+    // same error, until the uncut step fell below it.
+    let p = heat_program(8, true);
+    let y0 = exact_heat(8, 0.0);
+    let run = |h0: f64| {
+        let opts = MolIntegrateOptions {
+            method: MolMethod::Rk45,
+            rtol: 1e-8,
+            atol: 1e-10,
+            h0: Some(h0),
+            ..Default::default()
+        };
+        integrate(&p, 0.0, &y0, &[0.05], &opts).unwrap()
+    };
+    let cut = run(1e6);
+    let exact = run(0.05);
+    assert!(exact.stats.rejected >= 1, "{:?}", exact.stats);
+    assert_eq!(cut.stats, exact.stats);
+    assert_eq!(bits(&cut.y), bits(&exact.y));
+}

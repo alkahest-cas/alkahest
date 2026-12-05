@@ -430,9 +430,13 @@ fn rk45(
                 }),
                 n,
             );
+            // A rejected step shrinks from the step that was tried, which is
+            // shorter than `h_abs` when it was cut to land on an output
+            // time: shrinking `h_abs` could leave it above the cut, and the
+            // same step would be tried again.
             if !err.is_finite() || !finite(&ynew) {
                 ctx.stats.rejected += 1;
-                h_abs *= 0.2;
+                h_abs = h * 0.2;
                 rejected = true;
                 continue;
             }
@@ -460,7 +464,7 @@ fn rk45(
                 break;
             }
             ctx.stats.rejected += 1;
-            h_abs *= (0.9 * err.powf(exponent)).max(0.2);
+            h_abs = h * (0.9 * err.powf(exponent)).max(0.2);
             rejected = true;
         }
         if ctx.stats.steps > opts.max_steps {
