@@ -657,10 +657,10 @@ pub(crate) fn groebner_basis_checked(
 // ---------------------------------------------------------------------------
 
 /// Run `f` on every job, in parallel when the `parallel` feature is on, under
-/// the caller's budget: each worker enters what is left of the caller's
-/// [`crate::budget`] and arms interrupt points if the caller had, so a long
-/// job stops on time; a trip in any worker is recorded on the calling thread.
-/// `Err(())` after such a trip.
+/// the caller's budget: each worker runs under the caller's
+/// [`crate::thread_context::ThreadContext`] (budget frame, armed interrupt
+/// points, ambient assumptions), so a long job stops on time; a trip in any
+/// worker is recorded on the calling thread. `Err(())` after such a trip.
 pub(crate) fn run_jobs<T: Send, R: Send>(
     jobs: Vec<T>,
     f: impl Fn(T) -> R + Sync,
@@ -669,35 +669,14 @@ pub(crate) fn run_jobs<T: Send, R: Send>(
     {
         use rayon::prelude::*;
         if jobs.len() > 1 {
-            let armed = crate::budget::is_armed();
-            let rem = if armed {
-                crate::budget::remaining()
-            } else {
-                None
-            };
-            let out: Vec<Result<R, crate::budget::BudgetTrip>> = jobs
-                .into_par_iter()
-                .map(|job| {
-                    let _budget = rem.map(|(b, m)| crate::budget::enter_with_memory(b, m));
-                    let guard = armed.then(crate::budget::arm);
-                    let r = f(job);
-                    match guard.as_ref().and_then(|g| g.trip()) {
-                        Some(trip) => Err(trip),
-                        None => Ok(r),
-                    }
-                })
-                .collect();
-            let mut res = Vec::with_capacity(out.len());
-            for r in out {
-                match r {
-                    Ok(x) => res.push(x),
-                    Err(trip) => {
-                        crate::budget::record_trip(trip);
-                        return Err(());
-                    }
-                }
+            let ctx = crate::thread_context::ThreadContext::capture();
+            let out: Vec<R> = jobs.into_par_iter().map(|job| ctx.run(|| f(job))).collect();
+            // Charges the workers' steps and records a trip one of them hit.
+            drop(ctx);
+            if crate::budget::interrupt_pending() {
+                return Err(());
             }
-            return Ok(res);
+            return Ok(out);
         }
     }
     let mut res = Vec::with_capacity(jobs.len());
