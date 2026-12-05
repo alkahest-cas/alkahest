@@ -564,6 +564,7 @@ fn incomplete_gamma(expr: ExprId, var: ExprId, lo: ExprId, hi: ExprId, pool: &Ex
     if terms.iter().all(|t| t.k == 1 && is_nonneg_int(t.p, pool)) {
         return None;
     }
+    let single = terms.len() == 1;
     let mut conds = Vec::new();
     let mut parts = Vec::new();
     for t in terms {
@@ -579,7 +580,12 @@ fn incomplete_gamma(expr: ExprId, var: ExprId, lo: ExprId, hi: ExprId, pool: &Ex
             match positive_condition(s, pool) {
                 Ok(Some(c)) => conds.push(c),
                 Ok(None) => {}
-                Err(bad) => return Some(Err(divergent(bad, pool))),
+                // One term diverging at 0 proves the integral diverges only
+                // when it is the whole integrand: in a sum the terms'
+                // singularities can cancel (`∫₀^∞ (e^{−x} − e^{−2x})/x dx =
+                // log 2`).  Then this route declines.
+                Err(bad) if single => return Some(Err(divergent(bad, pool))),
+                Err(_) => return None,
             }
         }
         let at = |b: ExprId| simp(pool.mul(vec![t.rate, pool.pow(b, kk)]), pool);

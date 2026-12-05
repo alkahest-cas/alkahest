@@ -6278,7 +6278,17 @@ fn eval_bound(
         }
         let lim = lim.map(|l| super::prenorm::resolve_zero_powers(l, pool));
         return match lim {
-            Ok(l) if !mentions_var(l, var, pool) && !expr_is_non_finite(l, pool) => Ok(l),
+            // The checks the substituted value gets below apply to a limit
+            // too: it must not still mention `var` (the `RootSum` no-op
+            // substitution), must be finite, and must not sit on a pole of
+            // `tan`/`cot`/`sec`/`csc`.
+            Ok(l)
+                if !mentions_var(l, var, pool)
+                    && !expr_is_non_finite(l, pool)
+                    && !crate::calculus::trig_pole::contains_trig_pole(l, pool) =>
+            {
+                Ok(l)
+            }
             Ok(l) => Err(IntegrationError::NotImplemented(format!(
                 "the antiderivative {} is singular at the endpoint {} = {} (substitution gives \
                  {}) and its limit there, {}, is not a finite value; declining",
@@ -6605,6 +6615,15 @@ fn expr_is_non_finite(expr: ExprId, pool: &ExprPool) -> bool {
             expr_is_non_finite(base, pool) || expr_is_non_finite(exp, pool)
         }
         ExprData::Add(xs) | ExprData::Mul(xs) => xs.iter().any(|x| expr_is_non_finite(*x, pool)),
+        // `log(0)` is `−∞`: what `F(0)` of a `log` antiderivative substitutes to
+        // (`∫₀ᵗ dx/x` came back as `log(t) − log(0)`).
+        ExprData::Func { name, args }
+            if name == "log"
+                && args.len() == 1
+                && matches!(pool.get(args[0]), ExprData::Integer(z) if z.0 == 0) =>
+        {
+            true
+        }
         ExprData::Func { args, .. } => args.iter().any(|a| expr_is_non_finite(*a, pool)),
         // `RootSum` and `Piecewise` bind or branch over sub-expressions that
         // the arms above never reach. Not descending here let an `∞` hide
@@ -7538,6 +7557,49 @@ mod tests {
         }
         assert!(expr_is_non_finite(
             pool.pow(pool.integer(0_i32), pool.rational(-1, 2)),
+            &pool
+        ));
+    }
+
+    /// Only a proof about the whole integrand may claim divergence: in a sum,
+    /// one term diverging at an endpoint says nothing (the singularities can
+    /// cancel).  Each of these converges.
+    #[test]
+    fn a_divergent_term_of_a_convergent_sum_is_not_e_int_005() {
+        let pool = p();
+        let mut syms = HashMap::new();
+        let x = pool.symbol("x", Domain::Real);
+        syms.insert("x".to_string(), x);
+        let zero = pool.integer(0_i32);
+        let one = pool.integer(1_i32);
+        let inf = pool.pos_infinity();
+        for (src, hi) in [
+            ("(exp(-x) - exp(-2*x))/x", inf),
+            ("(exp(-x) - exp(-3*x))/x", inf),
+            ("(exp(-x) - exp(-x^2))/x", inf),
+            ("x^(-3/2)*(exp(-x) - exp(-2*x))", inf),
+            ("atan(x)/x + x^(-3/2)*sqrt(1-x) - x^(-3/2)", one),
+        ] {
+            let f = crate::parse::parse(src, &pool, &mut syms).expect("parses");
+            if let Err(e) = integrate_definite(f, x, zero, hi, &pool) {
+                assert!(!e.is_divergent(), "{src}: {e}");
+            }
+        }
+    }
+
+    /// `∫₀ᵗ dx/x` substituted `log(0)` into the difference and returned
+    /// `log(t) − log(0)`.  `log(0)` is a pole like `0^{−1}`.
+    #[test]
+    fn log_of_zero_at_an_endpoint_is_not_a_value() {
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        let t = pool.symbol("t", Domain::Real);
+        let f = pool.pow(x, pool.integer(-1_i32));
+        if let Ok(v) = integrate_definite(f, x, pool.integer(0_i32), t, &pool) {
+            panic!("∫₀ᵗ dx/x returned {}", pool.display(v.value));
+        }
+        assert!(expr_is_non_finite(
+            pool.func("log", vec![pool.integer(0_i32)]),
             &pool
         ));
     }
