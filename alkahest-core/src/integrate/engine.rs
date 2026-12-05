@@ -6249,6 +6249,47 @@ fn eval_bound(
             pool.display(e),
         )));
     }
+    // An antiderivative with a removable singularity at the endpoint —
+    // `σ·(4πσ)^{−1/2}·√(4πσ)`, which is `σ` — substitutes to a `0^{negative}`
+    // artifact (`0·0^{−1/2}`), which is not a value, and which the finiteness
+    // gates downstream do not see when the other bound is symbolic. The
+    // endpoint value is the limit from inside the interval (two-sided when the
+    // side is not known); a limit that is not established, or not finite, is a
+    // refusal.
+    if !expr_is_non_finite(f, pool) && expr_is_non_finite(simplify(substituted, pool).value, pool) {
+        let dir = match side {
+            Some(Side::Above) => crate::calculus::LimitDirection::Plus,
+            Some(Side::Below) => crate::calculus::LimitDirection::Minus,
+            None => crate::calculus::LimitDirection::Bidirectional,
+        };
+        let lim = crate::calculus::limit(f, var, bound, dir, pool);
+        // A trip inside `limit` is a trip, not a failed limit.
+        if let Some(stop) = crate::budget::tripped() {
+            return Err(stop.into());
+        }
+        let lim = lim.map(|l| super::prenorm::resolve_zero_powers(l, pool));
+        return match lim {
+            Ok(l) if !mentions_var(l, var, pool) && !expr_is_non_finite(l, pool) => Ok(l),
+            Ok(l) => Err(IntegrationError::NotImplemented(format!(
+                "the antiderivative {} is singular at the endpoint {} = {} (substitution gives \
+                 {}) and its limit there, {}, is not a finite value; declining",
+                pool.display(f),
+                pool.display(var),
+                pool.display(bound),
+                pool.display(substituted),
+                pool.display(l),
+            ))),
+            Err(e) => Err(IntegrationError::NotImplemented(format!(
+                "the antiderivative {} is singular at the endpoint {} = {} (substitution gives \
+                 {}), and its limit there could not be established ({e}); declining rather \
+                 than returning the substituted form",
+                pool.display(f),
+                pool.display(var),
+                pool.display(bound),
+                pool.display(substituted),
+            ))),
+        };
+    }
     // `kernel::subs` does not descend into a `RootSum` node: its `poly`/`body`
     // children are not visited, so substituting into a `RootSum` antiderivative
     // is a **silent no-op**. `F(b)` and `F(a)` then come back as the *same*
@@ -6456,20 +6497,26 @@ fn substitution_pole_points(
 /// True when `expr` is (or contains) `±∞` (the canonical [`ExprPool::pos_infinity`]
 /// symbol) or an unresolved `0^{negative integer}` pole artifact — i.e. is not a
 /// finite value, so it must not be used as an endpoint in the FTC subtraction.
+/// `0^e` with a literal negative exponent, integer or rational: a pole, not a
+/// value (`0^(−1/2)` as much as `0^(−1)`).
+fn is_zero_power_pole(base: ExprId, exp: ExprId, pool: &ExprPool) -> bool {
+    let zero_base = matches!(pool.get(base), ExprData::Integer(b) if b.0 == 0);
+    zero_base
+        && match pool.get(exp) {
+            ExprData::Integer(n) => n.0 < 0,
+            ExprData::Rational(r) => r.0 < 0,
+            _ => false,
+        }
+}
+
 fn expr_is_non_finite(expr: ExprId, pool: &ExprPool) -> bool {
     if expr == pool.pos_infinity() {
         return true;
     }
     match pool.get(expr) {
         ExprData::Pow { base, exp } => {
-            if let ExprData::Integer(n) = pool.get(exp) {
-                if n.0 < 0 {
-                    if let ExprData::Integer(b) = pool.get(base) {
-                        if b.0 == 0 {
-                            return true;
-                        }
-                    }
-                }
+            if is_zero_power_pole(base, exp, pool) {
+                return true;
             }
             expr_is_non_finite(base, pool) || expr_is_non_finite(exp, pool)
         }
@@ -7355,6 +7402,58 @@ mod tests {
             "{e}"
         );
         assert!(e.remediation().unwrap().contains("principal value"));
+    }
+
+    /// `∫₀ᵗ (4πσ)^{−1/2}·√(4πσ) dσ` (the source term of the heat kernel's
+    /// Duhamel integral): an antiderivative of the form `σ·(4πσ)^{−1/2}·√(4πσ)`
+    /// substitutes to `0·0^{−1/2}` at `σ = 0`.  That artifact must not be
+    /// returned as part of a value: the endpoint value is the limit, or the
+    /// definite integral is refused.
+    #[test]
+    fn a_removable_endpoint_singularity_is_a_limit_not_a_value() {
+        let pool = p();
+        // σ and t positive, as `pde::green` builds them.
+        let sg = pool.symbol("sg", Domain::Positive);
+        let t = pool.symbol("t", Domain::Positive);
+        let pi = pool.symbol("pi", Domain::Real);
+        let w = pool.mul(vec![pool.integer(4_i32), pi, sg]);
+        let f = pool.mul(vec![
+            pool.pow(w, pool.rational(-1, 2)),
+            pool.func("sqrt", vec![w]),
+        ]);
+        let anti = pool.mul(vec![sg, f]);
+        // `0^q`, `q < 0`, anywhere in the simplified expression (checked
+        // independently of the gate under test).
+        fn pole(e: ExprId, pool: &ExprPool) -> bool {
+            match pool.get(e) {
+                ExprData::Pow { base, exp } => {
+                    let neg = match pool.get(exp) {
+                        ExprData::Integer(n) => n.0 < 0,
+                        ExprData::Rational(r) => r.0 < 0,
+                        _ => false,
+                    };
+                    (neg && matches!(pool.get(base), ExprData::Integer(b) if b.0 == 0))
+                        || pole(base, pool)
+                }
+                ExprData::Add(xs) | ExprData::Mul(xs) | ExprData::Func { args: xs, .. } => {
+                    xs.iter().any(|&x| pole(x, pool))
+                }
+                _ => false,
+            }
+        }
+        // A value or a refusal, never the substituted pole artifact.
+        if let Ok(at_zero) = eval_bound(anti, sg, pool.integer(0_i32), None, &pool) {
+            let at_zero = simplify(at_zero, &pool).value;
+            assert!(!pole(at_zero, &pool), "{}", pool.display(at_zero));
+        }
+        if let Ok(v) = integrate_definite(f, sg, pool.integer(0_i32), t, &pool) {
+            let v = simplify(v.value, &pool).value;
+            assert!(!pole(v, &pool), "{}", pool.display(v));
+        }
+        assert!(expr_is_non_finite(
+            pool.pow(pool.integer(0_i32), pool.rational(-1, 2)),
+            &pool
+        ));
     }
 
     /// The route order is semantic (verification strength, ownership, cost of
