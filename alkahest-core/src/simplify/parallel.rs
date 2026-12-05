@@ -271,9 +271,12 @@ fn par_children(
     rules: &Rules,
     memo: &Memo,
 ) -> (Vec<ExprId>, DerivationLog) {
+    // Rayon workers are other threads: carry the budget frame and the ambient
+    // assumptions onto them.
+    let ctx = crate::thread_context::ThreadContext::capture();
     let results: Vec<DerivedExpr<ExprId>> = args
         .par_iter()
-        .map(|&a| simplify_node_par(a, pool, rules, memo))
+        .map(|&a| ctx.run(|| simplify_node_par(a, pool, rules, memo)))
         .collect();
     let new_args: Vec<ExprId> = results.iter().map(|r| r.value).collect();
     let mut log = DerivationLog::new();

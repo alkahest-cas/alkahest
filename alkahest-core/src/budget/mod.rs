@@ -150,6 +150,8 @@ impl Budget {
 }
 
 struct Frame {
+    /// Identifies the frame to the [`BudgetGuard`] that pushed it.
+    id: u64,
     start: Instant,
     wall: Option<Duration>,
     max_steps: Option<u64>,
@@ -178,15 +180,36 @@ thread_local! {
 /// Not [`Send`]: the stack it pops from is thread-local, so a guard created
 /// on one thread must not be dropped from another.
 pub struct BudgetGuard {
+    /// The frame this guard pushed, which is the one it pops.
+    id: u64,
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl Drop for BudgetGuard {
     fn drop(&mut self) {
         STACK.with(|s| {
-            s.borrow_mut().pop();
+            let mut stack = s.borrow_mut();
+            // Guards are normally dropped innermost-first, so this is the top
+            // frame. A guard moved into a struct or dropped out of order still
+            // removes *its own* frame: popping the top would end some other
+            // block's budget early and leave this one in force after its scope.
+            if let Some(i) = stack.iter().rposition(|f| f.id == self.id) {
+                stack.remove(i);
+            }
         });
     }
+}
+
+/// Source of [`Frame::id`]s; per thread, like the stack.
+fn next_frame_id() -> u64 {
+    thread_local! {
+        static NEXT: Cell<u64> = const { Cell::new(0) };
+    }
+    NEXT.with(|n| {
+        let id = n.get();
+        n.set(id + 1);
+        id
+    })
 }
 
 /// Push `budget` onto the current thread's active-budget stack.
@@ -217,7 +240,9 @@ pub fn enter_with_memory(budget: Budget, max_bytes: Option<u64>) -> BudgetGuard 
     if max_bytes.is_some() {
         memory::install();
     }
+    let id = next_frame_id();
     let frame = Frame {
+        id,
         start: Instant::now(),
         wall: budget.wall,
         max_steps: budget.max_steps,
@@ -228,6 +253,7 @@ pub fn enter_with_memory(budget: Budget, max_bytes: Option<u64>) -> BudgetGuard 
     };
     STACK.with(|s| s.borrow_mut().push(frame));
     BudgetGuard {
+        id,
         _not_send: std::marker::PhantomData,
     }
 }
@@ -258,6 +284,169 @@ pub fn remaining() -> Option<(Budget, Option<u64>)> {
             frame.max_bytes,
         ))
     })
+}
+
+/// The budget state of one thread, captured so that work moved to another
+/// thread runs under it: the innermost frame (same deadline, same step
+/// counter, same memory baseline) and whether interrupt points are armed.
+///
+/// [`remaining`] answers the same question for a caller outside the crate, but
+/// loses two things a worker needs: the steps the worker spends are not
+/// charged back, and a trip it records under an armed block never reaches the
+/// thread that armed. A `Handoff` keeps both: [`Handoff::enter`] on the worker
+/// returns a guard that, when dropped, adds the worker's steps and any trip to
+/// the handoff, and dropping the `Handoff` itself (on the capturing thread,
+/// after the workers are joined) charges them to the frame it was captured
+/// from.
+///
+/// One `Handoff` may be entered by many workers at once (a rayon `map`); each
+/// starts from the step count at capture, so a step limit bounds every worker
+/// but not their sum until they are charged back.
+pub(crate) struct Handoff {
+    /// The capturing thread, when there is a frame to charge: frame ids are
+    /// per thread, so only it may be charged.
+    thread: Option<std::thread::ThreadId>,
+    frame: Option<FrameSnapshot>,
+    armed: bool,
+    spent: std::sync::atomic::AtomicU64,
+    trip: std::sync::Mutex<Option<BudgetTrip>>,
+}
+
+#[derive(Clone, Copy)]
+struct FrameSnapshot {
+    /// The frame captured from, to charge back to.
+    id: u64,
+    start: Instant,
+    wall: Option<Duration>,
+    max_steps: Option<u64>,
+    steps: u64,
+    seed: Option<u64>,
+    max_bytes: Option<u64>,
+    bytes_at_entry: u64,
+}
+
+/// What [`Handoff::enter`] put in place on a worker; undoes it on drop.
+pub(crate) struct HandoffGuard<'a> {
+    handoff: &'a Handoff,
+    budget: Option<BudgetGuard>,
+    interrupts: Option<InterruptGuard>,
+}
+
+impl Handoff {
+    /// The current thread's budget state.
+    pub(crate) fn capture() -> Self {
+        let frame = STACK.with(|s| {
+            s.borrow().last().map(|f| FrameSnapshot {
+                id: f.id,
+                start: f.start,
+                wall: f.wall,
+                max_steps: f.max_steps,
+                steps: f.steps.get(),
+                seed: f.seed,
+                max_bytes: f.max_bytes,
+                bytes_at_entry: f.bytes_at_entry,
+            })
+        });
+        Handoff {
+            // Only looked up when there is something to charge back: the
+            // common capture (no budget active) is two thread-local reads.
+            thread: frame.map(|_| std::thread::current().id()),
+            frame,
+            armed: is_armed(),
+            spent: std::sync::atomic::AtomicU64::new(0),
+            trip: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Put the captured state in place on the current thread (normally a
+    /// worker) until the returned guard is dropped.
+    pub(crate) fn enter(&self) -> HandoffGuard<'_> {
+        let budget = self.frame.map(|f| {
+            let id = next_frame_id();
+            STACK.with(|s| {
+                s.borrow_mut().push(Frame {
+                    id,
+                    start: f.start,
+                    wall: f.wall,
+                    max_steps: f.max_steps,
+                    steps: Cell::new(f.steps),
+                    seed: f.seed,
+                    max_bytes: f.max_bytes,
+                    bytes_at_entry: f.bytes_at_entry,
+                })
+            });
+            BudgetGuard {
+                id,
+                _not_send: std::marker::PhantomData,
+            }
+        });
+        let interrupts = self.armed.then(arm);
+        HandoffGuard {
+            handoff: self,
+            budget,
+            interrupts,
+        }
+    }
+}
+
+impl Drop for HandoffGuard<'_> {
+    fn drop(&mut self) {
+        if let (Some(guard), Some(f)) = (&self.budget, self.handoff.frame) {
+            let taken = STACK.with(|s| {
+                s.borrow()
+                    .iter()
+                    .rfind(|fr| fr.id == guard.id)
+                    .map_or(0, |fr| fr.steps.get().saturating_sub(f.steps))
+            });
+            self.handoff
+                .spent
+                .fetch_add(taken, std::sync::atomic::Ordering::Relaxed);
+        }
+        if self.interrupts.is_some() {
+            if let Some(trip) = LAST_TRIP.with(|c| c.get()) {
+                if let Ok(mut slot) = self.handoff.trip.lock() {
+                    slot.get_or_insert(trip);
+                }
+            }
+        }
+        // Interrupts first, then the frame: the reverse of `enter`.
+        self.interrupts.take();
+        self.budget.take();
+    }
+}
+
+impl Drop for Handoff {
+    /// Charge what the workers spent to the frame this was captured from, and
+    /// hand their trip to the armed block that is waiting for it.
+    fn drop(&mut self) {
+        if self.frame.is_none() && !self.armed {
+            return;
+        }
+        if self
+            .thread
+            .is_some_and(|t| t != std::thread::current().id())
+        {
+            return;
+        }
+        let spent = *self.spent.get_mut();
+        if let Some(f) = self.frame {
+            if spent > 0 {
+                STACK.with(|s| {
+                    if let Some(fr) = s.borrow().iter().rfind(|fr| fr.id == f.id) {
+                        fr.steps.set(fr.steps.get().saturating_add(spent));
+                    }
+                });
+            }
+        }
+        if self.armed && is_armed() {
+            let trip = self.trip.get_mut().ok().and_then(|t| t.take());
+            if let Some(trip) = trip {
+                if LAST_TRIP.with(|c| c.get()).is_none() {
+                    record_trip(trip);
+                }
+            }
+        }
+    }
 }
 
 /// Returns `true` if a [`Budget`] is currently active on this thread.
@@ -1075,6 +1264,20 @@ impl AlkahestError for BudgetTrip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A guard pops the frame it pushed. Popping the top instead ended the
+    /// inner block's budget when the *outer* guard was dropped first, and left
+    /// the outer budget in force after its own scope had ended.
+    #[test]
+    fn a_guard_dropped_out_of_order_removes_its_own_frame() {
+        let outer = enter(Budget::new().with_seed(1));
+        let inner = enter(Budget::new().with_seed(2));
+        drop(outer);
+        assert_eq!(seed(), Some(2), "the inner block lost its budget");
+        drop(inner);
+        assert!(!is_active(), "a frame outlived its guard");
+    }
+
     use std::sync::{Mutex, MutexGuard};
 
     /// The growth term tightens the guard only for growth observed across one
