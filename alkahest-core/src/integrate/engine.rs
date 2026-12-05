@@ -1,4 +1,5 @@
 use super::ctx::{IntegrateCtx, IntegrateOptions, Role, RootSumUse};
+use super::route::RouteOutcome;
 use crate::calculus::trig_pole::Side;
 /// Symbolic integration — rule-based Risch subset.
 ///
@@ -1600,11 +1601,10 @@ fn try_weierstrass_rational_trig(
     // Integrate the rational function in t through the full elementary pipeline.
     // `g` is rational in `t` with no trig of `t`, so this path cannot re-fire and
     // recursion is bounded.
-    // This route ends at the `verify_antiderivative` gate below, which can never
-    // accept a `RootSum` (`simplify` makes it an opaque atom and `eval_interp`
-    // cannot evaluate one).  Tell the rational integrator so, and it declines
-    // before paying for the Lazard–Rioboo–Trager number-field GCD instead of
-    // after — same answer, without the dominant cost of this route.
+    // A `RootSum` here would have to survive the back-substitution and the
+    // gate below, and building one costs the Lazard–Rioboo–Trager number-field
+    // GCD that dominates this route; `RootSumUse::Discard` declines before
+    // paying it (a cost decision, see `RootSumUse`).
     let inner = match ctx.with_root_sum(RootSumUse::Discard, |ctx| integrate_sub(ctx, g, t, pool)) {
         Ok(inner) => inner,
         // Not this route declining — the caller wants out.
@@ -3211,20 +3211,44 @@ pub(crate) fn integrate_raw(
 ///
 /// # Routing
 ///
-/// Integrands are dispatched in this order:
+/// Each frame tries the routes of the crate-private `ROUTES` table in this
+/// order (the list is checked against the table by a test; the order is
+/// semantic, see the table's docs).  An answer, a `NonElementary` proof or a
+/// budget trip ends the frame; a decline falls through, except from a route
+/// that owns the integrand (marked *owner*).  Routes marked *caller* run only
+/// on the caller's integrand, not on the sub-problems the other routes
+/// integrate recursively.  If every route declines, the error is the first
+/// engine diagnostic recorded (algebraic / Risch tower / rule engine).
 ///
-/// 1. **Algebraic** (contains `sqrt` or fractional powers) → `algebraic` engine.
-/// 2. **Transcendental Risch** (contains `exp(g)` with `deg(g) ≥ 2`, `poly·exp`,
-///    `log^n` for `n ≥ 2`, or `poly·log`) → `risch` engine.
-/// 3. **Rule-based** fallback for simpler cases already in the table.
+/// 1. `exp_log_normal` — integrate the `exp(c·log u) = u^c`, `log(exp u) = u`
+///    normal form instead.
+/// 2. `piecewise` (*owner*) — `Piecewise`/`abs`/`min`/`max`: split and glue.
+/// 3. `undefined_function` (*owner*) — undefined functions: exact derivatives.
+/// 4. `elliptic_legendre` — `∫ (A + B·sin²u)^{∓1/2}` as `EllipticF`/`EllipticE`.
+/// 5. `cot_reflection` — `R(cot u)` under a radical, reflected to `tan`.
+/// 6. `algebraic` — Trager/Risch algebraic engine (no exp/log generator).
+/// 7. `risch_tower` — transcendental Risch over exp/log towers.
+/// 8. `algebraic_after_tower` — the algebraic engine on a mixed integrand the
+///    tower declined (answers only).
+/// 9. `log_derivative` — `∫ (h'/h)·log(h)^n`.
+/// 10. `special_nonelementary` — Ei/Si/Ci/Shi/Chi/li shapes: emit or certify.
+/// 11. `rule_engine` — rule table, Rothstein–Trager, u-substitution.
+/// 12. `risch_norman` — parallel Risch.
+/// 13. `special_functions` — table of named special-function antiderivatives.
+/// 14. `exp_rational` — rational function of one exponential.
+/// 15. `by_parts` — general integration by parts.
+/// 16. `rationalize_cofactor` — rationalise a radical cofactor, then termwise.
+/// 17. `hyperbolic_as_exp` — hyperbolic functions rewritten into exponentials.
+/// 18. `trig_single_angle` — commensurable angles reduced to one.
+/// 19. `prenormalise` (*caller*) — expand/merge, termwise closed forms.
+/// 20. `radical_pair` (*caller*) — `s = √(αx+β₁) + √(αx+β₂)`.
+/// 21. `sine_substitution` (*caller*) — `s = sin θ` for radicals of `sin θ`.
+/// 22. `special_composite` — special functions of a composite argument.
 ///
-/// Steps 1 and 2 are *soft*: an [`IntegrationError::NotImplemented`] from a
-/// sub-engine is a decline and falls through to the next stage, so an integrand
-/// carrying an exp/log/radical generator still reaches `try_log_derivative`, the
-/// rule engine, Rothstein–Trager and the derivative-divides u-substitution.  A
-/// budget trip and an [`IntegrationError::NonElementary`] verdict both
-/// short-circuit; if nothing downstream succeeds, the sub-engine's original
-/// diagnostic is the error the caller sees.
+/// Every answer a route returns has been checked against the integrand: by
+/// the route's own gate (`verify_antiderivative_status` or an exact
+/// derivative), or — for the rule table, whose rules are differentiation
+/// identities — by construction.
 ///
 /// # Supported operations (rule-based)
 ///
@@ -3457,392 +3481,599 @@ impl Drop for MemoScope {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Dispatch: the route table
+// ---------------------------------------------------------------------------
+
+/// When a route is tried, and what its decline means.
+#[derive(Clone, Copy)]
+pub(crate) enum Scope {
+    /// In every frame; a decline falls through to the next route.
+    Any,
+    /// Only in a frame that integrates the caller's integrand (or an exact
+    /// rewrite of it): these passes start several full integrations of their
+    /// own, so they run once per caller rather than once per sub-integral, and
+    /// a residual they close can steer by-parts off the split that gives the
+    /// principal-branch answer (`∫dx/(√x·√(1+x))`).
+    CallerOnly,
+    /// Only when the predicate holds, and then the route's verdict is final:
+    /// the integrand is outside every other route's input language.
+    Owner(fn(ExprId, ExprId, &ExprPool) -> bool),
+}
+
+/// One route of [`integrate_dispatch`].
+pub(crate) struct Route {
+    /// Stable name: the order of [`ROUTES`] is pinned by these, and
+    /// `integrate`'s docs list them.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) name: &'static str,
+    pub(crate) scope: Scope,
+    pub(crate) run: fn(&mut IntegrateCtx, &mut Dispatch<'_>) -> RouteOutcome<DerivedExpr<ExprId>>,
+}
+
+/// The integrand of one [`integrate_dispatch`] frame and what the routes have
+/// learned about it so far.
+pub(crate) struct Dispatch<'p> {
+    expr: ExprId,
+    var: ExprId,
+    pool: &'p ExprPool,
+    /// `(has_algebraic, has_transcendental, algebraic_applies)`, computed by
+    /// the first route that needs them (see [`Dispatch::facts`]).
+    facts: Option<(bool, bool, bool)>,
+    /// Scope of the tower Risch-DE work bound (audit C5), opened with the
+    /// facts and held for the rest of the frame.
+    _rde_work: Option<super::risch::tower_field::RdeWorkFrame>,
+    /// The first decline worth reporting if every route declines: the Risch /
+    /// algebraic engines' own diagnostic ("coefficient … is not a polynomial
+    /// …") says far more than the rule engine's generic one.
+    declined: Option<String>,
+}
+
+impl Dispatch<'_> {
+    fn facts(&mut self) -> (bool, bool, bool) {
+        if let Some(f) = self.facts {
+            return f;
+        }
+        let (expr, var, pool) = (self.expr, self.var, self.pool);
+        self._rde_work = Some(super::risch::tower_field::RdeWorkFrame::enter());
+        let has_algebraic = super::algebraic::contains_algebraic_subterm(expr, pool)
+            || super::algebraic::contains_algebraic_func_of_var(expr, var, pool);
+        let has_transcendental = super::risch::contains_risch_form(expr, var, pool);
+        // An inverse-trig factor (atan/asin/…·√…) is outside the pure-algebraic
+        // engine's scope — it rejects such `B(x)·√(quadratic)` integrands — so
+        // those fall through to the rule engine and u-substitution.
+        let algebraic_applies = has_algebraic && !contains_inverse_trig(expr, pool);
+        let f = (has_algebraic, has_transcendental, algebraic_applies);
+        self.facts = Some(f);
+        f
+    }
+
+    fn record(&mut self, msg: String) {
+        if self.declined.is_none() {
+            self.declined = Some(msg);
+        }
+    }
+
+    fn derived(&self, rule: &'static str, value: ExprId) -> DerivedExpr<ExprId> {
+        let mut log = DerivationLog::new();
+        log.push(RewriteStep::simple(rule, self.expr, value));
+        DerivedExpr::with_log(value, log)
+    }
+
+    /// `value` simplified, logged under `rule`.
+    fn simplified(&self, rule: &'static str, value: ExprId) -> DerivedExpr<ExprId> {
+        let s = simplify(value, self.pool);
+        let mut log = DerivationLog::new();
+        log.push(RewriteStep::simple(rule, self.expr, s.value));
+        DerivedExpr::with_log(s.value, log.merge(s.log))
+    }
+}
+
+/// The routes of one integrator frame, **in order**.  The order is semantic
+/// (pinned by `route_order_is_pinned`):
+///
+/// * Exact rewrites and the routes that own an input language come first.
+/// * Then the decision procedures, ordered by **verification strength**, not
+///   cost: rules / Rothstein–Trager / the Risch tower prove their answers;
+///   Risch–Norman verifies exactly; special-function emission is gate-verified;
+///   integration by parts may verify only numerically.  A route that can only
+///   sample must not pre-empt one that proves (`∫` would return the weaker
+///   answer), and Risch–Norman in front would add milliseconds to every
+///   integral for no coverage.  Everything after `rule_engine` runs only on
+///   the decline path.
+/// * The heuristic rewrites last, so every integral the routes above solve
+///   keeps its answer and its cost.
+///
+/// A route's `Solved`, `Impossible` and `Stopped` end the frame; a `Declined`
+/// falls through (unless the route owns the integrand).  A `NonElementary`
+/// verdict is never overturned by a later route: the routes that can prove one
+/// first offer the integrand to the special-function emitter
+/// ([`emit_or_keep`]), which answers the strictly weaker question "can it be
+/// named".
+pub(crate) const ROUTES: &[Route] = &[
+    Route {
+        name: "exp_log_normal",
+        scope: Scope::Any,
+        run: route_exp_log_normal,
+    },
+    Route {
+        name: "piecewise",
+        scope: Scope::Owner(super::piecewise::owns),
+        run: route_piecewise,
+    },
+    Route {
+        name: "undefined_function",
+        scope: Scope::Owner(super::derivative::owns),
+        run: route_undefined_function,
+    },
+    Route {
+        name: "elliptic_legendre",
+        scope: Scope::Any,
+        run: route_elliptic_legendre,
+    },
+    Route {
+        name: "cot_reflection",
+        scope: Scope::Any,
+        run: route_cot_reflection,
+    },
+    Route {
+        name: "algebraic",
+        scope: Scope::Any,
+        run: route_algebraic,
+    },
+    Route {
+        name: "risch_tower",
+        scope: Scope::Any,
+        run: route_risch_tower,
+    },
+    Route {
+        name: "algebraic_after_tower",
+        scope: Scope::Any,
+        run: route_algebraic_after_tower,
+    },
+    Route {
+        name: "log_derivative",
+        scope: Scope::Any,
+        run: route_log_derivative,
+    },
+    Route {
+        name: "special_nonelementary",
+        scope: Scope::Any,
+        run: route_special_nonelementary,
+    },
+    Route {
+        name: "rule_engine",
+        scope: Scope::Any,
+        run: route_rule_engine,
+    },
+    Route {
+        name: "risch_norman",
+        scope: Scope::Any,
+        run: route_risch_norman,
+    },
+    Route {
+        name: "special_functions",
+        scope: Scope::Any,
+        run: route_special_functions,
+    },
+    Route {
+        name: "exp_rational",
+        scope: Scope::Any,
+        run: route_exp_rational,
+    },
+    Route {
+        name: "by_parts",
+        scope: Scope::Any,
+        run: route_by_parts,
+    },
+    Route {
+        name: "rationalize_cofactor",
+        scope: Scope::Any,
+        run: route_rationalize_cofactor,
+    },
+    Route {
+        name: "hyperbolic_as_exp",
+        scope: Scope::Any,
+        run: route_hyperbolic_as_exp,
+    },
+    Route {
+        name: "trig_single_angle",
+        scope: Scope::Any,
+        run: route_trig_single_angle,
+    },
+    Route {
+        name: "prenormalise",
+        scope: Scope::CallerOnly,
+        run: route_prenormalise,
+    },
+    Route {
+        name: "radical_pair",
+        scope: Scope::CallerOnly,
+        run: route_radical_pair,
+    },
+    Route {
+        name: "sine_substitution",
+        scope: Scope::CallerOnly,
+        run: route_sine_substitution,
+    },
+    Route {
+        name: "special_composite",
+        scope: Scope::Any,
+        run: route_special_composite,
+    },
+];
+
+/// One frame of the integrator: try [`ROUTES`] in order.
 fn integrate_dispatch(
     ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
 ) -> Result<DerivedExpr<ExprId>, IntegrationError> {
-    // Cooperative budget checkpoint (P1 search plumbing item 4): the single
-    // entry point every public integration route passes through, so a fan-out
-    // loop over many candidates can bound wall-clock/step cost or request
-    // cancellation without waiting for an OS-level kill. No-op unless the
-    // caller entered a `budget::Budget` — see `crate::budget`.
+    let mut d = Dispatch {
+        expr,
+        var,
+        pool,
+        facts: None,
+        _rde_work: None,
+        declined: None,
+    };
+    for route in ROUTES {
+        let owner = match route.scope {
+            Scope::Any => false,
+            Scope::CallerOnly if !ctx.is_caller_like() => continue,
+            Scope::CallerOnly => false,
+            Scope::Owner(owns) if !owns(expr, var, pool) => continue,
+            Scope::Owner(_) => true,
+        };
+        // Cooperative checkpoint ahead of every route, so a fan-out loop over
+        // many candidates can bound wall-clock / step cost or request
+        // cancellation between routes (see `crate::budget`).
+        crate::budget::check()?;
+        match (route.run)(ctx, &mut d) {
+            RouteOutcome::Declined(msg) if owner => {
+                return Err(IntegrationError::NotImplemented(msg))
+            }
+            RouteOutcome::Declined(_) => {}
+            done => return done.into_result(),
+        }
+    }
+    // A trip inside a route that could only decline must not leave as
+    // `E-INT-001` — "no method here found an antiderivative" is a
+    // mathematical statement the budget did not license.
     crate::budget::check()?;
+    Err(IntegrationError::NotImplemented(d.declined.unwrap_or_else(
+        || "no integration route applies".to_string(),
+    )))
+}
 
-    // `exp(c·log u) = u^c` and `log(exp u) = u` are algebraic dependencies the
-    // Risch tower must not see as fresh transcendental monomials — that is how
-    // `∫ dy/exp(log y)` was certified non-elementary (its answer is `log y`).
-    // Rewrite them first (exact identities; see `exp_log_normal`) and integrate
-    // the normal form, gated against the caller's integrand.
+/// `exp(c·log u) = u^c` and `log(exp u) = u` are algebraic dependencies the
+/// Risch tower must not see as fresh transcendental monomials — that is how
+/// `∫ dy/exp(log y)` was certified non-elementary (its answer is `log y`).
+/// Rewrite them first (exact identities; see `exp_log_normal`) and integrate
+/// the normal form, gated against the caller's integrand.  The rewrite is an
+/// identity, so a certificate for the normal form is a certificate for `expr`.
+fn route_exp_log_normal(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    let (expr, var, pool) = (d.expr, d.var, d.pool);
     let normal = super::exp_log_normal::normalize_exp_log(expr, pool);
-    if normal != expr {
-        match integrate_in(ctx, Role::Rewrite, normal, var, pool) {
-            Ok(r) => {
-                if verify_antiderivative(r.value, expr, var, pool) {
-                    let mut log = DerivationLog::new();
-                    log.push(RewriteStep::simple("exp_log_normalisation", expr, normal));
-                    return Ok(DerivedExpr::with_log(r.value, log.merge(r.log)));
-                }
-            }
-            // The rewrite is an identity, so a certificate for the normal form
-            // is a certificate for `expr`.
-            Err(e @ IntegrationError::NonElementary(_)) => return Err(e),
-            Err(e) if e.is_budget() => return Err(e),
-            Err(_) => {}
+    if normal == expr {
+        return RouteOutcome::Declined("already in exp/log normal form".into());
+    }
+    match integrate_in(ctx, Role::Rewrite, normal, var, pool).into() {
+        RouteOutcome::Solved(r) if verify_antiderivative(r.value, expr, var, pool) => {
+            let mut log = DerivationLog::new();
+            log.push(RewriteStep::simple("exp_log_normalisation", expr, normal));
+            RouteOutcome::Solved(DerivedExpr::with_log(r.value, log.merge(r.log)))
         }
-    }
-
-    // `Piecewise` / `abs` / `min` / `max` integrands: split at the roots of the
-    // conditions, integrate each smooth piece, glue continuously.
-    if let Some(r) = super::piecewise::try_integrate(ctx, expr, var, pool) {
-        return r;
-    }
-
-    // Undefined functions and their `Derivative` nodes: only exact
-    // derivatives (chain-rule reversal, polynomial-by-parts) integrate.
-    if let Some(r) = super::derivative::try_integrate(ctx, expr, var, pool) {
-        return r;
-    }
-
-    // Exact Legendre forms `∫ (A + B·sin²u)^{∓1/2} dx = A^{∓1/2}·F/E(u | −B/A)/u′`
-    // (and the `cos²`, `cos u`, `sin u` variants). Ahead of the algebraic
-    // engine, whose `t = tan x` generator substitution reaches the same
-    // integrands only through an `f64` elliptic reduction — lifted to
-    // `…/2⁵²` rationals and evaluated through `tan(π/2)` at the quarter
-    // period. These forms are definitions, verified by the exact derivative
-    // rule of `EllipticF`/`EllipticE`.
-    if let Some(f) = super::elliptic_trig::try_elliptic_trig(expr, var, pool) {
-        let mut log = DerivationLog::new();
-        log.push(RewriteStep::simple("elliptic_legendre_form", expr, f));
-        return Ok(DerivedExpr::with_log(f, log));
-    }
-
-    // `∫ R(cot u)` through a radical: reflect to `tan` before the algebraic
-    // engine sees `(tan(u)^{-1})^{p/q}` and loses its branch.
-    if let Some(r) = try_cot_reflection(ctx, expr, var, pool)? {
-        return Ok(r);
-    }
-
-    // ── Dispatch order ──────────────────────────────────────────────────────
-    //
-    // Ordered by **verification strength**, not by cost, and the two do not
-    // agree here.  Alkahest's gate is graded (`Proven` / `EnclosureVerified` /
-    // `SampledOnly`), so unlike most systems it can see how strongly each route
-    // establishes its answer — and a tier that can only sample must not be able
-    // to pre-empt a tier that can prove.  That is `planning/risch.md`'s "a
-    // deeper tier can produce a *better* answer" hazard, and it is live here:
-    //
-    //   route                                   evidence        measured
-    //   rules / Rothstein–Trager / tower        `Proven`        0.18 ms median
-    //   Risch–Norman                            exact, 58/58    3.7× the tower
-    //   special-function emission               gate-verified   table match
-    //   by-parts                                `SampledOnly`   ~5 ms on decline
-    //
-    // so: tower → Risch–Norman → special functions → by-parts, all four behind
-    // the elementary pipeline.  Note this **inverts** the classic
-    // "heuristics first" ordering; the reason is soundness for by-parts and
-    // measured cost for Risch–Norman, which in front would add milliseconds to
-    // every integral for zero coverage gain on the cases both routes solve.
-    //
-    // Everything after `integrate_inner` runs only on the decline path, so the
-    // added latency is paid exclusively by integrands that were going to fail.
-
-    // V1-2: Route algebraic integrands to the Trager/Risch algebraic engine.
-    // For *mixed* algebraic+transcendental (e.g. exp(x)/sqrt(x²+1)) the Risch
-    // engine handles the transcendental level and delegates base-field integrals
-    // back to the algebraic engine, so the algebraic engine runs *first* only
-    // when there are no transcendental (exp/log) generators — and, since #319's
-    // sibling fix below, *again* when the Risch tower declines.
-    // Bounds the tower Risch-DE ansatz across the whole call (audit C5).
-    let _rde_work = super::risch::tower_field::RdeWorkFrame::enter();
-    let has_algebraic = super::algebraic::contains_algebraic_subterm(expr, pool)
-        || super::algebraic::contains_algebraic_func_of_var(expr, var, pool);
-    let has_transcendental = super::risch::contains_risch_form(expr, var, pool);
-    // An inverse-trig factor (atan/asin/…·√…) is outside the pure-algebraic
-    // engine's scope — it rejects such `B(x)·√(quadratic)` integrands.  Skip the
-    // algebraic route in that case so the integrand falls through to the rule
-    // engine and the derivative-divides u-substitution (which resolves the
-    // `f(x)·f'(x)` sub-integrals produced by the inverse-trig IBP reduction).
-    //
-    // A `NotImplemented` from a sub-engine is a *decline*, not a verdict: the
-    // structural pre-checks above only say "this integrand has an algebraic /
-    // transcendental generator", not "only that engine could ever solve it".
-    // Returning the decline straight to the caller used to make the whole
-    // downstream pipeline (`try_log_derivative`, the rule engine, Rothstein–
-    // Trager, derivative-divides u-substitution) unreachable for *every*
-    // integrand carrying an exp/log/radical generator — so `∫ 1/(x·log x) dx`
-    // failed while the algebraically identical `∫ x⁻¹·log(x)⁻¹ dx` succeeded.
-    // Instead we remember the sub-engine's diagnostic and fall through; if
-    // nothing downstream succeeds, that original message is what the caller
-    // sees (see `declined` at the tail of this function), so a specific Risch
-    // diagnostic is never degraded into a generic one.
-    //
-    // This cannot produce a wrong answer: every downstream path is soundness
-    // gated (`try_u_substitution` verifies `d/dx F = f`, `try_log_derivative`
-    // fires only on an exact `h'/h` match, Rothstein–Trager is exact).
-    let mut declined: Option<IntegrationError> = None;
-    let algebraic_applies = has_algebraic && !contains_inverse_trig(expr, pool);
-
-    if algebraic_applies && !has_transcendental {
-        match super::algebraic::integrate_algebraic_in(ctx, expr, var, pool) {
-            Ok(result) => return Ok(result),
-            // A budget trip travels *as* a `NotImplemented` (see the carrier
-            // note on `IntegrationError`), so it must be split off ahead of the
-            // decline arm — otherwise "the caller asked to stop spending" turns
-            // into "keep spending" on the whole downstream pipeline.
-            Err(e) if e.is_budget() => return Err(e),
-            // `NonElementary` is a mathematical verdict, not a decline: no
-            // fallback can overturn it, and re-deriving it downstream would
-            // risk the weaker `NotImplemented` replacing a proof.
-            Err(e @ IntegrationError::NotImplemented(_)) => declined = Some(e),
-            Err(other) => return emit_or_keep(ctx, other, expr, var, pool),
+        RouteOutcome::Solved(_) => {
+            RouteOutcome::Declined("the normal form's antiderivative did not verify".into())
         }
+        other => other,
     }
+}
 
-    // V2+: Route transcendental Risch cases (exp polynomial, log powers, etc.)
-    // Also covers mixed algebraic+transcendental (has_algebraic && has_transcendental).
-    if has_transcendental {
-        match super::risch::integrate_risch_in(ctx, expr, var, pool) {
-            Ok(result) => return Ok(result),
-            Err(e) if e.is_budget() => return Err(e),
-            Err(e @ IntegrationError::NotImplemented(_)) => declined = Some(e),
-            Err(other) => return emit_or_keep(ctx, other, expr, var, pool),
+/// `Piecewise` / `abs` / `min` / `max` integrands: split at the roots of the
+/// conditions, integrate each smooth piece, glue continuously.
+fn route_piecewise(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    super::piecewise::integrate_piecewise(ctx, d.expr, d.var, d.pool).into()
+}
+
+/// Undefined functions and their `Derivative` nodes: only exact derivatives
+/// (chain-rule reversal, polynomial-by-parts) integrate.
+fn route_undefined_function(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    super::derivative::integrate_undefined(ctx, d.expr, d.var, d.pool).into()
+}
+
+/// Exact Legendre forms `∫ (A + B·sin²u)^{∓1/2} dx = A^{∓1/2}·F/E(u | −B/A)/u′`
+/// (and the `cos²`, `cos u`, `sin u` variants), ahead of the algebraic engine,
+/// whose `t = tan x` substitution reaches the same integrands only through an
+/// `f64` elliptic reduction.  These forms are definitions, verified by the
+/// exact derivative rule of `EllipticF`/`EllipticE`.
+fn route_elliptic_legendre(
+    _: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    let f = super::elliptic_trig::try_elliptic_trig(d.expr, d.var, d.pool);
+    RouteOutcome::from_option(
+        f.map(|f| d.derived("elliptic_legendre_form", f)),
+        "not a Legendre form",
+    )
+}
+
+/// `∫ R(cot u)` through a radical: reflect to `tan` before the algebraic
+/// engine sees `(tan(u)^{-1})^{p/q}` and loses its branch.
+fn route_cot_reflection(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    try_cot_reflection(ctx, d.expr, d.var, d.pool).into()
+}
+
+/// A Risch engine's verdict: answers and stops end the frame; a certificate is
+/// first offered to the special-function emitter; a decline is remembered as
+/// the diagnostic of last resort.
+fn engine_verdict(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+    r: Result<DerivedExpr<ExprId>, IntegrationError>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    match RouteOutcome::from(r) {
+        RouteOutcome::Declined(msg) => {
+            d.record(msg.clone());
+            RouteOutcome::Declined(msg)
         }
-
-        // The algebraic engine was skipped above because `contains_risch_form`
-        // is true — and that predicate is true for *any* integrand mentioning
-        // `exp` or `log`.  So the whole algebraic engine, including the
-        // generator-substitution route that reduces `∫eˣ·√(1+e⁴ˣ) dx` in one
-        // step (`exp′ = exp`), was unreachable for every such integrand: that
-        // integral and `∫eˣ/√(1+e⁴ˣ) dx` — the exact `exp` analogues of
-        // Charlwood #6 and #43 — died inside the tower with "coefficient
-        // √(1+exp(4x)) of exp(η)^1 is not a polynomial or rational function
-        // over a supported algebraic extension".  The pre-check was ordered as
-        // an *exclusion* where it should have been a *preference*, so the fix
-        // is to try the algebraic engine on the tower's decline rather than
-        // instead of it.
-        //
-        // Only `Ok` is accepted here.  The algebraic engine's `NonElementary`
-        // reasoning presumes a purely algebraic integrand, which is exactly
-        // what this branch does not have, so its certificates are deliberately
-        // discarded on this path: a routing change must not be able to create a
-        // new certificate.  Budget trips still short-circuit.
-        if algebraic_applies && declined.is_some() {
-            match super::algebraic::integrate_algebraic_in(ctx, expr, var, pool) {
-                Ok(result) => return Ok(result),
-                Err(e) if e.is_budget() => return Err(e),
-                Err(_) => {}
-            }
-        }
+        RouteOutcome::Impossible(msg) => emit_or_keep(
+            ctx,
+            IntegrationError::NonElementary(msg),
+            d.expr,
+            d.var,
+            d.pool,
+        )
+        .into(),
+        other => other,
     }
+}
 
-    // Logarithmic-derivative rule: ∫ (h'/h)·log(h)^n dx (single-generator log
-    // case, e.g. ∫ 1/(x·log x) dx = log(log x)).  This must precede the
-    // `known_nonelementary` li pre-check below, which would otherwise mis-certify
-    // ∫ 1/(x·log x) dx as the (non-elementary) logarithmic integral li — it is in
-    // fact elementary because 1/x = (log x)'.  The rule fires only when the
-    // coefficient equals h'/h exactly, so a match is always a correct, verifiable
-    // antiderivative; genuinely non-elementary forms (1/log x, 1/((x+1)·log x))
-    // do not match and fall through to the certification below.
-    if let Some(result) = try_log_derivative(expr, var, pool) {
-        let simplified = simplify(result, pool);
-        let mut rlog = DerivationLog::new();
-        rlog.push(RewriteStep::simple(
-            "log_derivative_rule",
-            expr,
-            simplified.value,
-        ));
-        let final_log = rlog.merge(simplified.log);
-        return Ok(DerivedExpr::with_log(simplified.value, final_log));
+/// Trager / Risch algebraic engine, for integrands with an algebraic generator
+/// and no transcendental (exp/log) one.  For *mixed* integrands the Risch tower
+/// handles the transcendental level and delegates base-field integrals back.
+fn route_algebraic(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    let (_, has_transcendental, algebraic_applies) = d.facts();
+    if !algebraic_applies || has_transcendental {
+        return RouteOutcome::Declined("not a purely algebraic integrand".into());
     }
+    let r = super::algebraic::integrate_algebraic_in(ctx, d.expr, d.var, d.pool);
+    engine_verdict(ctx, d, r)
+}
 
-    // Risch Gap 6: the classic special-function integrands (Ei/Si/Ci/Shi/Chi/li).
-    // `known_nonelementary` recognises these shapes in order to *refuse* them,
-    // which was always the wrong end of the recognition: `Ei`, `Si`, `Ci`,
-    // `Shi`, `Chi` and `li` have been complete primitives — derivative rule,
-    // `f64` kernel, ball kernel, Taylor rule — for as long as the refusal has
-    // been here, so a shape this recogniser can name is a shape the integrator
-    // can answer.  Offer the emitter the integrand first, and fall back to the
-    // certificate only when it declines.
-    //
-    // The certificate itself is untouched: same premise (Liouville), same
-    // wording, same strength.  See `super::special`'s module docs for why it
-    // was deliberately *not* re-read as the stronger "and not expressible over
-    // the registered basis either" claim — nothing here decides that, and
-    // `∫sin(x)/x² dx` (non-elementary, but `−sin(x)/x + Ci(x)`) is the standing
-    // counterexample that would make the stronger reading a false certificate.
-    if let Some(reason) = known_nonelementary(expr, var, pool) {
-        return emit_or_keep(
+/// Transcendental Risch: exp/log towers, including mixed algebraic-over-
+/// transcendental integrands.
+fn route_risch_tower(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    let (_, has_transcendental, _) = d.facts();
+    if !has_transcendental {
+        return RouteOutcome::Declined("no exp/log generator".into());
+    }
+    let r = super::risch::integrate_risch_in(ctx, d.expr, d.var, d.pool);
+    engine_verdict(ctx, d, r)
+}
+
+/// The algebraic engine again when the tower declined a mixed integrand: its
+/// generator substitution reduces `∫eˣ·√(1+e⁴ˣ) dx` in one step (`exp′ = exp`).
+/// Only an answer is accepted — the algebraic engine's `NonElementary`
+/// reasoning presumes a purely algebraic integrand, so a routing change must
+/// not be able to create a certificate here.
+fn route_algebraic_after_tower(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    let (_, has_transcendental, algebraic_applies) = d.facts();
+    if !(has_transcendental && algebraic_applies && d.declined.is_some()) {
+        return RouteOutcome::Declined("not a mixed integrand the tower declined".into());
+    }
+    match super::algebraic::integrate_algebraic_in(ctx, d.expr, d.var, d.pool).into() {
+        RouteOutcome::Impossible(msg) => RouteOutcome::Declined(msg),
+        other => other,
+    }
+}
+
+/// `∫ (h'/h)·log(h)^n dx` (single-generator log case, `∫ 1/(x·log x) dx =
+/// log(log x)`).  Ahead of the `li` recogniser, which would otherwise
+/// mis-certify `∫ 1/(x·log x) dx`; it fires only on an exact `h'/h` match.
+fn route_log_derivative(
+    _: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    match try_log_derivative(d.expr, d.var, d.pool) {
+        Some(f) => RouteOutcome::Solved(d.simplified("log_derivative_rule", f)),
+        None => RouteOutcome::Declined("not (h'/h)·log(h)^n".into()),
+    }
+}
+
+/// The classic special-function integrands (Ei/Si/Ci/Shi/Chi/li): offered to
+/// the emitter first, and certified non-elementary (Liouville) only when it
+/// declines.  The certificate does not claim "not expressible over the
+/// registered basis either": `∫sin(x)/x² dx` is non-elementary but
+/// `−sin(x)/x + Ci(x)`.
+fn route_special_nonelementary(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    match known_nonelementary(d.expr, d.var, d.pool) {
+        Some(reason) => emit_or_keep(
             ctx,
             IntegrationError::NonElementary(reason),
-            expr,
-            var,
-            pool,
-        );
+            d.expr,
+            d.var,
+            d.pool,
+        )
+        .into(),
+        None => RouteOutcome::Declined("not a classic special-function shape".into()),
     }
+}
 
-    match integrate_inner(ctx, expr, var, pool, 0) {
-        Ok(result) => Ok(result),
-        // Budget trips keep their own error untouched and short-circuit ahead
-        // of every tier below: "the caller asked to stop spending" must not
-        // turn into three more engines' worth of spending.  `NonElementary`
-        // likewise falls straight through — it is a verdict, and no heuristic
-        // below is allowed to be consulted about it.
-        Err(e) if e.is_budget() => Err(e),
-        Err(e @ IntegrationError::NotImplemented(_)) => {
-            // ── Tier 1: Risch–Norman (parallel Risch) ───────────────────────
-            //
-            // Behind the tower, on the decline path only.  Measured: 3.7× the
-            // tower's median on the 50 cases both solve (so a front position
-            // buys nothing), and 0.01 ms to reject an out-of-ring integrand
-            // structurally — cheaper than any dispatch guard could be, so none
-            // is built.  It verifies its answers *exactly* (58/58 through the
-            // exact gate), which is why it runs ahead of by-parts.
-            // `Solved`/`Declined` only: there is no path from it to
-            // `NonElementary`, pinned by its own tests.
-            crate::budget::check()?;
-            if let super::norman::ParallelRischOutcome::Solved { antiderivative, .. } =
-                super::norman::integrate_parallel_risch(expr, var, pool)
-            {
-                let s = simplify(antiderivative, pool);
-                let mut nlog = DerivationLog::new();
-                nlog.push(RewriteStep::simple("risch_norman", expr, s.value));
-                let final_log = nlog.merge(s.log);
-                return Ok(DerivedExpr::with_log(s.value, final_log));
-            }
-
-            // ── Tier 2: named special functions ─────────────────────────────
-            //
-            // `∫exp(−x²)`, `∫sin(x²)`, `∫log x/(1+x)` — shapes with no
-            // elementary antiderivative at all, so this cannot pre-empt an
-            // elementary answer, and every emission is gate-verified by
-            // differentiation exactly as the elliptic route already is.
-            crate::budget::check()?;
-            if let Some(result) = super::special::try_special_derived(expr, var, pool) {
-                return Ok(result);
-            }
-
-            // A rational function of one exponential (after rewriting
-            // hyperbolic functions and `bˣ`): decided by the rational
-            // integrator in `u = e^{g·x}`, before by-parts can reach a
-            // roundabout form of the same answer.
-            crate::budget::check()?;
-            if let Some(r) = super::exp_subst::try_exp_substitution(
-                ctx,
-                expr,
-                var,
-                pool,
-                super::exp_subst::ExpStage::Rational,
-            )? {
-                return Ok(r);
-            }
-
-            // ── Tier 3: general integration by parts ────────────────────────
-            //
-            // Last, and the reason is soundness rather than cost: its gate
-            // accepts a numeric agreement as well as an exact identity, and all
-            // three Charlwood problems it closes verify only numerically.
-            // Ahead of the engines above, a `SampledOnly` answer could displace
-            // a `Proven` one.
-            //
-            // Hooked here and not in `integrate_inner`: `try_u_substitution`
-            // re-enters that function once per substitution candidate, so a
-            // hook there would run by-parts several times per top-level call,
-            // and `integrate_inner` cannot see the `declined` diagnostic.
-            crate::budget::check()?;
-            let mut bp = DerivationLog::new();
-            if let Some(f) = super::by_parts::try_by_parts_in(ctx, expr, var, pool, &mut bp) {
-                let s = simplify(f, pool);
-                let final_log = bp.merge(s.log);
-                return Ok(DerivedExpr::with_log(s.value, final_log));
-            }
-
-            // ── Tier 3b: rationalise a radical denominator in the algebraic
-            // cofactor (`asin(x)/(1+√(1−x²))`), then integrate termwise.
-            // Re-verified against `expr`; not re-entrant.
-            crate::budget::check()?;
-            if let Some(r) = super::algebraic::try_rationalized_cofactor(ctx, expr, var, pool) {
-                return Ok(r);
-            }
-
-            // ── Tier 4: pre-normalisation + parametric closed forms ─────────
-            //
-            // Expand powers of sums, merge `exp(a)·exp(b)`, combine powers of
-            // a common base, then integrate termwise with closed forms that
-            // take symbolic parameters (`x^n·e^{αx}·sin(ωx)` tabular,
-            // `1/(ax²+bx+c)` with its discriminant's sign as a side
-            // condition). Last, so every integral the tiers above solve keeps
-            // its answer and its cost; the result is checked against the
-            // original integrand (and its complex branch) before it is
-            // returned. See `super::prenorm`.
-            //
-            // Outermost call only: the routes above integrate sub-problems
-            // through `integrate` (by-parts residuals, u-substitution), and a
-            // residual this tier closes can steer by-parts off the split that
-            // gives the principal-branch answer (`∫dx/(√x·√(1+x))`).
-            crate::budget::check()?;
-            if let Some(r) = super::exp_subst::try_exp_substitution(
-                ctx,
-                expr,
-                var,
-                pool,
-                super::exp_subst::ExpStage::Rewrite,
-            )? {
-                return Ok(r);
-            }
-
-            // Rational trig at several commensurable angles, or with only
-            // monomial denominators: one angle, then the full integrator.
-            crate::budget::check()?;
-            if let Some(r) = super::trig_angle::try_trig_angle_reduction(ctx, expr, var, pool)? {
-                return Ok(r);
-            }
-
-            crate::budget::check()?;
-            if ctx.is_caller_like() {
-                if let Some(r) = super::prenorm::try_prenormalised(ctx, expr, var, pool)? {
-                    return Ok(r);
-                }
-                // Two square roots of linear radicands, rationalised together
-                // by `s = √(αx+β₁) + √(αx+β₂)` (`∫asin(√x − √(x+1))`).
-                crate::budget::check()?;
-                if let Some(r) = super::radical_pair::try_radical_pair(ctx, expr, var, pool) {
-                    return Ok(r);
-                }
-                // A radical function of one `sin θ` (or `cos θ`) alone:
-                // `s = sin θ` with the sign of `cos θ` kept explicitly.
-                crate::budget::check()?;
-                if let Some(r) = super::sine_subst::try_sine_substitution(ctx, expr, var, pool) {
-                    return Ok(r);
-                }
-            }
-
-            crate::budget::check()?;
-            if let Some(result) =
-                super::special::try_special_composite_derived(ctx, expr, var, pool)
-            {
-                return Ok(result);
-            }
-
-            // A trip inside any of the tiers above surfaces as a
-            // *decline*: they all end their budget checks with `.ok()?`, which
-            // is the only thing an `Option`-returning proposer can do.  Without
-            // this re-check that trip would leave `integrate` as `E-INT-001` —
-            // "no method here found an antiderivative" — which is a
-            // mathematical statement the budget did not license anyone to make.
-            // Measured: a 20 ms budget on `∫asin(x)·log(x)²·eˣ dx` returned
-            // `E-INT-001` after 518 ms before this line.
-            crate::budget::check()?;
-
-            // Preserve the sub-engine's own diagnostic when it declined earlier
-            // and nothing downstream could close the integral either — the
-            // Risch / algebraic message ("coefficient … is not a polynomial …")
-            // says far more than the rule engine's generic decline.
-            Err(declined.unwrap_or(e))
+/// The rule engine, then Rothstein–Trager, then derivative-divides
+/// u-substitution ([`integrate_inner`]).
+fn route_rule_engine(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    match integrate_inner(ctx, d.expr, d.var, d.pool, 0).into() {
+        RouteOutcome::Declined(msg) => {
+            d.record(msg.clone());
+            RouteOutcome::Declined(msg)
         }
-        Err(other) => emit_or_keep(ctx, other, expr, var, pool),
+        RouteOutcome::Impossible(msg) => emit_or_keep(
+            ctx,
+            IntegrationError::NonElementary(msg),
+            d.expr,
+            d.var,
+            d.pool,
+        )
+        .into(),
+        other => other,
     }
+}
+
+/// Risch–Norman (parallel Risch).  Measured: 3.7× the tower's median on the
+/// cases both solve, and 0.01 ms to reject an out-of-ring integrand
+/// structurally, so it sits behind the tower with no dispatch guard.  It
+/// verifies its answers exactly and has no path to `NonElementary`.
+fn route_risch_norman(
+    _: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    match super::norman::integrate_parallel_risch(d.expr, d.var, d.pool) {
+        super::norman::ParallelRischOutcome::Solved { antiderivative, .. } => {
+            RouteOutcome::Solved(d.simplified("risch_norman", antiderivative))
+        }
+        _ => RouteOutcome::nothing("Risch–Norman declined"),
+    }
+}
+
+/// Named special functions (`∫exp(−x²)`, `∫sin(x²)`, `∫log x/(1+x)`): shapes
+/// with no elementary antiderivative, so this cannot pre-empt an elementary
+/// answer; every emission is gate-verified.
+fn route_special_functions(
+    _: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    let r = super::special::try_special_derived(d.expr, d.var, d.pool);
+    RouteOutcome::from_option(r, "no special-function table entry")
+}
+
+/// A rational function of one exponential (after rewriting hyperbolic
+/// functions and `bˣ`): decided by the rational integrator in `u = e^{g·x}`,
+/// before by-parts can reach a roundabout form of the same answer.
+fn route_exp_rational(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    let stage = super::exp_subst::ExpStage::Rational;
+    super::exp_subst::try_exp_substitution(ctx, d.expr, d.var, d.pool, stage).into()
+}
+
+/// General integration by parts.  Late for soundness rather than cost: its
+/// gate accepts numeric agreement as well as an exact identity, so ahead of
+/// the routes above a `SampledOnly` answer could displace a `Proven` one.
+fn route_by_parts(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    let mut bp = DerivationLog::new();
+    match super::by_parts::try_by_parts_in(ctx, d.expr, d.var, d.pool, &mut bp) {
+        Some(f) => {
+            let s = simplify(f, d.pool);
+            RouteOutcome::Solved(DerivedExpr::with_log(s.value, bp.merge(s.log)))
+        }
+        None => RouteOutcome::nothing("no by-parts split closed the integral"),
+    }
+}
+
+/// Rationalise a radical denominator in the algebraic cofactor
+/// (`asin(x)/(1+√(1−x²))`), then integrate termwise; re-verified against the
+/// integrand, not re-entrant.
+fn route_rationalize_cofactor(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    let r = super::algebraic::try_rationalized_cofactor(ctx, d.expr, d.var, d.pool);
+    RouteOutcome::from_option(r, "no radical cofactor to rationalise")
+}
+
+/// Hyperbolic functions rewritten into exponentials, handed to the full
+/// integrator (the Risch tower sees plain exponentials).
+fn route_hyperbolic_as_exp(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    let stage = super::exp_subst::ExpStage::Rewrite;
+    super::exp_subst::try_exp_substitution(ctx, d.expr, d.var, d.pool, stage).into()
+}
+
+/// Rational trig at several commensurable angles, or with only monomial
+/// denominators: one angle, then the full integrator.
+fn route_trig_single_angle(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    super::trig_angle::try_trig_angle_reduction(ctx, d.expr, d.var, d.pool).into()
+}
+
+/// Pre-normalisation + parametric closed forms: expand powers of sums, merge
+/// `exp(a)·exp(b)`, combine powers of a common base, then integrate termwise
+/// with closed forms that take symbolic parameters (`x^n·e^{αx}·sin(ωx)`,
+/// `1/(ax²+bx+c)` with its discriminant's sign as a side condition).  Checked
+/// against the integrand and its complex branch (see `super::prenorm`).
+fn route_prenormalise(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    super::prenorm::try_prenormalised(ctx, d.expr, d.var, d.pool).into()
+}
+
+/// Two square roots of linear radicands, rationalised together by
+/// `s = √(αx+β₁) + √(αx+β₂)` (`∫asin(√x − √(x+1))`).
+fn route_radical_pair(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    let r = super::radical_pair::try_radical_pair(ctx, d.expr, d.var, d.pool);
+    RouteOutcome::from_option(r, "not a pair of linear radicals")
+}
+
+/// A radical function of one `sin θ` (or `cos θ`) alone: `s = sin θ` with the
+/// sign of `cos θ` kept explicitly.
+fn route_sine_substitution(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    let r = super::sine_subst::try_sine_substitution(ctx, d.expr, d.var, d.pool);
+    RouteOutcome::from_option(r, "not a radical function of sin θ")
+}
+
+/// Special functions of a non-trivial argument (`Ei(x/(x²+2))`, `Si(eˣ)`) and
+/// derivative-divides substitutions closed by the full integrator.
+fn route_special_composite(
+    ctx: &mut IntegrateCtx,
+    d: &mut Dispatch<'_>,
+) -> RouteOutcome<DerivedExpr<ExprId>> {
+    let r = super::special::try_special_composite_derived(ctx, d.expr, d.var, d.pool);
+    RouteOutcome::from_option(r, "no composite special-function candidate")
 }
 
 /// Offer a `NonElementary` verdict to the special-function emitter before it
@@ -6312,11 +6543,9 @@ fn try_u_substitution(
             }
 
             // Integrate the reduced integrand in u (full pipeline, deeper level).
-            // As in the Weierstrass route, this candidate ends at the
-            // `verify_antiderivative` gate below, which provably cannot accept a
-            // `RootSum` — so suppress the Lazard–Rioboo–Trager number-field GCD
-            // that would build one rather than paying for an answer that is
-            // certain to be rejected.
+            // As in the Weierstrass route, a `RootSum` is not worth its
+            // Lazard–Rioboo–Trager cost on one of many candidates
+            // (`RootSumUse::Discard`, a cost decision).
             let inner = match ctx.with_root_sum(RootSumUse::Discard, |ctx| {
                 integrate_inner(ctx, replaced, u, pool, depth + 1)
             }) {
@@ -6930,6 +7159,60 @@ mod tests {
 
     fn p() -> ExprPool {
         ExprPool::new()
+    }
+
+    /// The route order is semantic (verification strength, ownership, cost of
+    /// the heuristic tail): changing it changes answers.  Pin it, and keep the
+    /// list in `integrate`'s docs equal to the table.
+    #[test]
+    fn route_order_is_pinned() {
+        let names: Vec<&str> = ROUTES.iter().map(|r| r.name).collect();
+        assert_eq!(
+            names,
+            [
+                "exp_log_normal",
+                "piecewise",
+                "undefined_function",
+                "elliptic_legendre",
+                "cot_reflection",
+                "algebraic",
+                "risch_tower",
+                "algebraic_after_tower",
+                "log_derivative",
+                "special_nonelementary",
+                "rule_engine",
+                "risch_norman",
+                "special_functions",
+                "exp_rational",
+                "by_parts",
+                "rationalize_cofactor",
+                "hyperbolic_as_exp",
+                "trig_single_angle",
+                "prenormalise",
+                "radical_pair",
+                "sine_substitution",
+                "special_composite",
+            ]
+        );
+        let src = include_str!("engine.rs");
+        let start = src.find("/// # Routing").expect("routing docs");
+        let end = start
+            + src[start..]
+                .find("/// # Supported operations")
+                .expect("end of routing docs");
+        let documented: Vec<&str> = src[start..end]
+            .lines()
+            .filter_map(|l| {
+                let item = l.trim_start_matches("///").trim_start();
+                let (num, rest) = item.split_once(". `")?;
+                num.parse::<usize>().ok()?;
+                rest.split('`').next()
+            })
+            .collect();
+        assert_eq!(
+            documented, names,
+            "integrate's routing docs drifted from ROUTES"
+        );
     }
 
     /// The gate and `simplify` memos live exactly as long as the outermost

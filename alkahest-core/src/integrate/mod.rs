@@ -21,6 +21,7 @@ mod rational_atan;
 pub(crate) mod real_log;
 pub(crate) mod residue_theorem;
 pub mod risch;
+pub(crate) mod route;
 mod sine_subst;
 pub mod special;
 mod special_subst;
