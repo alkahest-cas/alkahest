@@ -1010,7 +1010,7 @@ fn cleanup_cancel(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> 
     if crate::poly::cancel::generator_count(expr, &[var], pool) > CLEANUP_CANCEL_MAX_GENERATORS {
         return None;
     }
-    crate::poly::cancel::cancel(expr, vec![var], pool).ok()
+    crate::poly::cancel::cancel_or_none(expr, vec![var], pool)
 }
 
 /// [`crate::poly::cancel::together_parts`] under the same rule as

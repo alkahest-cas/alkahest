@@ -178,6 +178,24 @@ impl Drop for CancelMemoScope {
     }
 }
 
+/// [`cancel`] for a caller that throws the error away: `None` on failure.
+///
+/// A budget stop inside `cancel` records its trip for the bindings (see
+/// [`poll_budget`]). A caller that discards the error must discard that record
+/// too, or a later, unrelated call that consults [`crate::budget::take_trip`]
+/// reports this stop as its own cause. A trip that was already pending when
+/// this was called is left as it was.
+pub(crate) fn cancel_or_none(expr: ExprId, vars: Vec<ExprId>, pool: &ExprPool) -> Option<ExprId> {
+    let prior = crate::budget::take_trip();
+    let out = cancel(expr, vars, pool).ok();
+    match prior {
+        Some(trip) => crate::budget::record_trip(trip),
+        None if out.is_none() => crate::budget::clear_trip(),
+        None => {}
+    }
+    out
+}
+
 /// Alias of [`cancel`]: combine over a common denominator with GCD reduction.
 pub fn together(
     expr: ExprId,
@@ -731,5 +749,42 @@ mod tests {
         // A step-only budget is not charged by these polls.
         let _g = crate::budget::enter(crate::budget::Budget::new().with_max_steps(1));
         assert!(cancel(expr, vec![x], &p).is_ok());
+    }
+
+    /// `.ok()` on a budget-stopped `cancel` used to leave the trip recorded, so
+    /// the next binding call that consulted it raised `BudgetExceededError`
+    /// for work that never ran under that budget.
+    #[test]
+    fn a_discarded_cancel_leaves_no_budget_trip_behind() {
+        let pool = ExprPool::new();
+        let x = pool.symbol("x", Domain::Real);
+        let one = pool.integer(1_i32);
+        // 1/(x+1) + 1/(x−1): needs the rational arithmetic that polls.
+        let e = pool.add(vec![
+            pool.pow(pool.add(vec![x, one]), pool.integer(-1_i32)),
+            pool.pow(
+                pool.add(vec![x, pool.integer(-1_i32)]),
+                pool.integer(-1_i32),
+            ),
+        ]);
+        crate::budget::clear_trip();
+        {
+            let _b = crate::budget::enter(crate::budget::Budget::new().with_max_steps(0));
+            let _ = crate::budget::check();
+            assert!(
+                cancel(e, vec![x], &pool).is_err(),
+                "the budget must stop it"
+            );
+            assert!(
+                crate::budget::take_trip().is_some(),
+                "cancel records its trip"
+            );
+            assert_eq!(cancel_or_none(e, vec![x], &pool), None);
+        }
+        assert_eq!(
+            crate::budget::take_trip(),
+            None,
+            "a discarded stop left its trip"
+        );
     }
 }
