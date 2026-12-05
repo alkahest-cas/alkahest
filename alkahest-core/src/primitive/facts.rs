@@ -169,7 +169,9 @@ pub(crate) static BUILTIN: &[Facts] = &[
         .latex(r"\arcsin")
         .unicode("arcsin")
         .odd(),
-    unary("acos", Elementary).latex(r"\arccos").unicode("arccos"),
+    unary("acos", Elementary)
+        .latex(r"\arccos")
+        .unicode("arccos"),
     unary("atan", Elementary)
         .latex(r"\arctan")
         .unicode("arctan")
@@ -196,7 +198,8 @@ pub(crate) static BUILTIN: &[Facts] = &[
     unary("abs", Piecewise)
         .even()
         .real()
-        .units(UnitsRule::SameUnit),
+        .units(UnitsRule::SameUnit)
+        .aliases(&["Abs"]),
     unary("sign", Piecewise)
         .latex(r"\operatorname{sign}")
         .odd()
@@ -402,7 +405,11 @@ mod tests {
     fn aliases_are_not_node_names() {
         for f in BUILTIN {
             for a in f.aliases {
-                assert!(lookup(a).is_none(), "alias {a} of {} is a primitive", f.name);
+                assert!(
+                    lookup(a).is_none(),
+                    "alias {a} of {} is a primitive",
+                    f.name
+                );
             }
         }
     }
