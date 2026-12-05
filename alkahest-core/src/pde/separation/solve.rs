@@ -1632,6 +1632,8 @@ fn members_of(
                 es.interval.0,
                 es.interval.1,
                 pool,
+                // Only the coefficients' denominators split index ranges.
+                &mut Vec::new(),
             )
         });
         out.push(DirMember {
@@ -2344,15 +2346,28 @@ impl Prepared {
         e
     }
 
-    /// The coefficient `∫ W h Φ / ‖Φ‖²`: `(value, closed)`.
-    fn project(&self, h: ExprId, phi: ExprId, nrm: ExprId, pool: &ExprPool) -> (ExprId, bool) {
+    /// The coefficient `∫ W h Φ / ‖Φ‖²`: `(value, closed)`.  The
+    /// denominators of the antiderivatives used go to `denominators`.
+    fn project(
+        &self,
+        h: ExprId,
+        phi: ExprId,
+        nrm: ExprId,
+        pool: &ExprPool,
+        denominators: &mut Vec<ExprId>,
+    ) -> (ExprId, bool) {
         if is_zero_expr(h, pool) {
             return (pool.integer(0), true);
         }
         if self.rng.is_empty() {
             return (simp(h, pool), true);
         }
-        let (v, closed) = iterated(pool.mul(vec![self.weight, h, phi]), &self.rng, pool);
+        let (v, closed) = iterated(
+            pool.mul(vec![self.weight, h, phi]),
+            &self.rng,
+            pool,
+            denominators,
+        );
         let c = self.at_roots(
             div(self.at_roots(v, pool), self.at_roots(nrm, pool), pool),
             pool,
@@ -2474,6 +2489,9 @@ struct Acc {
     not_closed: Vec<ExprId>,
     checks: Vec<SeriesCheck>,
     gi: usize,
+    /// Denominators of the antiderivatives behind the coefficients and
+    /// norms: the FTC values are not valid where they vanish.
+    denominators: Vec<ExprId>,
 }
 
 impl Acc {
@@ -2488,7 +2506,7 @@ impl Acc {
         coefs: &mut Vec<(String, ExprId)>,
         pool: &ExprPool,
     ) -> ExprId {
-        let (c, closed) = prep.project(h, phi, nrm, pool);
+        let (c, closed) = prep.project(h, phi, nrm, pool, &mut self.denominators);
         if !closed {
             self.not_closed.push(h);
         }
@@ -2543,12 +2561,12 @@ fn fit_amplitudes(
     let mut norms = Vec::new();
     let mut phis = Vec::new();
     let mut terms = Vec::new();
-    super::project::take_denominators();
     let mut acc = Acc {
         closed: true,
         not_closed: Vec::new(),
         checks: Vec::new(),
         gi,
+        denominators: Vec::new(),
     };
     for (phi, nrm) in &prep.variants {
         let nrm = match nrm {
@@ -2558,6 +2576,7 @@ fn fit_amplitudes(
                     pool.mul(vec![prep.weight, pool.pow(*phi, pool.integer(2))]),
                     &prep.rng,
                     pool,
+                    &mut acc.denominators,
                 );
                 simp(v, pool)
             }
@@ -2710,9 +2729,6 @@ fn fit_amplitudes(
         terms.push(term);
     }
     let total = simp(pool.add(terms), pool);
-    // Denominators of the antiderivatives: the FTC values are not valid
-    // where they vanish.
-    let denominators = super::project::take_denominators();
     Ok(Fitted {
         amplitudes,
         coefficients,
@@ -2722,7 +2738,7 @@ fn fit_amplitudes(
         closed: acc.closed,
         not_closed: acc.not_closed,
         checks: acc.checks,
-        denominators,
+        denominators: acc.denominators,
     })
 }
 
