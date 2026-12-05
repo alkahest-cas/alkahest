@@ -112,11 +112,13 @@ def test_seed_round_trips_through_context(pool):
 
 def test_nested_context_without_budget_kw_keeps_outer_active(pool):
     """A nested context(...) that omits budget= pushes nothing onto the Rust
-    stack, so the outer budget (and its seed) stays visible — unlike pool/
-    domain, which the inner frame *does* hide (context() doesn't merge)."""
-    with ak.context(pool=pool, budget=ak.Budget(seed=1, max_steps=1000)), ak.context(pool=pool):
+    stack, so the outer budget (and its seed) stays visible — and the Python
+    view agrees: the inner frame inherits the outer one's keys."""
+    outer = ak.Budget(seed=1, max_steps=1000)
+    with ak.context(pool=pool, budget=outer), ak.context(pool=pool):
         assert ak.budget_seed() == 1
         assert ak.is_budget_active()
+        assert ak.active_budget() is outer
 
 
 def test_nested_context_with_budget_kw_shadows_not_merges(pool):

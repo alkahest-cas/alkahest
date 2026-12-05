@@ -433,3 +433,22 @@ def test_torch_evaluator_matches_rust():
     with pytest.raises(fex.FexError) as ei:
         fex.TorchEvaluator(fex.Template("depth1", dim=2), bad, np.zeros((4, 2)))
     assert ei.value.code == "E-FEX-014"
+
+
+def test_solve_skips_a_proposal_with_no_usable_candidate(monkeypatch):
+    # Every candidate rejected (here: all "saturated") left `min()` over an
+    # empty list and raised a bare ValueError. The proposal is now skipped and
+    # the search refuses with its own coded error.
+    monkeypatch.setattr(fex, "_saturated", lambda *a, **k: True)
+    rng = _rng(21)
+    d = 2
+    with pytest.raises(fex.FexError) as ei:
+        fex.solve(
+            _poisson(d),
+            fex.sample_box(100, d, rng=rng),
+            fex.sample_box_boundary(50, d, rng=rng),
+            epochs=2,
+            max_proposals=1,
+            rng=rng,
+        )
+    assert ei.value.code == "E-FEX-013"

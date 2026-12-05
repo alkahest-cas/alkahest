@@ -71,6 +71,39 @@ class TestIntegrationVerifier:
         )
         assert reward == pytest.approx(-0.2)
 
+    @pytest.mark.parametrize("answer", ["x^2+7", "x^2 + 7*pi"])
+    def test_constant_of_integration_still_full_reward(self, answer):
+        pool = ExprPool()
+        x = pool.symbol("x")
+        f = pool.integer(2) * x
+        reward = IntegrationVerifier().verify(
+            answer, {"f_expr": f, "is_elementary": True, "pool": pool}
+        )
+        assert reward == 1.0
+
+    @pytest.mark.parametrize("answer", ["x^2+5*x", "x^2 - x", "x^2 + 3*x + 1", "3*x^2"])
+    def test_wrong_antiderivative_gets_no_reward(self, answer):
+        # F' = f + c with c != 0 is a wrong antiderivative: the constant of
+        # integration has already been differentiated away, so a constant
+        # residual must not be forgiven (it used to score 1.0 for "x^2+5*x").
+        pool = ExprPool()
+        x = pool.symbol("x")
+        f = pool.integer(2) * x
+        reward = IntegrationVerifier().verify(
+            answer, {"f_expr": f, "is_elementary": True, "pool": pool}
+        )
+        assert reward == 0.0
+
+    def test_off_by_constant_on_nonelementary_row_is_penalised(self):
+        # On a non-elementary row a zero score becomes the -0.5 penalty; an
+        # answer whose derivative is off by a constant must land there too.
+        pool = ExprPool()
+        pool.symbol("x")
+        reward = IntegrationVerifier().verify(
+            "2*x", {"f_expr": pool.integer(1), "is_elementary": False, "pool": pool}
+        )
+        assert reward == pytest.approx(-0.5)
+
 
 class TestModelDeclined:
     def test_detects_markers(self):

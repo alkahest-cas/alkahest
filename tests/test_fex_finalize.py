@@ -285,3 +285,22 @@ def test_symbolic_heads_used_are_m0s():
 
     X = IndexedBase(pool.symbol("x"))
     assert laplacian_indexed(Sum(X[i] ** 2 / 2, i, 1, d), X, 1, d) == d
+
+
+def test_default_boundary_is_the_documented_box():
+    # With boundary=None the faces are those of [-1, 1]^d, as documented — not
+    # the range of the interior samples, which put them at about ±0.9 here and
+    # marked the correct u = 1 − x² (−u'' = 2, u = 0 at ±1) as refuted.
+    d = 1
+    rng = np.random.default_rng(0)
+    tpl = fex.Template("depth2_sub", dim=d)
+    prob = fex.Problem.poisson(d, rhs=2, bc=lambda x: 0)
+    pts = fex.sample_box(400, d, -0.9, 0.9, rng)
+    bd = fex.sample_box_boundary(200, d, -1, 1, rng)
+    theta = [-0.25, 0.3, 0.01, 0.01, 2.0, 1.0]
+    res = _fit(tpl, prob, [3, 0, 0, 2], theta, pts, bd, rng)
+    out = fex.finalize(res, prob, template=tpl, points=pts, boundary=None)
+    assert ak.is_zero(out["expr"] - (1 - prob.x[0] ** 2)) is True
+    conc = out["verification"]["concrete"]
+    assert conc["boundary"] == "faces of [-1.0, 1.0]^d"
+    assert conc["status"] == "exactly_verified"

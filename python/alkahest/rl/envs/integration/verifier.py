@@ -60,10 +60,11 @@ def _verify_antiderivative(
     try:
         diff_c = ak.diff(candidate, x)
         residual = ak.simplify(ak.simplify(diff_c.value).value - f).value
+        # The residual must vanish, not merely be constant: differentiating
+        # has already removed the constant of integration, so a constant
+        # residual means F' = f + c — e.g. "x^2 + 5*x" for f = 2x — which is a
+        # wrong antiderivative, not a correct one up to a constant.
         if _is_zero(residual):
-            return 1.0
-
-        if _is_constant(residual, x, pool):
             return 1.0
 
         try:
@@ -94,15 +95,6 @@ def _verify_antiderivative(
 def _is_zero(expr: Expr) -> bool:
     s = str(expr).strip()
     return s in ("0", "0/1", "")
-
-
-def _is_constant(expr: Expr, x: Expr, pool: ExprPool) -> bool:
-    """Check ``diff(expr, x) == 0`` symbolically."""
-    try:
-        d = ak.diff(expr, x)
-        return _is_zero(ak.simplify(d.value).value)
-    except Exception:
-        return False
 
 
 def _ball_contains_zero(ball) -> bool:

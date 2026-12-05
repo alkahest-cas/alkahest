@@ -110,6 +110,31 @@ class ControlsError(AlkahestError):
         super().__init__(message, code=code, remediation=remediation, span=span)
 
 
+def _inverse_or_refuse(M, singular: str, undecided: str, *, code: str = "E-CTRL-004"):
+    """``M.inverse()``, turning only a *proven* singularity into a claim.
+
+    ``E-MAT-003`` (the determinant was proven zero) becomes ``ControlsError(singular,
+    code)`` — a statement about the system. ``E-MAT-004`` (whether the
+    determinant vanishes could not be decided) becomes an ``E-CTRL-005``
+    refusal naming *undecided*: it says nothing about the system, so it must not
+    be reported as "A has an eigenvalue at the origin". Anything else (a budget
+    trip, a shape error, an internal failure) propagates unchanged.
+    """
+    try:
+        return M.inverse()
+    except Exception as exc:
+        mcode = getattr(exc, "code", "")
+        if mcode == "E-MAT-003":
+            raise ControlsError(singular, code=code) from exc
+        if mcode == "E-MAT-004":
+            raise ControlsError(
+                f"could not decide whether {undecided} is singular",
+                code="E-CTRL-005",
+                remediation="substitute values for the parameters",
+            ) from exc
+        raise
+
+
 _STATE = threading.local()
 
 
@@ -1628,13 +1653,11 @@ class StateSpace:
         ak = _ak()
         _reset_conditions()
         M = self.A if self.dt is None else _eye(self._like, self.nstates) - self.A
-        try:
-            Minv = M.inverse()
-        except Exception as exc:
-            raise ControlsError(
-                "A has an eigenvalue at the origin (1 for discrete time): the DC gain is infinite",
-                code="E-CTRL-004",
-            ) from exc
+        Minv = _inverse_or_refuse(
+            M,
+            "A has an eigenvalue at the origin (1 for discrete time): the DC gain is infinite",
+            "A" if self.dt is None else "I − A",
+        )
         for c in ak.matrix_inverse_side_conditions():
             _note(str(c))
         CB = self.C @ Minv @ self.B
@@ -1742,13 +1765,11 @@ class StateSpace:
             raise ControlsError("feedback: sizes do not conform", code="E-CTRL-001")
         sgn = L._pool.integer(sign)
         M = _eye(L, p) - _mscale(self.D @ other.D, sgn)
-        try:
-            E = M.inverse()
-        except Exception as exc:
-            raise ControlsError(
-                "the feedback loop is ill-posed: I − sign·D₁·D₂ is singular",
-                code="E-CTRL-004",
-            ) from exc
+        E = _inverse_or_refuse(
+            M,
+            "the feedback loop is ill-posed: I − sign·D₁·D₂ is singular",
+            "I − sign·D₁·D₂",
+        )
         for c in ak.matrix_inverse_side_conditions():
             _note(str(c))
         # y1 = E (C1 x1 + sign D1 C2 x2 + D1 r);  u = r + sign (C2 x2 + D2 y1)
@@ -1871,12 +1892,9 @@ class StateSpace:
         n = self.nstates
         Id = _eye(L, n)
         if method in ("tustin", "bilinear"):
-            try:
-                Minv = (self.A + Id).inverse()
-            except Exception as exc:
-                raise ControlsError(
-                    "Ad has the eigenvalue −1: the bilinear map is singular", code="E-CTRL-004"
-                ) from exc
+            Minv = _inverse_or_refuse(
+                self.A + Id, "Ad has the eigenvalue −1: the bilinear map is singular", "Ad + I"
+            )
             for c in ak.matrix_inverse_side_conditions():
                 _note(str(c))
             two = L._pool.integer(2)
@@ -2252,21 +2270,12 @@ def _lyap_exact(A, Q):
     L = _any_entry(A)
     Id = _eye(L, n)
     K = _msimp(kronecker(Id, A) + kronecker(A, Id))
-    try:
-        Kinv = K.inverse()
-    except Exception as exc:
-        code = getattr(exc, "code", "")
-        if code == "E-MAT-004":
-            raise ControlsError(
-                "could not decide whether the Lyapunov operator I⊗A + A⊗I is singular",
-                code="E-CTRL-005",
-                remediation="substitute values for the parameters",
-            ) from exc
-        raise ControlsError(
-            "the Lyapunov operator is singular: A has eigenvalues with λᵢ + λⱼ = 0, "
-            "so A X + X Aᵀ + Q = 0 has no unique solution",
-            code="E-CTRL-004",
-        ) from exc
+    Kinv = _inverse_or_refuse(
+        K,
+        "the Lyapunov operator is singular: A has eigenvalues with λᵢ + λⱼ = 0, "
+        "so A X + X Aᵀ + Q = 0 has no unique solution",
+        "the Lyapunov operator I⊗A + A⊗I",
+    )
     for c in ak.matrix_inverse_side_conditions():
         _note(str(c))
     q = ak.Matrix([[_simp(-x)] for x in _vec(Q)])
@@ -2379,19 +2388,11 @@ def _dlyap_kron(A, Q):
     ak = _ak()
     n = A.rows
     K = _msimp(kronecker(A, A) - _eye(_any_entry(A), n * n))
-    try:
-        Kinv = K.inverse()
-    except Exception as exc:
-        if getattr(exc, "code", "") == "E-MAT-004":
-            raise ControlsError(
-                "could not decide whether the Stein operator A ⊗ A − I is singular",
-                code="E-CTRL-005",
-                remediation="substitute values for the parameters",
-            ) from exc
-        raise ControlsError(
-            "the Stein operator is singular: A has eigenvalues with λᵢ·λⱼ = 1",
-            code="E-CTRL-004",
-        ) from exc
+    Kinv = _inverse_or_refuse(
+        K,
+        "the Stein operator is singular: A has eigenvalues with λᵢ·λⱼ = 1",
+        "the Stein operator A ⊗ A − I",
+    )
     for c in ak.matrix_inverse_side_conditions():
         _note(str(c))
     q = ak.Matrix([[_simp(-x)] for x in _vec(Q)])
@@ -2590,10 +2591,7 @@ def _care_exact(A, B, Q, R, sample):
     L = _any_entry(A)
     pool = L._pool
     n = A.rows
-    try:
-        Rinv = R.inverse()
-    except Exception as exc:
-        raise ControlsError("R is singular", code="E-CTRL-001") from exc
+    Rinv = _inverse_or_refuse(R, "R is singular", "R", code="E-CTRL-001")
     for c in ak.matrix_inverse_side_conditions():
         _note(str(c))
     G = _mcancel(B @ Rinv @ B.transpose())

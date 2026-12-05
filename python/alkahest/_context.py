@@ -122,7 +122,7 @@ def context(
     *,
     pool: Any = None,
     domain: Any = None,
-    simplify: bool = False,
+    simplify: bool | None = None,
     precision: int | None = None,
     assumptions: Any = None,
     require_certificate: bool | None = None,
@@ -144,12 +144,14 @@ def context(
         would change the question ``alkahest.smt.solve`` answers without
         changing any status a caller reads.  Pass an explicit ``domain=`` to
         either constructor to override the block.
-    simplify : bool
+    simplify : bool, optional
         When ``True``, :func:`diff`, :func:`integrate`, :func:`sum_indefinite`,
         :func:`sum_definite`, :func:`product_indefinite`, and
         :func:`product_definite` post-process their :class:`DerivedResult` with
         :func:`simplify` (see :func:`simplify_enabled`).  Explicit
         :func:`simplify` / :func:`simplify_trig` calls are unchanged.
+        Omitted (``None``) inherits the enclosing block's setting (``False``
+        at top level).
     precision : int, optional
         Default MPFR precision in bits for ball-arithmetic operations.
     assumptions : Assumptions, optional
@@ -183,7 +185,8 @@ def context(
         :func:`alkahest.integrate` raises :class:`~alkahest.BudgetExceededError`
         (``E-BUDGET-*``) if the budget trips; :func:`alkahest.request_cancel`
         trips it from another thread. Like every other context key, a nested
-        ``context(budget=...)`` shadows this one rather than merging with it —
+        ``context(budget=...)`` shadows this one rather than merging with it,
+        and a nested block that sets no budget inherits it —
         see :class:`~alkahest.Budget` and ``docs/mdbook/src/budgets.md``.
     **extra
         Additional key-value pairs stored in the context and accessible via
@@ -191,9 +194,15 @@ def context(
 
     Notes
     -----
-    Contexts are thread-local and nest — inner contexts shadow outer ones
-    for any keys they define.  The kernel remains fully stateless; this
-    module is an ergonomic Python wrapper only.
+    Contexts are thread-local and nest. A nested block starts from the
+    enclosing block's settings and overrides only the keys it is given, so
+    ``context(precision=128)`` inside ``context(require_certificate=True)``
+    still requires certificates. To switch a setting off in an inner block,
+    pass it explicitly (``require_certificate=False``, ``simplify=False``).
+
+    :func:`alkahest.batch_map` and its ``*_many`` wrappers re-enter the
+    calling thread's settings on every worker under ``parallel=True``, as
+    does :func:`alkahest.run_with_wall_fallback`.
 
     Examples
     --------
@@ -204,7 +213,7 @@ def context(
     ...     y = alkahest.symbol("y")
     ...     expr = x ** 2 + y ** 2
 
-    Contexts nest (inner keys shadow outer ones)::
+    Contexts nest (inner blocks inherit, and override the keys they set)::
 
         with alkahest.context(pool=p):
             with alkahest.context(domain="integer"):
@@ -223,12 +232,30 @@ def context(
     if not hasattr(_state, "stack"):
         _state.stack = []
 
-    ctx: dict[str, Any] = {}
+    # Inherit the enclosing frame and override only what this block sets —
+    # the same rule as `_overlay`. Building each frame from `{}` made an inner
+    # block (say `context(precision=128)`) silently drop the outer pool,
+    # domain, `require_certificate`, budget and assumptions from the Python
+    # view, while the Rust-side budget and assumption frames pushed by the
+    # outer block stayed in force: `certificate_required()` read False and
+    # `active_budget()` read None inside a block whose budget was enforced.
+    ctx: dict[str, Any] = dict(_get())
     if pool is not None:
         ctx["pool"] = pool
+        inherited = ctx.get("assumptions")
+        if (
+            assumptions is None
+            and inherited is not None
+            and getattr(inherited, "pool", pool) is not pool
+        ):
+            # Assumptions are pool-scoped: a block that switches pools does
+            # not inherit facts about the outer pool's symbols (the Rust-side
+            # frame is pool-checked the same way, so both views agree).
+            del ctx["assumptions"]
     if domain is not None:
         ctx["domain"] = domain
-    ctx["simplify"] = simplify
+    if simplify is not None:
+        ctx["simplify"] = simplify
     if precision is not None:
         ctx["precision"] = precision
     if assumptions is not None:
@@ -243,29 +270,33 @@ def context(
     _note_frame_pushed()
     budget_pushed = False
     assumptions_pushed = False
-    if budget is not None:
-        from . import alkahest as _native
-
-        _native.push_budget(
-            wall_ms=budget.wall_ms,
-            max_steps=budget.max_steps,
-            seed=budget.seed,
-            max_bytes=budget.max_bytes,
-        )
-        budget_pushed = True
-    if assumptions is not None:
-        # Also install the assumptions on the Rust side, so engines that only
-        # need a stated fact deep inside a call chain can see it. `integrate`
-        # of an improper integral is the motivating case: it ends in a
-        # `limit`, and `lim_{t→∞} e^{-k·t}` is 0, +∞ or 1 depending entirely
-        # on the sign of `k`. Passing an `Assumptions` down every intermediate
-        # signature is not an option, so the scope is ambient — the same shape
-        # `budget` above already uses.
-        from . import alkahest as _native
-
-        _native.push_assumptions(assumptions)
-        assumptions_pushed = True
+    # The native pushes sit inside the `try`: if one raises (a malformed
+    # `assumptions=`, an invalid `wall_ms`), the `finally` still unwinds
+    # whatever was pushed so far, instead of leaving this frame — and a native
+    # budget frame — on the thread's stack for the rest of its life.
     try:
+        if budget is not None:
+            from . import alkahest as _native
+
+            _native.push_budget(
+                wall_ms=budget.wall_ms,
+                max_steps=budget.max_steps,
+                seed=budget.seed,
+                max_bytes=budget.max_bytes,
+            )
+            budget_pushed = True
+        if assumptions is not None:
+            # Also install the assumptions on the Rust side, so engines that
+            # only need a stated fact deep inside a call chain can see it.
+            # `integrate` of an improper integral is the motivating case: it
+            # ends in a `limit`, and `lim_{t→∞} e^{-k·t}` is 0, +∞ or 1
+            # depending entirely on the sign of `k`. Passing an `Assumptions`
+            # down every intermediate signature is not an option, so the scope
+            # is ambient — the same shape `budget` above already uses.
+            from . import alkahest as _native
+
+            _native.push_assumptions(assumptions)
+            assumptions_pushed = True
         yield
     finally:
         if assumptions_pushed:
@@ -298,6 +329,58 @@ def _overlay(**overrides: Any) -> Generator[None, None, None]:
     try:
         yield
     finally:
+        _state.stack.pop()
+        _note_frame_popped()
+
+
+def _capture() -> dict[str, Any] | None:
+    """Snapshot the calling thread's active settings for hand-off to a worker.
+
+    Context frames are thread-local (both this module's stack and the Rust
+    assumption/budget frames), so a thread-pool worker starts with none of
+    them: under ``parallel=True`` an ``integrate_many`` inside
+    ``context(require_certificate=True)`` used to return uncertified results
+    as ``ok=True``. Call this on the calling thread and :func:`_reentered` on
+    the worker. Returns ``None`` when no frame is open.
+    """
+    frame = _get()
+    return dict(frame) if frame else None
+
+
+@contextmanager
+def _reentered(frame: dict[str, Any] | None, **overrides: Any) -> Generator[None, None, None]:
+    """Re-enter a frame captured by :func:`_capture` on the current thread.
+
+    Pushes the Python frame (so ``certificate_required()``, the pool, domain
+    and ``active_assumptions()`` read as they did on the calling thread) and
+    the Rust-side ambient assumption frame. The native *budget* is not pushed
+    here: :meth:`alkahest._budget.BudgetHandoff.applied` re-enters it with the
+    time left until the shared deadline, and a worker that re-entered the full
+    ``wall_ms`` would restart the clock. The ``budget`` key stays in the frame
+    so ``active_budget()`` keeps reporting it.
+    """
+    ctx = dict(frame or {})
+    ctx.update(overrides)
+    if not ctx:
+        yield
+        return
+    if not hasattr(_state, "stack"):
+        _state.stack = []
+    _state.stack.append(ctx)
+    _note_frame_pushed()
+    assumptions_pushed = False
+    try:
+        if ctx.get("assumptions") is not None:
+            from . import alkahest as _native
+
+            _native.push_assumptions(ctx["assumptions"])
+            assumptions_pushed = True
+        yield
+    finally:
+        if assumptions_pushed:
+            from . import alkahest as _native
+
+            _native.pop_assumptions()
         _state.stack.pop()
         _note_frame_popped()
 

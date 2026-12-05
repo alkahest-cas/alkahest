@@ -81,6 +81,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ._budget import capture_budget
+from ._context import _capture, _reentered
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from collections.abc import Callable, Iterable, Iterator
@@ -168,6 +169,7 @@ def _invoke(
     index: int,
     kwargs: dict[str, Any],
     budget: BudgetHandoff | None = None,
+    frame: dict[str, Any] | None = None,
 ) -> BatchItem:
     """Run ``fn(item, **kwargs)``, turning any :class:`Exception` into a :class:`BatchItem`.
 
@@ -180,14 +182,20 @@ def _invoke(
     ``None`` on the sequential path (the caller's own frame is already active
     on this thread — re-entering would restart its step counter) and whenever
     no budget is active at all.
+
+    *frame* is the caller's ``alkahest.context(...)`` settings, captured by
+    :func:`~alkahest._context._capture` and re-entered here for the same
+    reason (``require_certificate``, assumptions, pool, domain); ``None`` on
+    the sequential path.
     """
     start = time.perf_counter()
     try:
-        if budget is None:
-            value = fn(item, **kwargs)
-        else:
-            with budget.applied():
+        with _reentered(frame):
+            if budget is None:
                 value = fn(item, **kwargs)
+            else:
+                with budget.applied():
+                    value = fn(item, **kwargs)
     except Exception as exc:  # intentional: never abort the batch for one bad element
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         error = _describe_exception(exc)
@@ -224,7 +232,9 @@ def batch_map(
         and the ambient ``context(budget=...)`` is re-entered inside each
         worker so a trip is reported as ``E-BUDGET-00x`` on the item that
         tripped, exactly as it would be sequentially (see the module
-        docstring for the per-field semantics).
+        docstring for the per-field semantics). The rest of the calling
+        thread's ``context(...)`` — ``require_certificate``, assumptions,
+        pool, domain — is re-entered on each worker too.
     max_workers : int, optional
         Forwarded to :class:`~concurrent.futures.ThreadPoolExecutor`. Ignored
         when ``parallel=False``.
@@ -254,11 +264,12 @@ def batch_map(
         return [_invoke(fn, item, i, kwargs) for i, item in enumerate(materialized)]
 
     handoff = capture_budget()
+    frame = _capture()
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         # Submit in input order and collect in the same order so the return
         # type stays ``list[BatchItem]`` (no ``None`` placeholders for ty).
         futures = [
-            executor.submit(_invoke, fn, item, i, kwargs, handoff)
+            executor.submit(_invoke, fn, item, i, kwargs, handoff, frame)
             for i, item in enumerate(materialized)
         ]
         return [future.result() for future in futures]
@@ -318,9 +329,10 @@ def batch_map_iter(
         return
 
     handoff = capture_budget()
+    frame = _capture()
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         pending = {
-            executor.submit(_invoke, fn, item, i, kwargs, handoff)
+            executor.submit(_invoke, fn, item, i, kwargs, handoff, frame)
             for i, item in enumerate(materialized)
         }
         while pending:

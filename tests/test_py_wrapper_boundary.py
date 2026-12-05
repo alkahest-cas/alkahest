@@ -359,8 +359,13 @@ def test_certificate_required_tracks_nested_contexts():
         assert certificate_required() is True
         with ak.context(require_certificate=False):
             assert certificate_required() is False
-        with ak.context(precision=64):  # a frame without the key shadows it
-            assert certificate_required() is False
+        # A frame that does not set the key inherits it: this used to read
+        # False, so `precision=` alone silently switched the gate off.
+        with ak.context(precision=64):
+            assert certificate_required() is True
+            with ak.context(require_certificate=False):
+                assert certificate_required() is False
+            assert certificate_required() is True
         assert certificate_required() is True
     assert certificate_required() is False
 
@@ -451,3 +456,56 @@ def test_subexpressions_walk_is_linear():
     out, elapsed = best_of(lambda: session._origins_in(e), runs=3)
     assert out == ["x7"]
     assert elapsed < limit(2.0), elapsed
+
+
+# ---------------------------------------------------------------------------
+# Domain names and exact residue points at the binding boundary
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["postive", "reals", "rational", ""])
+def test_unknown_domain_name_is_rejected(name):
+    # Any unknown string used to mean Domain.Real, so a typo silently built a
+    # real symbol.
+    p = ak.ExprPool()
+    with pytest.raises(ValueError, match="unknown domain"):
+        p.symbol("w", name)
+
+
+def test_unknown_ambient_domain_is_rejected():
+    p = ak.ExprPool()
+    with pytest.raises(ValueError, match="unknown domain"), ak.context(domain="postive"):
+        p.symbol("w")
+
+
+@pytest.mark.parametrize(
+    ("name", "member"),
+    [
+        ("Complex", "Complex"),
+        ("complex", "Complex"),
+        ("REAL", "Real"),
+        ("Positive", "Positive"),
+        ("NonNegative", "NonNegative"),
+        ("nonnegative", "NonNegative"),
+        ("nonneg", "NonNegative"),
+        ("NonZero", "NonZero"),
+        ("Integer", "Integer"),
+    ],
+)
+def test_domain_names_accepted_case_insensitively(name, member):
+    p = ak.ExprPool()
+    assert p.symbol("w", name) == p.symbol("w", getattr(ak.Domain, member))
+    # Both spellings a Domain prints round-trip.
+    d = getattr(ak.Domain, member)
+    assert p.symbol("w", str(d)) == p.symbol("w", d)
+    assert p.symbol("w", repr(d).removeprefix("Domain.")) == p.symbol("w", d)
+
+
+def test_residue_complex_point_beyond_i64_is_exact():
+    # `re as i64` saturated at 2**63 - 1, so the point 1e19 was moved off the
+    # pole and the residue came back 0.
+    p = ak.ExprPool()
+    z = p.symbol("z")
+    f = 1 / (z / p.integer(10**10) - p.integer(10**9))  # simple pole at 10**19
+    assert str(ak.residue(f, z, complex(1e19, 0))) == "10000000000"
+    assert str(ak.residue(f, z, (10**19, 0))) == "10000000000"

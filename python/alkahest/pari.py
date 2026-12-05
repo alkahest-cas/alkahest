@@ -969,6 +969,7 @@ def elliptic_curve_invariants(
         lo, hi = int(_py(rk[0])), int(_py(rk[1]))
         mw_bounds = (lo, hi)
         pts_g = rk[3]
+        undecided = 0
         for i in range(len(pts_g)):
             pt = tuple(Fraction(c) for c in _py(pts_g[i]))
             if not _on_curve(a, pt):
@@ -976,12 +977,20 @@ def elliptic_curve_invariants(
             try:
                 o = _pic0_order(a, pt)
             except Exception:
-                o = -1  # undecided; do not claim
-            if o is not None and o != -1:
-                raise _mismatch("a Mordell-Weil point has finite order")
+                undecided += 1  # the order is unknown: claim nothing about it
+                o = None
+            else:
+                if o is not None:
+                    raise _mismatch("a Mordell-Weil point has finite order")
             mw_pts.append((pt[0], pt[1]))
         ver["mw_points_on_curve"] = True
-        ver["mw_points_infinite_order_pic0"] = True
+        # Only a claim when Pic^0 decided *every* point has infinite order; a
+        # point whose order computation failed used to be counted as decided.
+        ver["mw_points_infinite_order_pic0"] = undecided == 0
+        if undecided:
+            not_checked.append(
+                f"infinite order of {undecided} Mordell-Weil point(s): Pic^0 order undecided"
+            )
         mw_status = "proven" if lo == hi else "bounds_only"
         if a_status == "proven" and a_rank <= 1 and not (lo <= a_rank <= hi):
             raise _mismatch("analytic rank outside the 2-descent rank bounds")
