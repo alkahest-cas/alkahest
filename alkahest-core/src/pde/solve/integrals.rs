@@ -54,12 +54,12 @@ impl VectorField {
     }
 
     /// `V ξ` is proved zero and `ξ` is not a constant.
-    pub(crate) fn is_integral(&self, xi: ExprId, pool: &ExprPool) -> bool {
+    pub(crate) fn is_integral(&self, pol: &Quadrature, xi: ExprId, pool: &ExprPool) -> bool {
         if free_of(xi, &self.vars, pool) {
             return false;
         }
         match self.apply(xi, pool) {
-            Some(r) => is_zero_with_integrals(r, pool),
+            Some(r) => is_zero_with_integrals(pol, r, pool),
             None => false,
         }
     }
@@ -75,16 +75,18 @@ pub(crate) struct IntegralSearch<'a> {
     pub found: Vec<ExprId>,
     rows: Vec<Vec<ExprId>>,
     taken: HashSet<String>,
+    pol: &'a Quadrature,
     pub notes: Vec<String>,
 }
 
 impl<'a> IntegralSearch<'a> {
-    pub(crate) fn new(field: &'a VectorField, taken: HashSet<String>) -> Self {
+    pub(crate) fn new(field: &'a VectorField, taken: HashSet<String>, pol: &'a Quadrature) -> Self {
         IntegralSearch {
             field,
             found: Vec::new(),
             rows: Vec::new(),
             taken,
+            pol,
             notes: Vec::new(),
         }
     }
@@ -93,7 +95,7 @@ impl<'a> IntegralSearch<'a> {
     /// ones already kept.
     pub(crate) fn offer(&mut self, xi: ExprId, how: &str, pool: &ExprPool) -> bool {
         let xi = simp(xi, pool);
-        if self.found.contains(&xi) || !self.field.is_integral(xi, pool) {
+        if self.found.contains(&xi) || !self.field.is_integral(self.pol, xi, pool) {
             return false;
         }
         let Some(row) = self.field.jacobian_row(xi, pool) else {
@@ -174,6 +176,7 @@ impl<'a> IntegralSearch<'a> {
     /// the integrals already found.
     fn pair_integral(&mut self, i: usize, j: usize, pool: &ExprPool) -> Vec<ExprId> {
         let f = self.field;
+        let pol = self.pol;
         let (zi, zj) = (f.vars[i], f.vars[j]);
         if f.comps[j] == pool.integer(0) {
             return Vec::new();
@@ -201,7 +204,7 @@ impl<'a> IntegralSearch<'a> {
                     continue;
                 }
                 let c = fresh_symbol("__pde_k", &mut self.taken, pool);
-                let Some(zk_of) = isolate_one(sub(xi, c, pool), zk, pool) else {
+                let Some(zk_of) = isolate_one(pol, sub(xi, c, pool), zk, pool) else {
                     continue;
                 };
                 ratio = simp(subs1(ratio, zk, zk_of, pool), pool);
@@ -240,7 +243,7 @@ impl<'a> IntegralSearch<'a> {
         };
         if !contains(ratio, zj, pool) {
             push(
-                quad(ratio, zi, pool).map(|q| sub(zj, q, pool)),
+                quad(pol, ratio, zi, pool).map(|q| sub(zj, q, pool)),
                 &mut constants,
             );
             push(
@@ -248,38 +251,38 @@ impl<'a> IntegralSearch<'a> {
                 &mut constants,
             );
         } else if let Some((a, b)) =
-            separate(ratio, zi, zj, pool).or_else(|| separate_by_value(ratio, zi, zj, pool))
+            separate(ratio, zi, zj, pool).or_else(|| separate_by_value(pol, ratio, zi, zj, pool))
         {
             // dzⱼ/dzᵢ = A(zᵢ)·B(zⱼ): ∫ dzⱼ/B − ∫ A dzᵢ.
             let rb = recip(b, pool);
-            if let (Some(ib), Some(ia)) = (quad(rb, zj, pool), quad(a, zi, pool)) {
+            if let (Some(ib), Some(ia)) = (quad(pol, rb, zj, pool), quad(pol, a, zi, pool)) {
                 push(Some(sub(ib, ia, pool)), &mut constants);
             }
             if let (Some(ib), Some(ia)) = (unevaluated(rb, zj, pool), unevaluated(a, zi, pool)) {
                 push(Some(sub(ib, ia, pool)), &mut constants);
             }
         } else {
-            for c in linear_or_bernoulli(ratio, zi, zj, pool) {
+            for c in linear_or_bernoulli(pol, ratio, zi, zj, pool) {
                 push(Some(c), &mut constants);
             }
-            for c in linear_argument(ratio, zi, zj, pool) {
+            for c in linear_argument(pol, ratio, zi, zj, pool) {
                 push(Some(c), &mut constants);
             }
             // cⱼ dzᵢ − cᵢ dzⱼ = 0: exact, or exact after μ(zᵢ) / μ(zⱼ).
-            for c in exact_with_factor(cj, neg(ci, pool), zi, zj, pool) {
+            for c in exact_with_factor(pol, cj, neg(ci, pool), zi, zj, pool) {
                 push(Some(c), &mut constants);
             }
             // The same on the cancelled numerator / denominator of the ratio
             // (the field may have been normalised by a coefficient).
             if let Ok((nu, de)) = crate::poly::cancel::together_parts(ratio, vec![zi, zj], pool) {
                 if de != ci || nu != cj {
-                    for c in exact_with_factor(nu, neg(de, pool), zi, zj, pool) {
+                    for c in exact_with_factor(pol, nu, neg(de, pool), zi, zj, pool) {
                         push(Some(c), &mut constants);
                     }
                 }
             }
             if constants.is_empty() && !has_undefined(ratio, pool) {
-                for c in super::riccati::riccati_integrals(ratio, zi, zj, pool) {
+                for c in super::riccati::riccati_integrals(pol, ratio, zi, zj, pool) {
                     push(Some(c), &mut constants);
                 }
             }
@@ -295,7 +298,7 @@ impl<'a> IntegralSearch<'a> {
                             SolutionForm::Explicit(y) => sub(y, zj, pool),
                             SolutionForm::Implicit(g) => g,
                         };
-                        if let Some(cv) = isolate_one(rel, c1, pool) {
+                        if let Some(cv) = isolate_one(pol, rel, c1, pool) {
                             push(Some(cv), &mut constants);
                             break;
                         }
@@ -313,7 +316,13 @@ impl<'a> IntegralSearch<'a> {
 /// `dzⱼ/dzᵢ = P zⱼ + Q` (linear) or `P zⱼ + Q zⱼ^m` (Bernoulli, `m`
 /// possibly symbolic): integrating factor, with unevaluated integrals where
 /// the quadratures do not close.  Returns first-integral candidates.
-fn linear_or_bernoulli(ratio: ExprId, zi: ExprId, zj: ExprId, pool: &ExprPool) -> Vec<ExprId> {
+fn linear_or_bernoulli(
+    pol: &Quadrature,
+    ratio: ExprId,
+    zi: ExprId,
+    zj: ExprId,
+    pool: &ExprPool,
+) -> Vec<ExprId> {
     let mut out = Vec::new();
     let ratio = crate::simplify::engine::simplify_expanded(ratio, pool).value;
     let terms = match pool.get(ratio) {
@@ -359,7 +368,7 @@ fn linear_or_bernoulli(ratio: ExprId, zi: ExprId, zj: ExprId, pool: &ExprPool) -
             return out;
         }
         if let Some(prev) = m_exp {
-            if !is_zero(sub(prev, m, pool), pool) {
+            if !is_zero(pol, sub(prev, m, pool), pool) {
                 return out;
             }
         }
@@ -372,7 +381,7 @@ fn linear_or_bernoulli(ratio: ExprId, zi: ExprId, zj: ExprId, pool: &ExprPool) -
         (Some(m), true) => {
             // w = zj^(1−m): w' = (1−m) P w + (1−m) R
             let one_m = simp(sub(pool.integer(1), m, pool), pool);
-            if is_zero(one_m, pool) {
+            if is_zero(pol, one_m, pool) {
                 return out;
             }
             (
@@ -392,7 +401,7 @@ fn linear_or_bernoulli(ratio: ExprId, zi: ExprId, zj: ExprId, pool: &ExprPool) -
         let ip = if unev {
             unevaluated(pz, zi, pool)
         } else {
-            quad(pz, zi, pool)
+            quad(pol, pz, zi, pool)
         };
         let Some(ip) = ip else { continue };
         let mu = simp(pool.func("exp", vec![neg(ip, pool)]), pool);
@@ -400,7 +409,7 @@ fn linear_or_bernoulli(ratio: ExprId, zi: ExprId, zj: ExprId, pool: &ExprPool) -
         let iq = if unev {
             unevaluated(integrand, zi, pool)
         } else {
-            quad(integrand, zi, pool)
+            quad(pol, integrand, zi, pool)
         };
         let Some(iq) = iq else { continue };
         out.push(simp(sub(pool.mul(vec![w, mu]), iq, pool), pool));
@@ -410,12 +419,18 @@ fn linear_or_bernoulli(ratio: ExprId, zi: ExprId, zj: ExprId, pool: &ExprPool) -
 
 /// `dzⱼ/dzᵢ = F(κ zᵢ + zⱼ)`: with `L = κ zᵢ + zⱼ`, `dL/dzᵢ = κ + F(L)` is
 /// separable, giving `∫ dL/(κ + F(L)) − zᵢ`.
-fn linear_argument(ratio: ExprId, zi: ExprId, zj: ExprId, pool: &ExprPool) -> Vec<ExprId> {
+fn linear_argument(
+    pol: &Quadrature,
+    ratio: ExprId,
+    zi: ExprId,
+    zj: ExprId,
+    pool: &ExprPool,
+) -> Vec<ExprId> {
     let mut out = Vec::new();
     let (Some(ri), Some(rj)) = (d(ratio, zi, pool), d(ratio, zj, pool)) else {
         return out;
     };
-    if is_zero(rj, pool) || is_zero(ri, pool) {
+    if is_zero(pol, rj, pool) || is_zero(pol, ri, pool) {
         return out;
     }
     let kappa = simp(div(ri, rj, pool), pool);
@@ -437,9 +452,12 @@ fn linear_argument(ratio: ExprId, zi: ExprId, zj: ExprId, pool: &ExprPool) -> Ve
     }
     let integrand = recip(pool.add(vec![kappa, fl]), pool);
     let lv = pool.add(vec![pool.mul(vec![kappa, zi]), zj]);
-    for q in [quad(integrand, l, pool), unevaluated(integrand, l, pool)]
-        .into_iter()
-        .flatten()
+    for q in [
+        quad(pol, integrand, l, pool),
+        unevaluated(integrand, l, pool),
+    ]
+    .into_iter()
+    .flatten()
     {
         out.push(simp(sub(subs1(q, l, lv, pool), zi, pool), pool));
     }
@@ -448,26 +466,33 @@ fn linear_argument(ratio: ExprId, zi: ExprId, zj: ExprId, pool: &ExprPool) -> Ve
 
 /// `M dzᵢ + N dzⱼ = 0`: the potential when exact, or after an integrating
 /// factor depending on `zᵢ` or `zⱼ` alone.
-fn exact_with_factor(m: ExprId, n: ExprId, zi: ExprId, zj: ExprId, pool: &ExprPool) -> Vec<ExprId> {
+fn exact_with_factor(
+    pol: &Quadrature,
+    m: ExprId,
+    n: ExprId,
+    zi: ExprId,
+    zj: ExprId,
+    pool: &ExprPool,
+) -> Vec<ExprId> {
     let mut out = Vec::new();
     let (Some(my), Some(nx)) = (d(m, zj, pool), d(n, zi, pool)) else {
         return out;
     };
     let diff = simp(sub(my, nx, pool), pool);
     let mut factors: Vec<ExprId> = Vec::new();
-    if is_zero(diff, pool) {
+    if is_zero(pol, diff, pool) {
         factors.push(pool.integer(1));
     } else {
         // μ(zᵢ): μ′/μ = (M_y − N_x)/N;  μ(zⱼ): μ′/μ = (N_x − M_y)/M.
         let gi = simp(div(diff, n, pool), pool);
         if !contains(gi, zj, pool) {
-            if let Some(ig) = integrate(gi, zi, pool) {
+            if let Some(ig) = integrate(pol, gi, zi, pool) {
                 factors.push(simp(pool.func("exp", vec![ig]), pool));
             }
         }
         let gj = simp(div(neg(diff, pool), m, pool), pool);
         if !contains(gj, zi, pool) {
-            if let Some(ig) = integrate(gj, zj, pool) {
+            if let Some(ig) = integrate(pol, gj, zj, pool) {
                 factors.push(simp(pool.func("exp", vec![ig]), pool));
             }
         }
@@ -475,17 +500,17 @@ fn exact_with_factor(m: ExprId, n: ExprId, zi: ExprId, zj: ExprId, pool: &ExprPo
     for mu in factors {
         let mm = simp(pool.mul(vec![mu, m]), pool);
         let nn = simp(pool.mul(vec![mu, n]), pool);
-        let Some(p) = quad(mm, zi, pool) else {
+        let Some(p) = quad(pol, mm, zi, pool) else {
             continue;
         };
         let Some(dp) = d(p, zj, pool) else { continue };
         let rest = simp(sub(nn, dp, pool), pool);
         let rest = crate::simplify::engine::simplify_expanded(rest, pool).value;
-        if contains(rest, zi, pool) && !is_zero(d(rest, zi, pool).unwrap_or(rest), pool) {
+        if contains(rest, zi, pool) && !is_zero(pol, d(rest, zi, pool).unwrap_or(rest), pool) {
             continue;
         }
         let rest = simp(subs1(rest, zi, pool.integer(1), pool), pool);
-        let Some(q) = quad(rest, zj, pool) else {
+        let Some(q) = quad(pol, rest, zj, pool) else {
             continue;
         };
         out.push(simp(pool.add(vec![p, q]), pool));
@@ -521,6 +546,7 @@ fn separate(ratio: ExprId, zi: ExprId, zj: ExprId, pool: &ExprPool) -> Option<(E
 /// (`(y + 1)·f(x)` written as a sum): `B = ratio(zᵢ := c)`,
 /// `A = ratio / B`, accepted when `A` is free of `zⱼ`.
 fn separate_by_value(
+    pol: &Quadrature,
     ratio: ExprId,
     zi: ExprId,
     zj: ExprId,
@@ -528,7 +554,7 @@ fn separate_by_value(
 ) -> Option<(ExprId, ExprId)> {
     for c in [1i64, 2, 0] {
         let b = simp(subs1(ratio, zi, pool.integer(c), pool), pool);
-        if is_zero(b, pool) || !contains(b, zj, pool) {
+        if is_zero(pol, b, pool) || !contains(b, zj, pool) {
             continue;
         }
         let a = simp(div(ratio, b, pool), pool);
@@ -775,6 +801,7 @@ mod tests {
     #[ignore]
     fn debug_linear_characteristic() {
         let pool = ExprPool::new();
+        let pol = Quadrature::standard();
         let x = pool.symbol("x", Domain::Real);
         let y = pool.symbol("y", Domain::Real);
         let mut syms = std::collections::HashMap::new();
@@ -786,9 +813,9 @@ mod tests {
             let ratio = crate::parse::parse(src, &pool, &mut syms).unwrap();
             let field = VectorField::new(vec![x, y], vec![pool.integer(1), ratio], &pool);
             let cands = if src.contains("f(") {
-                linear_or_bernoulli(ratio, x, y, &pool)
+                linear_or_bernoulli(&pol, ratio, x, y, &pool)
             } else {
-                super::super::riccati::riccati_integrals(ratio, x, y, &pool)
+                super::super::riccati::riccati_integrals(&pol, ratio, x, y, &pool)
             };
             for c in cands {
                 let r = field.apply(c, &pool).unwrap();
@@ -796,9 +823,9 @@ mod tests {
                     "CAND {}\n  V = {}\n  zero = {}",
                     pool.display(c),
                     pool.display(r),
-                    field.is_integral(c, &pool)
+                    field.is_integral(&pol, c, &pool)
                 );
-                let mut search = IntegralSearch::new(&field, Default::default());
+                let mut search = IntegralSearch::new(&field, Default::default(), &pol);
                 eprintln!("  offer = {}", search.offer(c, "test", &pool));
                 let row = field.jacobian_row(c, &pool).unwrap();
                 let inst: Vec<ExprId> = row
@@ -820,13 +847,14 @@ mod tests {
     #[test]
     fn linear_characteristic_with_arbitrary_coefficients() {
         let pool = ExprPool::new();
+        let pol = Quadrature::standard();
         let x = pool.symbol("x", Domain::Real);
         let y = pool.symbol("y", Domain::Real);
         let f = pool.func("f", vec![x]);
         let g = pool.func("g", vec![x]);
         let ratio = pool.add(vec![pool.mul(vec![y, f]), g]);
         let field = VectorField::new(vec![x, y], vec![pool.integer(1), ratio], &pool);
-        let cands = linear_or_bernoulli(ratio, x, y, &pool);
-        assert!(cands.iter().any(|&c| field.is_integral(c, &pool)));
+        let cands = linear_or_bernoulli(&pol, ratio, x, y, &pool);
+        assert!(cands.iter().any(|&c| field.is_integral(&pol, c, &pool)));
     }
 }
