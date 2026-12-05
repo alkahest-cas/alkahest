@@ -40,7 +40,6 @@ use crate::eval::symbols::collect_free_symbols;
 use crate::eval::{eval_complex_f64, ComplexF64};
 use crate::kernel::{ExprId, ExprPool};
 use crate::matrix::Matrix;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -223,43 +222,24 @@ impl crate::errors::AlkahestError for MatrixExpRefusal {
     }
 }
 
-thread_local! {
-    /// The refusal behind the `UnsupportedField` the current thread is about to
-    /// return, when that error is a matrix-exponential refusal rather than the
-    /// thing its variant usually means.
-    static LAST_REFUSAL: RefCell<Option<MatrixExpRefusal>> = const { RefCell::new(None) };
-}
-
 /// Take the matrix-exponential refusal recorded by the most recent
 /// [`matrix_exponential`](crate::matrix::matrix_exponential) call on this
 /// thread, if it made one. Clears it.
 pub fn take_matrix_exp_refusal() -> Option<MatrixExpRefusal> {
-    LAST_REFUSAL.with(|c| c.borrow_mut().take())
+    crate::matrix::report::take_exp()
 }
 
-pub(crate) fn record_refusal(reason: ExpRefusalReason, detail: String) {
+/// Record a refusal in `report`.
+pub(crate) fn record_refusal(
+    report: &mut crate::matrix::report::MatrixReport,
+    reason: ExpRefusalReason,
+    detail: String,
+) {
     // A refusal recorded here is the *whole* explanation of the error about to
     // be returned; a zero-test refusal left over from an inner elimination
     // would otherwise be picked up by the bindings for the same variant.
-    crate::matrix::zero_test::forget_refusal();
-    LAST_REFUSAL.with(|c| *c.borrow_mut() = Some(MatrixExpRefusal { reason, detail }));
-}
-
-/// Drop any refusal left on this thread, so a later, unrelated
-/// `UnsupportedField` cannot inherit `E-LINALG-011`.
-pub(crate) fn forget_refusal() {
-    LAST_REFUSAL.with(|c| *c.borrow_mut() = None);
-    LAST_CONDITIONS.with(|c| c.borrow_mut().clear());
-}
-
-thread_local! {
-    /// Eigenvalue gaps the most recent successful `matrix_exponential` divided
-    /// by without being able to settle them.
-    static LAST_CONDITIONS: RefCell<Vec<ExprId>> = const { RefCell::new(Vec::new()) };
-}
-
-pub(crate) fn record_side_conditions(gaps: Vec<ExprId>) {
-    LAST_CONDITIONS.with(|c| *c.borrow_mut() = gaps);
+    report.forget_zero_test();
+    report.refuse_exp(MatrixExpRefusal { reason, detail });
 }
 
 /// The hypotheses the matrix returned by the most recent
@@ -288,12 +268,10 @@ pub(crate) fn record_side_conditions(gaps: Vec<ExprId>) {
 /// means every gap divided by was *proven* non-zero — not that none was looked
 /// at.
 pub fn take_matrix_exp_side_conditions() -> Vec<crate::deriv::SideCondition> {
-    LAST_CONDITIONS.with(|c| {
-        std::mem::take(&mut *c.borrow_mut())
-            .into_iter()
-            .map(crate::deriv::SideCondition::NonZero)
-            .collect()
-    })
+    crate::matrix::report::take_exp_conditions()
+        .into_iter()
+        .map(crate::deriv::SideCondition::NonZero)
+        .collect()
 }
 
 pub(crate) fn spectrum_unconfirmed(n: usize) -> String {

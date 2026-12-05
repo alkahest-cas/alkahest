@@ -9,6 +9,7 @@ use crate::matrix::eigen::{
     m_minus_lambda_scaled, KernelFailure, KnownSingular,
 };
 use crate::matrix::normal_form::{smith_form_poly, PolyMatrixQ, RatUniPoly};
+use crate::matrix::report::{self, published, MatrixReport};
 use crate::matrix::{exp_gate, putzer, spectrum, zero_test, Matrix, MatrixError};
 use crate::poly::unipoly::UniPoly;
 use crate::poly::{factor_univariate_z, FactorError};
@@ -169,9 +170,18 @@ impl crate::errors::AlkahestError for LinearAlgebraError {
 /// told a caller nothing about the one remediation that works (substitute
 /// concrete values for the parameters).
 pub fn nullspace_basis(m: &Matrix, pool: &ExprPool) -> Result<Vec<Matrix>, LinearAlgebraError> {
+    published(|r| nullspace_basis_with(m, pool, r))
+}
+
+pub(crate) fn nullspace_basis_with(
+    m: &Matrix,
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> Result<Vec<Matrix>, LinearAlgebraError> {
     // An arbitrary matrix: nothing is known about its determinant, so the 2×2
     // fast path has to establish singularity or refuse. See [`KnownSingular`].
-    kernel_column_basis(m, pool, KnownSingular::No).map_err(|f| kernel_failure_to_error(f, pool))
+    kernel_column_basis(m, pool, KnownSingular::No)
+        .map_err(|f| kernel_failure_to_error(f, pool, report))
 }
 
 /// Report a [`KernelFailure`] in this module's error vocabulary.
@@ -184,9 +194,13 @@ pub fn nullspace_basis(m: &Matrix, pool: &ExprPool) -> Result<Vec<Matrix>, Linea
 /// [`LinearAlgebraError::KernelFailed`] is *not* a carrier — it has ~30 call
 /// sites and no way to tell which one a stale thread-local refusal belongs to,
 /// so a genuine kernel failure can never pick up this code by accident.
-fn kernel_failure_to_error(f: KernelFailure, pool: &ExprPool) -> LinearAlgebraError {
+fn kernel_failure_to_error(
+    f: KernelFailure,
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> LinearAlgebraError {
     match f {
-        KernelFailure::Undecidable(e) => inconclusive(pool, e),
+        KernelFailure::Undecidable(e) => inconclusive(pool, e, report),
     }
 }
 
@@ -202,15 +216,15 @@ fn kernel_failure_to_error(f: KernelFailure, pool: &ExprPool) -> LinearAlgebraEr
 /// they all hold, and an upper bound everywhere (rank cannot rise under
 /// specialisation).
 pub fn rank(m: &Matrix, pool: &ExprPool) -> Result<usize, LinearAlgebraError> {
-    Ok(row_echelon_pivots(m, pool)?.pivot_cols.len())
+    published(|r| rank_with(m, pool, r))
 }
 
-thread_local! {
-    /// Non-constant pivots divided by in the most recent symbolic
-    /// row-echelon elimination ([`rank`], [`rref`], [`column_space_basis`],
-    /// [`row_space_basis`]) on this thread.
-    static RANK_SIDE_CONDITIONS: std::cell::RefCell<Vec<ExprId>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+pub(crate) fn rank_with(
+    m: &Matrix,
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> Result<usize, LinearAlgebraError> {
+    Ok(row_echelon_pivots(m, pool, report)?.pivot_cols.len())
 }
 
 /// The hypotheses the most recent [`rank`] / [`rref`] /
@@ -229,22 +243,28 @@ thread_local! {
 /// [`take_matrix_inverse_side_conditions`]: `rank` returns a bare `usize`.
 /// Consuming, so one call's hypotheses cannot be read as a later call's.
 pub fn take_matrix_rank_side_conditions() -> Vec<crate::deriv::SideCondition> {
-    RANK_SIDE_CONDITIONS.with(|c| {
-        std::mem::take(&mut *c.borrow_mut())
-            .into_iter()
-            .map(crate::deriv::SideCondition::NonZero)
-            .collect()
-    })
+    report::take_rank_conditions()
+        .into_iter()
+        .map(crate::deriv::SideCondition::NonZero)
+        .collect()
 }
 
 /// Reduced row echelon form of `m`.
 pub fn rref(m: &Matrix, pool: &ExprPool) -> Result<Matrix, LinearAlgebraError> {
-    Ok(row_echelon_pivots(m, pool)?.echelon)
+    published(|r| Ok(row_echelon_pivots(m, pool, r)?.echelon))
 }
 
 /// Basis of the column space of `m` (original pivot columns).
 pub fn column_space_basis(m: &Matrix, pool: &ExprPool) -> Result<Vec<Matrix>, LinearAlgebraError> {
-    let rref = row_echelon_pivots(m, pool)?;
+    published(|r| column_space_basis_with(m, pool, r))
+}
+
+fn column_space_basis_with(
+    m: &Matrix,
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> Result<Vec<Matrix>, LinearAlgebraError> {
+    let rref = row_echelon_pivots(m, pool, report)?;
     Ok(rref
         .pivot_cols
         .iter()
@@ -270,7 +290,15 @@ pub fn column_space_basis(m: &Matrix, pool: &ExprPool) -> Result<Vec<Matrix>, Li
 /// untouched by row operations, so [`column_space_basis`] correctly returns
 /// columns of `m`.)
 pub fn row_space_basis(m: &Matrix, pool: &ExprPool) -> Result<Vec<Matrix>, LinearAlgebraError> {
-    let rref = row_echelon_pivots(m, pool)?;
+    published(|r| row_space_basis_with(m, pool, r))
+}
+
+pub(crate) fn row_space_basis_with(
+    m: &Matrix,
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> Result<Vec<Matrix>, LinearAlgebraError> {
+    let rref = row_echelon_pivots(m, pool, report)?;
     Ok(rref
         .pivot_row_flags
         .iter()
@@ -291,10 +319,14 @@ struct RowEchelonInfo {
     echelon: Matrix,
 }
 
-fn row_echelon_pivots(m: &Matrix, pool: &ExprPool) -> Result<RowEchelonInfo, LinearAlgebraError> {
+fn row_echelon_pivots(
+    m: &Matrix,
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> Result<RowEchelonInfo, LinearAlgebraError> {
     // Cleared on entry, including the rational early return: a stale condition
     // read as this call's would attach a hypothesis to the wrong answer.
-    RANK_SIDE_CONDITIONS.with(|c| c.borrow_mut().clear());
+    report.clear_rank_conditions();
     let rows = m.rows;
     let cols = m.cols;
     if let Some(grid) = matrix_to_rational_grid(m, pool) {
@@ -321,7 +353,7 @@ fn row_echelon_pivots(m: &Matrix, pool: &ExprPool) -> Result<RowEchelonInfo, Lin
         if r_at >= rows {
             break;
         }
-        let Some((pr, piv)) = find_pivot(&mut a, r_at, rows, c, pool)? else {
+        let Some((pr, piv)) = find_pivot(&mut a, r_at, rows, c, pool, report)? else {
             continue;
         };
         if pr != r_at {
@@ -330,12 +362,7 @@ fn row_echelon_pivots(m: &Matrix, pool: &ExprPool) -> Result<RowEchelonInfo, Lin
         // Proven not the zero function; still a hypothesis at a point unless
         // it is a non-zero rational constant.
         if expr_to_rational_strict(piv, pool).is_none() {
-            RANK_SIDE_CONDITIONS.with(|c| {
-                let mut v = c.borrow_mut();
-                if !v.contains(&piv) {
-                    v.push(piv);
-                }
-            });
+            report.assume_pivot_nonzero(piv);
         }
         let inv_p = simplify(pool.pow(piv, pool.integer(-1_i32)), pool).value;
         for cc in 0..cols {
@@ -391,6 +418,7 @@ fn find_pivot(
     rows: usize,
     c: usize,
     pool: &ExprPool,
+    report: &mut MatrixReport,
 ) -> Result<Option<(usize, ExprId)>, LinearAlgebraError> {
     let zero = pool.integer(0_i32);
     let mut undecided: Option<ExprId> = None;
@@ -404,7 +432,7 @@ fn find_pivot(
     }
     match undecided {
         None => Ok(None),
-        Some(e) => Err(inconclusive(pool, e)),
+        Some(e) => Err(inconclusive(pool, e, report)),
     }
 }
 
@@ -418,18 +446,18 @@ fn find_pivot(
 /// [`take_zero_test_refusal`](crate::matrix::take_zero_test_refusal), which is
 /// how bindings recover the specific `E-LINALG-010`. Same shape as
 /// [`crate::calculus::limits::last_budget_trip`].
-fn inconclusive(pool: &ExprPool, e: ExprId) -> LinearAlgebraError {
-    zero_test::record_refusal(pool, e, zero_test::RefusalSite::Pivot);
+fn inconclusive(pool: &ExprPool, e: ExprId, report: &mut MatrixReport) -> LinearAlgebraError {
+    report.refuse_zero_test(zero_test::refusal(pool, e, zero_test::RefusalSite::Pivot));
     LinearAlgebraError::UnsupportedField
 }
 
 /// [`LinearAlgebraError::UnsupportedField`] for its other meaning: entries that
 /// are not the rational constants a Smith-based decomposition needs.
 ///
-/// Clears any recorded zero-test refusal, so this error is never re-attributed
-/// to an undecided entry left behind by an earlier call on this thread.
-fn unsupported_field() -> LinearAlgebraError {
-    zero_test::forget_refusal();
+/// Clears any zero-test refusal recorded earlier in this call, so this error is
+/// never re-attributed to an undecided entry an inner step gave up on.
+fn unsupported_field(report: &mut MatrixReport) -> LinearAlgebraError {
+    report.forget_zero_test();
     LinearAlgebraError::UnsupportedField
 }
 
@@ -558,6 +586,14 @@ pub fn lu_decomposition(
     m: &Matrix,
     pool: &ExprPool,
 ) -> Result<LuDecomposition, LinearAlgebraError> {
+    published(|r| lu_decomposition_with(m, pool, r))
+}
+
+pub(crate) fn lu_decomposition_with(
+    m: &Matrix,
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> Result<LuDecomposition, LinearAlgebraError> {
     let n = m.rows;
     let cols = m.cols;
     if n == 0 {
@@ -617,12 +653,13 @@ pub fn lu_decomposition(
             perm,
         });
     }
-    expr_lu_decomposition(m, pool)
+    expr_lu_decomposition(m, pool, report)
 }
 
 fn expr_lu_decomposition(
     m: &Matrix,
     pool: &ExprPool,
+    report: &mut MatrixReport,
 ) -> Result<LuDecomposition, LinearAlgebraError> {
     let n = m.rows;
     let cols = m.cols;
@@ -639,7 +676,7 @@ fn expr_lu_decomposition(
     for k in 0..n.min(cols) {
         // Same contract as `find_pivot`: a column is declared pivot-free only
         // when every candidate is *proven* zero.
-        let Some((piv_row, _)) = find_pivot(&mut a, k, n, k, pool)? else {
+        let Some((piv_row, _)) = find_pivot(&mut a, k, n, k, pool, report)? else {
             for j in k..cols {
                 u.set(k, j, a[k][j]);
             }
@@ -719,6 +756,14 @@ pub fn qr_decomposition(
     m: &Matrix,
     pool: &ExprPool,
 ) -> Result<QrDecomposition, LinearAlgebraError> {
+    published(|r| qr_decomposition_with(m, pool, r))
+}
+
+pub(crate) fn qr_decomposition_with(
+    m: &Matrix,
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> Result<QrDecomposition, LinearAlgebraError> {
     let n = m.rows;
     let k = m.cols;
     if k == 0 {
@@ -753,7 +798,7 @@ pub fn qr_decomposition(
                 continue;
             }
             zero_test::ZeroStatus::NonZero => {}
-            zero_test::ZeroStatus::Unknown => return Err(inconclusive(pool, rjj)),
+            zero_test::ZeroStatus::Unknown => return Err(inconclusive(pool, rjj, report)),
         }
         r.set(j, j, rjj);
         let inv = simplify(pool.pow(rjj, pool.integer(-1_i32)), pool).value;
@@ -990,11 +1035,19 @@ fn rational_cholesky(
 /// a symbolic `P` whose rank is undecidable is still returned rather than newly
 /// refused.
 pub fn jordan_form(m: &Matrix, pool: &ExprPool) -> Result<(Matrix, Matrix), LinearAlgebraError> {
+    published(|r| jordan_form_with(m, pool, r))
+}
+
+pub(crate) fn jordan_form_with(
+    m: &Matrix,
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> Result<(Matrix, Matrix), LinearAlgebraError> {
     if m.rows != m.cols {
         return Err(LinearAlgebraError::NonSquare);
     }
     let n = m.rows;
-    let vals = eigen::eigenvalues(m, pool).map_err(map_eigen_err)?;
+    let vals = eigen::eigenvalues_with(m, pool, report).map_err(map_eigen_err)?;
     let mut j_blocks: Vec<Matrix> = Vec::new();
     let mut p_cols: Vec<Matrix> = Vec::new();
     // Columns built by symbolic elimination (as opposed to exactly in a number
@@ -1015,12 +1068,12 @@ pub fn jordan_form(m: &Matrix, pool: &ExprPool) -> Result<(Matrix, Matrix), Line
                 .ok_or(LinearAlgebraError::UnsupportedIrreducibleDegree { degree })?;
             (b, false)
         } else {
-            match symbolic_jordan_blocks(m, lambda, alg_m, &symbolic_cols, pool) {
+            match symbolic_jordan_blocks(m, lambda, alg_m, &symbolic_cols, pool, report) {
                 Ok(b) => (b, true),
                 Err(e) => {
                     match crate::matrix::algebraic::field_jordan_blocks(m, lambda, alg_m, pool) {
                         Some(b) => {
-                            zero_test::forget_refusal();
+                            report.forget_zero_test();
                             (b, false)
                         }
                         None => return Err(e),
@@ -1060,7 +1113,7 @@ pub fn jordan_form(m: &Matrix, pool: &ExprPool) -> Result<(Matrix, Matrix), Line
         )
     };
     if let Some(c) = checked {
-        if matches!(rank(&c, pool), Ok(r) if r < c.cols) {
+        if matches!(rank_with(&c, pool, report), Ok(r) if r < c.cols) {
             return Err(LinearAlgebraError::SingularTransform);
         }
     }
@@ -1077,6 +1130,7 @@ fn symbolic_jordan_blocks(
     alg_m: usize,
     built: &[Matrix],
     pool: &ExprPool,
+    report: &mut MatrixReport,
 ) -> Result<Vec<(usize, Vec<Matrix>)>, LinearAlgebraError> {
     let n = m.rows;
     let mut built = built.to_vec();
@@ -1091,7 +1145,7 @@ fn symbolic_jordan_blocks(
         // `pow` is a power of `A − λI` for an eigenvalue λ, hence singular.
         ker_dims.push(
             kernel_column_basis(&pow, pool, KnownSingular::Yes)
-                .map_err(|f| kernel_failure_to_error(f, pool))?
+                .map_err(|f| kernel_failure_to_error(f, pool, report))?
                 .len(),
         );
     }
@@ -1115,8 +1169,8 @@ fn symbolic_jordan_blocks(
                 .map_err(|_| LinearAlgebraError::KernelFailed)?;
         }
         let bas = kernel_column_basis(&nk, pool, KnownSingular::Yes)
-            .map_err(|f| kernel_failure_to_error(f, pool))?;
-        let chain = chain_generator(&bas, &shifted, sz, &built, pool)?;
+            .map_err(|f| kernel_failure_to_error(f, pool, report))?;
+        let chain = chain_generator(&bas, &shifted, sz, &built, pool, report)?;
         built.extend(chain.iter().cloned());
         out.push((sz, chain));
     }
@@ -1142,6 +1196,7 @@ fn chain_generator(
     sz: usize,
     built: &[Matrix],
     pool: &ExprPool,
+    report: &mut MatrixReport,
 ) -> Result<Vec<Matrix>, LinearAlgebraError> {
     let mut first: Option<Vec<Matrix>> = None;
     for v_top in bas.iter().rev() {
@@ -1165,7 +1220,7 @@ fn chain_generator(
         if first.is_none() {
             first = Some(chain.clone());
         }
-        if extends_independently(built, &chain, pool) {
+        if extends_independently(built, &chain, pool, report) {
             return Ok(chain);
         }
     }
@@ -1179,12 +1234,17 @@ fn chain_generator(
 
 /// Is `built ∪ chain` provably a set of `built.len() + chain.len()` independent
 /// columns?
-fn extends_independently(built: &[Matrix], chain: &[Matrix], pool: &ExprPool) -> bool {
+fn extends_independently(
+    built: &[Matrix],
+    chain: &[Matrix],
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> bool {
     let cols: Vec<Matrix> = built.iter().chain(chain.iter()).cloned().collect();
     let Ok(m) = concatenate_columns(&cols, pool) else {
         return false;
     };
-    matches!(rank(&m, pool), Ok(r) if r == cols.len())
+    matches!(rank_with(&m, pool, report), Ok(r) if r == cols.len())
 }
 
 fn jordan_block_matrix(lambda: ExprId, size: usize, pool: &ExprPool) -> Matrix {
@@ -1229,15 +1289,23 @@ pub fn rational_canonical_form(
     m: &Matrix,
     pool: &ExprPool,
 ) -> Result<(Matrix, Matrix), LinearAlgebraError> {
+    published(|r| rational_canonical_form_with(m, pool, r))
+}
+
+pub(crate) fn rational_canonical_form_with(
+    m: &Matrix,
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> Result<(Matrix, Matrix), LinearAlgebraError> {
     if m.rows != m.cols {
         return Err(LinearAlgebraError::NonSquare);
     }
-    let poly_m = lambda_identity_minus_m_poly(m, pool)?;
+    let poly_m = lambda_identity_minus_m_poly(m, pool, report)?;
     let (s, _u, _v) = smith_form_poly(&poly_m);
-    let factors = invariant_factors_from_smith(&s)?;
-    let c = companion_block_diagonal(&factors, pool)?;
-    let p = frobenius_p_from_cyclic_vectors(m, &factors, pool)?;
-    confirm_similarity(m, &p, &c, pool)?;
+    let factors = invariant_factors_from_smith(&s, report)?;
+    let c = companion_block_diagonal(&factors, pool, report)?;
+    let p = frobenius_p_from_cyclic_vectors(m, &factors, pool, report)?;
+    confirm_similarity(m, &p, &c, pool, report)?;
     Ok((p, c))
 }
 
@@ -1256,6 +1324,7 @@ fn confirm_similarity(
     p: &Matrix,
     c: &Matrix,
     pool: &ExprPool,
+    report: &mut MatrixReport,
 ) -> Result<(), LinearAlgebraError> {
     let n = m.rows;
     if p.rows != n || p.cols != n || c.rows != n || c.cols != n {
@@ -1282,7 +1351,7 @@ fn confirm_similarity(
             }
         }
     }
-    if rank(p, pool)? != n {
+    if rank_with(p, pool, report)? != n {
         return Err(LinearAlgebraError::SingularTransform);
     }
     Ok(())
@@ -1297,6 +1366,7 @@ fn fresh_frobenius_lambda(pool: &ExprPool) -> ExprId {
 fn lambda_identity_minus_m_poly(
     m: &Matrix,
     pool: &ExprPool,
+    report: &mut MatrixReport,
 ) -> Result<PolyMatrixQ, LinearAlgebraError> {
     let _lam = fresh_frobenius_lambda(pool);
     let n = m.rows;
@@ -1316,7 +1386,7 @@ fn lambda_identity_minus_m_poly(
         }
         rows.push(row);
     }
-    PolyMatrixQ::from_nested(rows).map_err(|_| unsupported_field())
+    PolyMatrixQ::from_nested(rows).map_err(|_| unsupported_field(report))
 }
 
 fn expr_to_rat_uni_poly(e: ExprId, pool: &ExprPool) -> Result<RatUniPoly, LinearAlgebraError> {
@@ -1341,7 +1411,10 @@ fn expr_to_rat_uni_poly(e: ExprId, pool: &ExprPool) -> Result<RatUniPoly, Linear
     }
 }
 
-fn invariant_factors_from_smith(s: &PolyMatrixQ) -> Result<Vec<RatUniPoly>, LinearAlgebraError> {
+fn invariant_factors_from_smith(
+    s: &PolyMatrixQ,
+    report: &mut MatrixReport,
+) -> Result<Vec<RatUniPoly>, LinearAlgebraError> {
     let n = s.rows.min(s.cols);
     let mut facs = Vec::new();
     for i in 0..n {
@@ -1351,7 +1424,7 @@ fn invariant_factors_from_smith(s: &PolyMatrixQ) -> Result<Vec<RatUniPoly>, Line
         }
     }
     if facs.is_empty() {
-        return Err(unsupported_field());
+        return Err(unsupported_field(report));
     }
     Ok(facs)
 }
@@ -1370,10 +1443,14 @@ fn invariant_factors_from_smith(s: &PolyMatrixQ) -> Result<Vec<RatUniPoly>, Line
 /// not similar to `M` and generally not even the same rank: on `diag(1, 2)`,
 /// whose single invariant factor is `x²−3x+2`, it produced `[[0,0],[−2,3]]`
 /// with `det = 0` against `det M = 2`.
-fn companion_matrix(f: &RatUniPoly, pool: &ExprPool) -> Result<Matrix, LinearAlgebraError> {
+fn companion_matrix(
+    f: &RatUniPoly,
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> Result<Matrix, LinearAlgebraError> {
     let f = f.clone().trim();
     if f.degree() <= 0 {
-        return Err(unsupported_field());
+        return Err(unsupported_field(report));
     }
     let d = f.degree() as usize;
     let coeffs = f.coeffs.clone();
@@ -1382,7 +1459,7 @@ fn companion_matrix(f: &RatUniPoly, pool: &ExprPool) -> Result<Matrix, LinearAlg
     // same ideal.
     let lead = coeffs[d].clone();
     if lead == 0 {
-        return Err(unsupported_field());
+        return Err(unsupported_field(report));
     }
     let mut c = Matrix::zeros(d, d, pool);
     for i in 0..d - 1 {
@@ -1403,10 +1480,11 @@ fn companion_matrix(f: &RatUniPoly, pool: &ExprPool) -> Result<Matrix, LinearAlg
 fn companion_block_diagonal(
     factors: &[RatUniPoly],
     pool: &ExprPool,
+    report: &mut MatrixReport,
 ) -> Result<Matrix, LinearAlgebraError> {
     let mut blocks = Vec::new();
     for f in factors {
-        blocks.push(companion_matrix(f, pool)?);
+        blocks.push(companion_matrix(f, pool, report)?);
     }
     block_diagonal(&blocks, pool)
 }
@@ -1456,6 +1534,7 @@ fn frobenius_p_from_cyclic_vectors(
     m: &Matrix,
     factors: &[RatUniPoly],
     pool: &ExprPool,
+    report: &mut MatrixReport,
 ) -> Result<Matrix, LinearAlgebraError> {
     let n = m.rows;
     let Some(g) = factors.last() else {
@@ -1465,17 +1544,17 @@ fn frobenius_p_from_cyclic_vectors(
     for f in factors {
         let f = f.clone().trim();
         if f.degree() <= 0 {
-            return Err(unsupported_field());
+            return Err(unsupported_field(report));
         }
         let d = f.degree() as usize;
         let (q, r) = RatUniPoly::div_rem(g, &f);
         if !r.trim().is_zero() {
             // Not a divisibility chain: the Smith diagonal is not a list of
             // invariant factors, so nothing below would mean what it claims.
-            return Err(unsupported_field());
+            return Err(unsupported_field(report));
         }
         let qm = rat_poly_at_matrix(&q, m, pool)?;
-        let chain = cyclic_chain_for_factor(m, &qm, d, n, &cols, pool)?;
+        let chain = cyclic_chain_for_factor(m, &qm, d, n, &cols, pool, report)?;
         cols.extend(chain);
     }
     if cols.len() != n {
@@ -1516,6 +1595,7 @@ fn cyclic_chain_for_factor(
     n: usize,
     built: &[Matrix],
     pool: &ExprPool,
+    report: &mut MatrixReport,
 ) -> Result<Vec<Matrix>, LinearAlgebraError> {
     let mut seeds: Vec<Matrix> = Vec::new();
     for c in 0..n {
@@ -1540,7 +1620,7 @@ fn cyclic_chain_for_factor(
                 .simplify_entries(pool);
             chain.push(cur.clone());
         }
-        if extends_independently(built, &chain, pool) {
+        if extends_independently(built, &chain, pool, report) {
             return Ok(chain);
         }
     }
@@ -1579,6 +1659,14 @@ pub fn minimal_polynomial(
     m: &Matrix,
     pool: &ExprPool,
 ) -> Result<(ExprId, ExprId), LinearAlgebraError> {
+    published(|r| minimal_polynomial_with(m, pool, r))
+}
+
+pub(crate) fn minimal_polynomial_with(
+    m: &Matrix,
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> Result<(ExprId, ExprId), LinearAlgebraError> {
     if m.rows != m.cols {
         return Err(LinearAlgebraError::NonSquare);
     }
@@ -1594,7 +1682,7 @@ pub fn minimal_polynomial(
     );
     divisors.sort_by_key(|p| p.degree());
     for cand in divisors {
-        if matrix_annihilated_by_uni(m, &cand, pool)? {
+        if matrix_annihilated_by_uni(m, &cand, pool, report)? {
             return Ok((uni_poly_to_expr(&cand, lam, pool), lam));
         }
     }
@@ -1626,6 +1714,7 @@ fn matrix_annihilated_by_uni(
     m: &Matrix,
     p: &UniPoly,
     pool: &ExprPool,
+    report: &mut MatrixReport,
 ) -> Result<bool, LinearAlgebraError> {
     let n = m.rows;
     let coeffs = p.coefficients();
@@ -1665,7 +1754,7 @@ fn matrix_annihilated_by_uni(
             zero_test::ZeroStatus::NonZero => return Ok(false),
             // "p(M) might be 0" must not be reported as "p does not annihilate
             // M": that would return a non-minimal polynomial as the minimal one.
-            zero_test::ZeroStatus::Unknown => return Err(inconclusive(pool, entry)),
+            zero_test::ZeroStatus::Unknown => return Err(inconclusive(pool, entry, report)),
         }
     }
     Ok(true)
@@ -1763,7 +1852,16 @@ fn uni_poly_to_expr(p: &UniPoly, lam: ExprId, pool: &ExprPool) -> ExprId {
 /// An open condition is reported; only a condition settled the wrong way is a
 /// refusal.
 pub fn matrix_exponential(m: &Matrix, pool: &ExprPool) -> Result<Matrix, LinearAlgebraError> {
-    exp_gate::forget_refusal();
+    published(|r| matrix_exponential_with(m, pool, r))
+}
+
+pub(crate) fn matrix_exponential_with(
+    m: &Matrix,
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> Result<Matrix, LinearAlgebraError> {
+    report.forget_exp();
+    report.clear_exp_conditions();
     if m.rows != m.cols {
         return Err(LinearAlgebraError::NonSquare);
     }
@@ -1779,18 +1877,19 @@ pub fn matrix_exponential(m: &Matrix, pool: &ExprPool) -> Result<Matrix, LinearA
     // and it settles the `λ_i − λ_j` question by construction — a matrix with a
     // full eigenbasis needs no gap decision at all. It is checked by the same
     // gate as the Putzer route.
-    if let Ok((p, d)) = eigen::diagonalize_inner(m, pool, false) {
+    if let Ok((p, d)) = eigen::diagonalize_inner(m, pool, false, report) {
         let exp_d = diagonal_matrix_exp(&d, pool)?;
-        let inv_p = matrix_inverse(&p, pool).map_err(|_| LinearAlgebraError::SingularTransform)?;
+        let inv_p = matrix_inverse_with(&p, pool, report)
+            .map_err(|_| LinearAlgebraError::SingularTransform)?;
         let candidate = p
             .mul(&exp_d, pool)
             .map_err(|_| LinearAlgebraError::KernelFailed)?
             .mul(&inv_p, pool)
             .map_err(|_| LinearAlgebraError::KernelFailed)?;
-        return gated(m, real_form_entries(candidate, pool), pool);
+        return gated(m, real_form_entries(candidate, pool), pool, report);
     }
 
-    let lambdas = match spectrum_with_multiplicity(m, pool) {
+    let lambdas = match spectrum_with_multiplicity(m, pool, report) {
         Ok(l) => l,
         // A spectrum with an irreducible factor of degree ≥ 3 — `RootOf`
         // eigenvalues, or `A·t` whose parametric characteristic polynomial
@@ -1799,8 +1898,8 @@ pub fn matrix_exponential(m: &Matrix, pool: &ExprPool) -> Result<Matrix, LinearA
         // projectors, computed in each factor's number field.
         Err(e @ LinearAlgebraError::UnsupportedIrreducibleDegree { .. }) => {
             if let Some(candidate) = crate::matrix::algebraic::matrix_exp_by_projectors(m, pool) {
-                spectrum::forget_refusal();
-                return gated(m, real_form_entries(candidate, pool), pool);
+                report.forget_spectrum();
+                return gated(m, real_form_entries(candidate, pool), pool, report);
             }
             return Err(e);
         }
@@ -1810,9 +1909,9 @@ pub fn matrix_exponential(m: &Matrix, pool: &ExprPool) -> Result<Matrix, LinearA
     // into an error, so the list is confirmed *before* anything is built on it.
     match spectrum::confirm_spectrum(m, &lambdas, pool) {
         Ok(check) if check.is_confirmed() => {}
-        Ok(_) => return Err(unconfirmed_spectrum(m.rows)),
+        Ok(_) => return Err(unconfirmed_spectrum(m.rows, report)),
         Err(refusal) => {
-            spectrum::record_refusal(refusal);
+            report.refuse_spectrum(refusal);
             return Err(LinearAlgebraError::UnsupportedIrreducibleDegree { degree: m.rows });
         }
     }
@@ -1827,8 +1926,9 @@ pub fn matrix_exponential(m: &Matrix, pool: &ExprPool) -> Result<Matrix, LinearA
         m,
         real_form_entries(candidate.simplify_entries(pool), pool),
         pool,
+        report,
     )?;
-    exp_gate::record_side_conditions(gaps.assumed_nonzero);
+    report.set_exp_conditions(gaps.assumed_nonzero);
     Ok(out)
 }
 
@@ -1865,11 +1965,16 @@ fn real_form_entries(candidate: Matrix, pool: &ExprPool) -> Matrix {
 /// same reason it is in [`crate::matrix::spectrum`]: an expression the numeric
 /// evaluator does not model is a property of the expression, not evidence
 /// against the answer.
-fn gated(m: &Matrix, candidate: Matrix, pool: &ExprPool) -> Result<Matrix, LinearAlgebraError> {
+fn gated(
+    m: &Matrix,
+    candidate: Matrix,
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> Result<Matrix, LinearAlgebraError> {
     match exp_gate::confirm_matrix_exponential(m, &candidate, pool) {
         Ok(_) => Ok(candidate),
         Err(refusal) => {
-            exp_gate::record_refusal(refusal.reason(), refusal.to_string());
+            exp_gate::record_refusal(report, refusal.reason(), refusal.to_string());
             Err(LinearAlgebraError::UnsupportedField)
         }
     }
@@ -1884,12 +1989,13 @@ fn gated(m: &Matrix, candidate: Matrix, pool: &ExprPool) -> Result<Matrix, Linea
 fn spectrum_with_multiplicity(
     m: &Matrix,
     pool: &ExprPool,
+    report: &mut MatrixReport,
 ) -> Result<Vec<ExprId>, LinearAlgebraError> {
     let n = m.rows;
     if is_triangular(m, pool) {
         return Ok((0..n).map(|i| simplify(m.get(i, i), pool).value).collect());
     }
-    let eigs = eigen::eigenvalues(m, pool).map_err(map_eigen_err)?;
+    let eigs = eigen::eigenvalues_with(m, pool, report).map_err(map_eigen_err)?;
     refuse_root_of_spectrum(eigs.iter().map(|v| v.0), pool)?;
     let mut out = Vec::with_capacity(n);
     for (lam, mult) in eigs {
@@ -1917,8 +2023,9 @@ fn is_triangular(m: &Matrix, pool: &ExprPool) -> bool {
     lower || upper
 }
 
-fn unconfirmed_spectrum(n: usize) -> LinearAlgebraError {
+fn unconfirmed_spectrum(n: usize, report: &mut MatrixReport) -> LinearAlgebraError {
     exp_gate::record_refusal(
+        report,
         exp_gate::ExpRefusalReason::SpectrumUnconfirmed,
         exp_gate::spectrum_unconfirmed(n),
     );
@@ -1968,13 +2075,6 @@ fn apply_row_permutation(m: &Matrix, perm: &[usize]) -> Matrix {
 // Matrix inverse (for similarity transforms)
 // ---------------------------------------------------------------------------
 
-thread_local! {
-    /// The determinant the most recent successful [`matrix_inverse`] divided by
-    /// without being able to settle it at a *point*.
-    static INVERSE_SIDE_CONDITIONS: std::cell::RefCell<Vec<ExprId>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
 /// The hypotheses the matrix returned by the most recent [`matrix_inverse`]
 /// call on this thread rests on, as [`crate::deriv::SideCondition::NonZero`].
 ///
@@ -2011,25 +2111,31 @@ thread_local! {
 ///
 /// Consuming, so one call's hypotheses cannot be read as a later call's.
 pub fn take_matrix_inverse_side_conditions() -> Vec<crate::deriv::SideCondition> {
-    INVERSE_SIDE_CONDITIONS.with(|c| {
-        std::mem::take(&mut *c.borrow_mut())
-            .into_iter()
-            .map(crate::deriv::SideCondition::NonZero)
-            .collect()
-    })
+    report::take_inverse_conditions()
+        .into_iter()
+        .map(crate::deriv::SideCondition::NonZero)
+        .collect()
 }
 
 pub fn matrix_inverse(m: &Matrix, pool: &ExprPool) -> Result<Matrix, MatrixError> {
+    published(|r| matrix_inverse_with(m, pool, r))
+}
+
+pub(crate) fn matrix_inverse_with(
+    m: &Matrix,
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> Result<Matrix, MatrixError> {
     // Cleared unconditionally on entry, including on the early returns below:
     // a stale condition read as this call's would be a hypothesis attached to
     // the wrong answer, which is worse than none.
-    INVERSE_SIDE_CONDITIONS.with(|c| c.borrow_mut().clear());
+    report.clear_inverse_conditions();
     if m.rows != m.cols {
         return Err(MatrixError::NotSquare);
     }
     let n = m.rows;
     let Some(a) = matrix_to_rational_grid(m, pool) else {
-        return symbolic_inverse(m, pool);
+        return symbolic_inverse(m, pool, report);
     };
     let mut aug: Vec<Vec<Rational>> = a
         .into_iter()
@@ -2052,7 +2158,7 @@ pub fn matrix_inverse(m: &Matrix, pool: &ExprPool) -> Result<Matrix, MatrixError
         let Some(pr) = piv else {
             // Rational entries: zero-testing is exact here, so this is a proven
             // singularity and never a refusal — see `singular`.
-            return Err(singular());
+            return Err(singular(report));
         };
         if pr != col {
             aug.swap(pr, col);
@@ -2092,8 +2198,12 @@ pub fn matrix_inverse(m: &Matrix, pool: &ExprPool) -> Result<Matrix, MatrixError
 /// [`MatrixError::SingularMatrix`], whose text states that disjunction; the
 /// second case additionally records a
 /// [`ZeroTestRefusal`](crate::matrix::ZeroTestRefusal) carrying `E-MAT-004`.
-fn symbolic_inverse(m: &Matrix, pool: &ExprPool) -> Result<Matrix, MatrixError> {
-    symbolic_inverse_with(m, pool, true)
+fn symbolic_inverse(
+    m: &Matrix,
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> Result<Matrix, MatrixError> {
+    symbolic_inverse_by(m, pool, true, report)
 }
 
 /// Smallest dimension `symbolic_inverse` sends through `poly_det`. Measured
@@ -2104,10 +2214,11 @@ const POLY_INVERSE_MIN_DIM: usize = 4;
 
 /// [`symbolic_inverse`]; `use_bareiss = false` is the cofactor-only route it
 /// replaced for polynomial entries, kept as the differential tests' reference.
-fn symbolic_inverse_with(
+fn symbolic_inverse_by(
     m: &Matrix,
     pool: &ExprPool,
     use_bareiss: bool,
+    report: &mut MatrixReport,
 ) -> Result<Matrix, MatrixError> {
     let n = m.rows;
     if n == 0 {
@@ -2132,18 +2243,22 @@ fn symbolic_inverse_with(
         None => (simplify_expanded(m.det(pool)?, pool).value, None),
     };
     match zero_test::zero_status(pool, det) {
-        zero_test::ZeroStatus::Zero => return Err(singular()),
+        zero_test::ZeroStatus::Zero => return Err(singular(report)),
         zero_test::ZeroStatus::NonZero => {
             // Proven not the zero *function*. That licenses `adj/det`, and it
             // is all it licenses: on `{det = 0}` there is no inverse. Record
             // the hypothesis unless the determinant is a non-zero rational
             // constant, where there is no locus and nothing to assume.
             if expr_to_rational_strict(det, pool).is_none() {
-                INVERSE_SIDE_CONDITIONS.with(|c| c.borrow_mut().push(det));
+                report.assume_det_nonzero(det);
             }
         }
         zero_test::ZeroStatus::Unknown => {
-            zero_test::record_refusal(pool, det, zero_test::RefusalSite::Determinant);
+            report.refuse_zero_test(zero_test::refusal(
+                pool,
+                det,
+                zero_test::RefusalSite::Determinant,
+            ));
             return Err(MatrixError::SingularMatrix);
         }
     }
@@ -2173,7 +2288,7 @@ fn symbolic_inverse_with(
         }
         rows.push(row);
     }
-    Matrix::new(rows).map_err(|_| singular())
+    Matrix::new(rows).map_err(|_| singular(report))
 }
 
 /// [`MatrixError::SingularMatrix`] for a *proven* singularity.
@@ -2181,8 +2296,8 @@ fn symbolic_inverse_with(
 /// Clears any recorded zero-test refusal so a genuinely singular matrix is
 /// never reported with the undecided-determinant code `E-MAT-004`; see
 /// [`inconclusive`] for the other half of the arrangement.
-fn singular() -> MatrixError {
-    zero_test::forget_refusal();
+fn singular(report: &mut MatrixReport) -> MatrixError {
+    report.forget_zero_test();
     MatrixError::SingularMatrix
 }
 
@@ -2813,10 +2928,11 @@ mod tests {
             vec![p.integer(0_i32), p.integer(2_i32)],
         ])
         .unwrap();
-        let poly_m = lambda_identity_minus_m_poly(&m, &p).unwrap();
+        let report = &mut MatrixReport::default();
+        let poly_m = lambda_identity_minus_m_poly(&m, &p, report).unwrap();
         let (s, _, _) = smith_form_poly(&poly_m);
-        let factors = invariant_factors_from_smith(&s).unwrap();
-        frobenius_p_from_cyclic_vectors(&m, &factors, &p).expect("cyclic P");
+        let factors = invariant_factors_from_smith(&s, report).unwrap();
+        frobenius_p_from_cyclic_vectors(&m, &factors, &p, report).expect("cyclic P");
         let (p_mat, c) = rational_canonical_form(&m, &p).unwrap();
         assert_eq!(p_mat.rows, 2);
         assert_eq!(c.rows, 2);
@@ -3199,14 +3315,12 @@ mod tests {
                 {
                     taken += 1;
                 }
-                INVERSE_SIDE_CONDITIONS.with(|c| c.borrow_mut().clear());
-                let fast = symbolic_inverse_with(&m, &p, true);
-                let fast_side =
-                    INVERSE_SIDE_CONDITIONS.with(|c| std::mem::take(&mut *c.borrow_mut()));
-                INVERSE_SIDE_CONDITIONS.with(|c| c.borrow_mut().clear());
-                let slow = symbolic_inverse_with(&m, &p, false);
-                let slow_side =
-                    INVERSE_SIDE_CONDITIONS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+                let mut fast_report = MatrixReport::default();
+                let fast = symbolic_inverse_by(&m, &p, true, &mut fast_report);
+                let fast_side = fast_report.take_inverse_conditions();
+                let mut slow_report = MatrixReport::default();
+                let slow = symbolic_inverse_by(&m, &p, false, &mut slow_report);
+                let slow_side = slow_report.take_inverse_conditions();
                 assert_eq!(fast, slow, "n={n} seed={seed}");
                 assert_eq!(fast_side, slow_side, "n={n} seed={seed}");
             }
@@ -3255,17 +3369,17 @@ mod tests {
                 let pf = pool();
                 let mf = build(&pf);
                 let t = std::time::Instant::now();
-                let fast = symbolic_inverse_with(&mf, &pf, true);
+                let fast = symbolic_inverse_by(&mf, &pf, true, &mut MatrixReport::default());
                 let t_fast = t.elapsed();
                 let ps = pool();
                 let ms = build(&ps);
                 let t = std::time::Instant::now();
-                let _ = symbolic_inverse_with(&ms, &ps, false);
+                let _ = symbolic_inverse_by(&ms, &ps, false, &mut MatrixReport::default());
                 let t_slow = t.elapsed();
                 // The identity check, in the same pool.
                 assert_eq!(
                     fast,
-                    symbolic_inverse_with(&mf, &pf, false),
+                    symbolic_inverse_by(&mf, &pf, false, &mut MatrixReport::default()),
                     "{label} n={n}"
                 );
                 println!("inverse {label} n={n}: cofactor {t_slow:?}  bareiss {t_fast:?}");

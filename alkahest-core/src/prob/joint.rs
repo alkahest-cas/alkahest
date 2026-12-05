@@ -272,7 +272,10 @@ impl MultivariateNormal {
         super::stash_prob_side_conditions(Vec::new());
         self.check_len(xs, "the point")?;
         let m = self.matrix();
-        let inv = m.inverse(pool).map_err(|e| {
+        let inv = crate::matrix::report::unpublished(|r| {
+            crate::matrix::linear_algebra::matrix_inverse_with(&m, pool, r)
+        })
+        .map_err(|e| {
             ProbError::Unsupported(format!("the covariance matrix could not be inverted: {e}"))
         })?;
         let det = simplify(m.det(pool).expect("square"), pool).value;
@@ -487,7 +490,10 @@ impl MultivariateNormal {
                 .collect(),
         )
         .expect("square");
-        let inv = s22.inverse(pool).map_err(|e| {
+        let inv = crate::matrix::report::unpublished(|r| {
+            crate::matrix::linear_algebra::matrix_inverse_with(&s22, pool, r)
+        })
+        .map_err(|e| {
             ProbError::Unsupported(format!(
                 "conditional: the covariance of the conditioning block could not be inverted: {e}"
             ))

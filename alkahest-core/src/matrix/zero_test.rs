@@ -64,7 +64,6 @@ use crate::simplify::engine::{
     simplify, simplify_expanded, simplify_log_exp, simplify_trig_normal_form,
 };
 use rug::Rational;
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt;
 
@@ -233,31 +232,14 @@ impl crate::errors::AlkahestError for ZeroTestRefusal {
     }
 }
 
-thread_local! {
-    /// The refusal behind the error the current thread is about to return, if
-    /// that error is a zero-test refusal rather than the thing its variant
-    /// usually means.
-    static LAST_REFUSAL: RefCell<Option<ZeroTestRefusal>> = const { RefCell::new(None) };
-}
-
-/// Record `e` as undecided and hand the refusal to the caller to attach to its
-/// own error variant.
-pub(crate) fn record_refusal(pool: &ExprPool, e: ExprId, site: RefusalSite) {
-    let refusal = ZeroTestRefusal {
+/// The refusal for an undecided `e` at `site`, for the caller to record in its
+/// [`MatrixReport`](crate::matrix::report::MatrixReport) beside its own error
+/// variant.
+pub(crate) fn refusal(pool: &ExprPool, e: ExprId, site: RefusalSite) -> ZeroTestRefusal {
+    ZeroTestRefusal {
         entry: pool.display(e).to_string(),
         site,
-    };
-    LAST_REFUSAL.with(|c| *c.borrow_mut() = Some(refusal));
-}
-
-/// Drop any recorded refusal.
-///
-/// Called wherever one of the carrier variants is returned for its *original*
-/// meaning — a genuinely singular matrix, entries that are genuinely not
-/// rational — so that error can never be re-attributed to an undecided zero
-/// test left behind by an earlier call on this thread.
-pub(crate) fn forget_refusal() {
-    LAST_REFUSAL.with(|c| *c.borrow_mut() = None);
+    }
 }
 
 /// Take the refusal behind the error that just came back, if there was one.
@@ -269,9 +251,10 @@ pub(crate) fn forget_refusal() {
 /// refusal; `None` means the variant means what it usually means.
 ///
 /// Consuming, so one refusal is reported once and cannot leak into a later
-/// unrelated error. Thread-local, like the zero test itself.
+/// unrelated error. Thread-local, written once by each public matrix call
+/// that decides it.
 pub fn take_zero_test_refusal() -> Option<ZeroTestRefusal> {
-    LAST_REFUSAL.with(|c| c.borrow_mut().take())
+    crate::matrix::report::take_zero_test()
 }
 
 /// How deep the structural tier looks before handing over to the probe.

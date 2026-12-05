@@ -17,7 +17,7 @@ use crate::diff::undefined::{
 };
 use crate::errors::AlkahestError;
 use crate::kernel::{Domain, ExprId, ExprPool};
-use crate::matrix::{take_matrix_inverse_side_conditions, Matrix};
+use crate::matrix::Matrix;
 use crate::ode::dsolve::contains;
 use crate::ode::dsolve::system::DsolveSystemError;
 use crate::ode::ODE;
@@ -171,14 +171,21 @@ pub fn ode_from_equations(
         resid.push(rest);
     }
     let m = Matrix::new(m_rows).map_err(|e| not_reducible(e.to_string()))?;
-    let inv = m.inverse(pool).map_err(|_| {
-        not_reducible(
-            "the matrix of highest-derivative coefficients is singular: the system is \
-             differential-algebraic, not an explicit ODE system"
-                .to_string(),
-        )
-    })?;
-    let side_conditions = take_matrix_inverse_side_conditions();
+    let mut report = crate::matrix::report::MatrixReport::default();
+    let inv = crate::matrix::linear_algebra::matrix_inverse_with(&m, pool, &mut report).map_err(
+        |_| {
+            not_reducible(
+                "the matrix of highest-derivative coefficients is singular: the system is \
+                 differential-algebraic, not an explicit ODE system"
+                    .to_string(),
+            )
+        },
+    )?;
+    let side_conditions: Vec<crate::deriv::SideCondition> = report
+        .take_inverse_conditions()
+        .into_iter()
+        .map(crate::deriv::SideCondition::NonZero)
+        .collect();
 
     // h_i = − Σ_j inv[i][j]·resid[j]
     let mut state_vars = Vec::new();

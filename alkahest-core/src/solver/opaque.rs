@@ -431,21 +431,12 @@ fn solve_affine_system(
         rhs.push(pool.mul(vec![neg_one, k]));
     }
     let a = crate::matrix::Matrix::new(rows).ok()?;
-    let inv = match crate::matrix::matrix_inverse(&a, pool) {
-        Ok(inv) => inv,
-        Err(_) => {
-            let _ = crate::matrix::take_zero_test_refusal();
-            let _ = crate::matrix::take_matrix_inverse_side_conditions();
-            return None;
-        }
-    };
-    let hyps: Vec<ExprId> = crate::matrix::take_matrix_inverse_side_conditions()
-        .into_iter()
-        .filter_map(|c| match c {
-            crate::deriv::log::SideCondition::NonZero(e) => Some(e),
-            _ => None,
-        })
-        .collect();
+    // The inverse reports to a report of its own: a refusal behind a failed
+    // inverse is not this solve's to report, and its `det ≠ 0` becomes a
+    // hypothesis of the solution below.
+    let mut report = crate::matrix::report::MatrixReport::default();
+    let inv = crate::matrix::linear_algebra::matrix_inverse_with(&a, pool, &mut report).ok()?;
+    let hyps: Vec<ExprId> = report.take_inverse_conditions();
     let sol: Solution = (0..n)
         .map(|i| {
             let terms: Vec<ExprId> = (0..n)
