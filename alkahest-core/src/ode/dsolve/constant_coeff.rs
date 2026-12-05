@@ -16,6 +16,7 @@
 //! [`super::variation`] for the forcing term.  Only the way the basis is found
 //! differs.
 
+use super::cascade::{Cascade, Outcome};
 use super::{
     contains, ddx, exact_roots, is_zero, residual_is_zero, simp, sub, AssumedSign, ConstGen,
     DsolveBranch, DsolveError, OdeInput, SolveCtx,
@@ -88,59 +89,122 @@ pub(crate) fn solve_second_order(
 ) -> Result<Vec<DsolveBranch>, DsolveError> {
     let (coeffs, r) = match extract_linear(input, pool) {
         Ok(v) => v,
-        Err(e) => {
-            // Nonlinear, but free of `y`: `p = y'` makes it first order.
-            if let Some(res) = super::special_linear::solve_y_absent(input, gen, pool)? {
-                return Ok(res);
-            }
-            // `y'' = f(y)` with an elliptic energy integral, or Liouville's
-            // `y'' = a·e^{by}`: the classical inversions, before the `p(y)`
-            // route below can settle for an implicit quadrature.
-            if let Some(res) = super::autonomous::solve_autonomous_special(input, gen, pool)? {
-                return Ok(res);
-            }
-            // Nonlinear and free of `x`: `p(y) = y'` makes it first order.
-            if let Some(res) = super::special_linear::solve_x_absent(input, gen, pool)? {
-                return Ok(res);
-            }
-            return Err(e);
-        }
+        Err(not_linear) => return solve_second_order_nonlinear(input, not_linear, gen, pool),
     };
     let x = input.x;
-
+    // A constant-coefficient equation is settled by its characteristic
+    // polynomial: the basis it gives is complete, so no other class is asked.
     if all_constant(&coeffs, x, pool) {
         return solve_const_coeff(input, &coeffs, r, gen, ctx, pool);
     }
-    // Euler–Cauchy: coeffs[k] = c_k · x^k with c_k constant.
-    if let Some(euler) = try_euler_cauchy(input, &coeffs, r, gen, pool)? {
-        return Ok(euler);
-    }
-    // Airy (`y'' = (a x + b) y`, after removing a constant first-derivative
-    // term) and the Bessel family `x^α Z_ν(β x^γ)`.
-    if let Some(basis) = super::special_linear::airy_basis(&coeffs, x, pool) {
-        let mark = gen.checkpoint();
-        if let Some(res) = compose_from_basis(input, &basis, coeffs[2], r, "airy", gen, pool)? {
+    solve_variable_coefficient(input, &coeffs, r, gen, pool)
+}
+
+/// Nonlinear second order: the three reductions to first order, in order.
+///
+/// | # | class | reduction |
+/// |---|---|---|
+/// | 1 | `y` absent | `p = y'` |
+/// | 2 | autonomous special | `y'' = f(y)` with an elliptic energy integral, or Liouville's `y'' = a·e^{by}`: the classical inversions, before route 3 can settle for an implicit quadrature |
+/// | 3 | `x` absent | `p(y) = y'` |
+///
+/// When none of them recognises the equation the error is the one that sent
+/// it here — it is not linear.
+fn solve_second_order_nonlinear(
+    input: &OdeInput,
+    not_linear: DsolveError,
+    gen: &mut ConstGen,
+    pool: &ExprPool,
+) -> Result<Vec<DsolveBranch>, DsolveError> {
+    type Attempt = fn(&OdeInput, &mut ConstGen, &ExprPool) -> Outcome;
+    const ATTEMPTS: [(&str, Attempt); 3] = [
+        ("y_absent", super::special_linear::solve_y_absent),
+        (
+            "autonomous_special",
+            super::autonomous::solve_autonomous_special,
+        ),
+        ("x_absent", super::special_linear::solve_x_absent),
+    ];
+    let mut cascade = Cascade::new(
+        "nonlinear second-order equation",
+        "no nonlinear second-order class produced a verified solution",
+    );
+    for (class, attempt_fn) in ATTEMPTS {
+        if let Some(res) = cascade.attempt(class, gen, pool, |gen| attempt_fn(input, gen, pool)) {
             return Ok(res);
         }
-        gen.rollback(mark, pool);
     }
-    if let Some(basis) = super::special_linear::bessel_basis(&coeffs, x, pool) {
-        let mark = gen.checkpoint();
-        if let Some(res) = compose_from_basis(input, &basis, coeffs[2], r, "bessel", gen, pool)? {
-            return Ok(res);
-        }
-        gen.rollback(mark, pool);
+    if !cascade.recognised() {
+        return Err(not_linear);
     }
-    // General variable coefficients: one solution by ansatz, the second by
-    // reduction of order, the forcing by variation of parameters.
-    if let Some(res) = try_reduction_of_order(input, &coeffs, r, gen, pool)? {
-        return Ok(res);
-    }
-    Err(DsolveError::Unsupported(
+    cascade.finish()
+}
+
+/// Linear second order with non-constant coefficients.
+///
+/// | # | class | basis |
+/// |---|---|---|
+/// | 1 | Euler–Cauchy | `x^m` from the indicial polynomial |
+/// | 2 | Airy | `y'' = (a x + b) y`, after removing a constant first-derivative term |
+/// | 3 | Bessel | the family `x^α Z_ν(β x^γ)` |
+/// | 4 | reduction of order | one solution by ansatz, the second by quadrature |
+///
+/// Every class runs with its integration constants checkpointed, and a class
+/// whose candidate fails verification *declines with the reason* instead of
+/// ending the cascade or being reported as "no first solution was found".
+fn solve_variable_coefficient(
+    input: &OdeInput,
+    coeffs: &[ExprId],
+    r: ExprId,
+    gen: &mut ConstGen,
+    pool: &ExprPool,
+) -> Result<Vec<DsolveBranch>, DsolveError> {
+    type Attempt = fn(&OdeInput, &[ExprId], ExprId, &mut ConstGen, &ExprPool) -> Outcome;
+    const ATTEMPTS: [(&str, Attempt); 4] = [
+        ("euler_cauchy", try_euler_cauchy),
+        ("airy", try_airy),
+        ("bessel", try_bessel),
+        ("reduction_of_order", try_reduction_of_order),
+    ];
+    let mut cascade = Cascade::new(
         "second-order equation is neither constant-coefficient nor Euler–Cauchy, \
-         and no first solution was found for reduction of order"
-            .to_string(),
-    ))
+         and no first solution was found for reduction of order",
+        "no second-order linear class produced a verified solution",
+    );
+    for (class, attempt_fn) in ATTEMPTS {
+        if let Some(res) = cascade.attempt(class, gen, pool, |gen| {
+            attempt_fn(input, coeffs, r, gen, pool)
+        }) {
+            return Ok(res);
+        }
+    }
+    cascade.finish()
+}
+
+fn try_airy(
+    input: &OdeInput,
+    coeffs: &[ExprId],
+    r: ExprId,
+    gen: &mut ConstGen,
+    pool: &ExprPool,
+) -> Outcome {
+    match super::special_linear::airy_basis(coeffs, input.x, pool) {
+        Some(basis) => compose_from_basis(input, &basis, coeffs[2], r, "airy", gen, pool),
+        None => Outcome::NoMatch,
+    }
+}
+
+fn try_bessel(
+    input: &OdeInput,
+    coeffs: &[ExprId],
+    r: ExprId,
+    gen: &mut ConstGen,
+    pool: &ExprPool,
+) -> Outcome {
+    match super::special_linear::bessel_basis(coeffs, input.x, pool) {
+        Some(basis) => compose_from_basis(input, &basis, coeffs[2], r, "bessel", gen, pool),
+        None => Outcome::NoMatch,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -155,57 +219,92 @@ pub(crate) fn solve_second_order(
 /// and close the forcing with variation of parameters.  Everything after the
 /// ansatz is quadrature, which is why this class only became reachable once
 /// the integrands stopped arriving mangled.
+///
+/// Three ways to a basis are tried in turn, each with its constants
+/// checkpointed; the first decline is the one reported.
 fn try_reduction_of_order(
     input: &OdeInput,
     coeffs: &[ExprId],
     r: ExprId,
     gen: &mut ConstGen,
     pool: &ExprPool,
-) -> Result<Option<Vec<DsolveBranch>>, DsolveError> {
+) -> Outcome {
     let x = input.x;
     if coeffs.len() != 3 || is_zero(coeffs[2], pool) {
-        return Ok(None);
+        return Outcome::NoMatch;
     }
     let a2 = coeffs[2];
     let p = super::normalized(super::div(coeffs[1], a2, pool), pool);
     let q = super::normalized(super::div(coeffs[0], a2, pool), pool);
+    let mut first_decline: Option<DsolveError> = None;
+    // One way to a basis, with its constants released unless it answers.
+    let sub_attempt = |basis: &[ExprId],
+                       method: &'static str,
+                       gen: &mut ConstGen,
+                       why: &mut Option<DsolveError>| {
+        let mark = gen.checkpoint();
+        match compose_from_basis(input, basis, a2, r, method, gen, pool) {
+            Outcome::Solved(b) => return Some(b),
+            Outcome::Declined(e) => {
+                why.get_or_insert(e);
+            }
+            Outcome::NoMatch => {}
+        }
+        gen.rollback(mark, pool);
+        None
+    };
     // Polynomial solutions first (Legendre, Hermite, Laguerre, Chebyshev at
     // integer parameter): two of them are a fundamental system outright.
     let polys = exact_roots::polynomial_solutions(coeffs, x, pool);
     if polys.len() >= 2 && independent(polys[0], polys[1], x, pool) {
-        return compose_from_basis(input, &polys[..2], a2, r, "polynomial_solutions", gen, pool);
+        if let Some(b) = sub_attempt(&polys[..2], "polynomial_solutions", gen, &mut first_decline) {
+            return Outcome::Solved(b);
+        }
     }
     let y1 = match polys.first() {
         Some(&y1) => y1,
-        None => match super::variation::find_first_solution(p, q, x, pool)? {
-            Some(y1) => y1,
-            None => return Ok(None),
+        None => match super::variation::find_first_solution(p, q, x, pool) {
+            Ok(Some(y1)) => y1,
+            Ok(None) => return first_decline.map_or(Outcome::NoMatch, Outcome::Declined),
+            Err(e) => return Outcome::Declined(first_decline.unwrap_or(e)),
         },
     };
-    if let Some(y2) = super::variation::reduction_of_order(y1, p, x, pool)? {
-        let mark = gen.checkpoint();
-        if let Some(res) =
-            compose_from_basis(input, &[y1, y2], a2, r, "reduction_of_order", gen, pool)?
-        {
-            return Ok(Some(res));
+    match super::variation::reduction_of_order(y1, p, x, pool) {
+        Ok(Some(y2)) => {
+            if let Some(b) = sub_attempt(&[y1, y2], "reduction_of_order", gen, &mut first_decline) {
+                return Outcome::Solved(b);
+            }
         }
-        gen.rollback(mark, pool);
+        Ok(None) => {}
+        Err(e) => {
+            first_decline.get_or_insert(e);
+        }
     }
     // The quadrature for y₂ did not close: look for y₂ = w(x)·(polynomial)
     // for a few weights whose logarithmic derivative is rational — `√a₂`
     // gives Chebyshev's `√(1 − x²)·U_{n−1}`.
-    let Some(y2) = weighted_polynomial_solution(coeffs, y1, x, pool)? else {
-        return Ok(None);
-    };
-    compose_from_basis(
-        input,
-        &[y1, y2],
-        a2,
-        r,
-        "weighted_polynomial_solution",
-        gen,
-        pool,
-    )
+    match weighted_polynomial_solution(coeffs, y1, x, pool) {
+        Ok(Some(y2)) => {
+            if let Some(b) = sub_attempt(
+                &[y1, y2],
+                "weighted_polynomial_solution",
+                gen,
+                &mut first_decline,
+            ) {
+                return Outcome::Solved(b);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            first_decline.get_or_insert(e);
+        }
+    }
+    Outcome::Declined(first_decline.unwrap_or_else(|| {
+        DsolveError::Unsupported(format!(
+            "reduction of order: found y1 = {}, but no second, independent solution",
+            pool.display(y1)
+        ))
+    }))
 }
 
 /// A solution `w·u` of `a₂y'' + a₁y' + a₀y = 0`, independent of `y1`, with
@@ -308,14 +407,17 @@ pub(crate) fn solve_higher_order(
     let (coeffs, r) = extract_linear(input, pool)?;
     let x = input.x;
     if !all_constant(&coeffs, x, pool) {
-        if let Some(euler) = try_euler_cauchy(input, &coeffs, r, gen, pool)? {
-            return Ok(euler);
-        }
-        return Err(DsolveError::Unsupported(
+        let mut cascade = Cascade::new(
             "higher-order non-constant-coefficient equations are supported only in \
-             Euler–Cauchy form (coefficient of y^(k) a rational multiple of x^k)"
-                .to_string(),
-        ));
+             Euler–Cauchy form (coefficient of y^(k) a rational multiple of x^k)",
+            "the Euler–Cauchy route did not produce a verified solution",
+        );
+        if let Some(res) = cascade.attempt("euler_cauchy", gen, pool, |gen| {
+            try_euler_cauchy(input, &coeffs, r, gen, pool)
+        }) {
+            return Ok(res);
+        }
+        return cascade.finish();
     }
     solve_const_coeff(input, &coeffs, r, gen, ctx, pool)
 }
@@ -749,7 +851,7 @@ fn try_euler_cauchy(
     r: ExprId,
     gen: &mut ConstGen,
     pool: &ExprPool,
-) -> Result<Option<Vec<DsolveBranch>>, DsolveError> {
+) -> Outcome {
     let x = input.x;
     // Require coeffs[k] = c_k · x^k with rational c_k.
     let mut c: Vec<Rational> = Vec::with_capacity(coeffs.len());
@@ -764,19 +866,19 @@ fn try_euler_cauchy(
             simp(pool.mul(vec![coeff, xnegk]), pool)
         };
         if contains(ck, x, pool) {
-            return Ok(None);
+            return Outcome::NoMatch;
         }
         // A symbolic (but x-free) coefficient means this is not the rational
         // Euler–Cauchy this route handles.  Decline the *class*, not the
         // equation: reduction of order gets its turn next.
         let Some(v) = exact_roots::literal(ck, pool) else {
-            return Ok(None);
+            return Outcome::NoMatch;
         };
         c.push(v);
     }
     let n = c.len() - 1;
     if n == 0 || c[n] == 0 {
-        return Ok(None);
+        return Outcome::NoMatch;
     }
     // Indicial polynomial Σ c_k · m(m−1)…(m−k+1).
     let mut ind = vec![Rational::new(); n + 1];
@@ -795,16 +897,25 @@ fn try_euler_cauchy(
             ind[i] += v.clone() * ck.clone();
         }
     }
-    let roots = exact_roots::exact_roots(&ind, pool)?;
+    let roots = match exact_roots::exact_roots(&ind, pool) {
+        Ok(roots) => roots,
+        Err(e) => return Outcome::Declined(e),
+    };
     let basis = basis_from_roots(&roots, x, true, pool);
     if basis.len() != n {
-        return Ok(None);
+        return Outcome::Declined(DsolveError::Unsupported(format!(
+            "Euler–Cauchy: the roots of the indicial polynomial give {} of the {n} \
+             basis solutions",
+            basis.len()
+        )));
     }
     compose_from_basis(input, &basis, coeffs[n], r, "euler_cauchy", gen, pool)
 }
 
-/// Assemble `y = Σ Cₖ yₖ (+ y_p)` from a fundamental system, verify it, and
-/// wrap it as a branch list.
+/// Assemble `y = Σ Cₖ yₖ (+ y_p)` from a fundamental system and verify it.
+///
+/// A candidate that fails the gate, or a forcing term whose variation of
+/// parameters does not close, is a [`Outcome::Declined`] carrying the reason.
 ///
 /// `leading` is the coefficient of the highest derivative *as it appears in
 /// the equation* — variation of parameters needs the equation in monic form,
@@ -823,7 +934,7 @@ fn compose_from_basis(
     method: &'static str,
     gen: &mut ConstGen,
     pool: &ExprPool,
-) -> Result<Option<Vec<DsolveBranch>>, DsolveError> {
+) -> Outcome {
     let mut constants = Vec::with_capacity(basis.len());
     let mut terms = Vec::with_capacity(basis.len());
     for &b in basis {
@@ -834,15 +945,19 @@ fn compose_from_basis(
     let mut y_expr = simp(pool.add(terms), pool);
     if !is_zero(r, pool) {
         let g = super::div(r, leading, pool);
-        let Some(yp) = super::variation::variation_of_parameters(basis, g, input.x, pool)? else {
-            return Ok(None);
-        };
-        y_expr = simp(pool.add(vec![y_expr, yp]), pool);
+        match super::variation::variation_of_parameters(basis, g, input.x, pool) {
+            Ok(Some(yp)) => y_expr = simp(pool.add(vec![y_expr, yp]), pool),
+            Ok(None) => {
+                return Outcome::Declined(DsolveError::Unsupported(format!(
+                    "{method}: the basis is not a fundamental system (its Wronskian \
+                     vanishes), so variation of parameters does not apply"
+                )))
+            }
+            Err(e) => return Outcome::Declined(e),
+        }
     }
     match residual_is_zero(input, y_expr, &constants, pool) {
-        Ok(()) => Ok(Some(vec![DsolveBranch::explicit(
-            y_expr, constants, method,
-        )])),
-        Err(_) => Ok(None),
+        Ok(()) => Outcome::Solved(DsolveBranch::explicit(y_expr, constants, method)),
+        Err(e) => Outcome::Declined(e),
     }
 }

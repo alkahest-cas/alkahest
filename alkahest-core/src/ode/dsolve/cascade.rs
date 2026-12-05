@@ -117,6 +117,11 @@ impl Cascade {
         None
     }
 
+    /// Did any class recognise the equation (an implicit answer or a decline)?
+    pub(super) fn recognised(&self) -> bool {
+        self.implicit.is_some() || !self.notes.is_empty()
+    }
+
     /// No class answered explicitly: return the implicit answer if there is
     /// one, else the most informative decline the cascade collected.
     pub(super) fn finish(self) -> Result<Vec<DsolveBranch>, DsolveError> {
