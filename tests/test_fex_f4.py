@@ -304,6 +304,60 @@ def test_slot_ops_restrict_every_sample():
         assert names[3] == "id"
 
 
+def test_population_controllers_keep_their_own_baseline():
+    # "population independent controllers": with a moving-average baseline,
+    # each controller averages its own batch rewards.  The baseline used to
+    # be one value shared by the whole population.
+    opts = fex._ControllerOptions(
+        arities=[2, 3],
+        lr=0.05,
+        greedy=0.1,
+        random_steps=0,
+        percentile=0.5,
+        baseline="ewma",
+        baseline_decay=0.9,
+        entropy_weight=0.0,
+        pqt_weight=1.0,
+    )
+    init = [np.zeros(2), np.zeros(3)]
+    a, b = fex._Controller.fresh(init), fex._Controller.fresh(init)
+    es = np.array([[0, 0], [1, 2], [0, 1], [1, 0]])
+    probs = [np.full(2, 0.5), np.full(3, 1 / 3)]
+    a.update(np.zeros(4), probs, es, [], opts)  # every reward 1
+    b.update(np.full(4, 1e4), probs, es, [], opts)  # every reward 1/101
+    assert a.ewma == 1.0
+    assert b.ewma == pytest.approx(1 / 101)
+
+
+def test_stall_counter_restarts_when_a_curriculum_stage_opens():
+    # One skeleton in the whole restricted space: it is found at once and
+    # nothing new appears afterwards.  With curriculum=3 the second stage
+    # opens at epoch 3, and the stall window (4 epochs) is counted from
+    # there: the search stops after epoch 6.  The counter used to carry over
+    # from the first stage and stopped the search two epochs into the second.
+    d = 3
+    rng = _rng(5)
+    tpl = fex.Template("depth2_sub", dim=d)
+    res = fex.search(
+        tpl,
+        _poisson(d),
+        fex.sample_box(150, d, rng=rng),
+        fex.sample_box_boundary(60, d, rng=rng),
+        epochs=40,
+        batch=6,
+        pool_size=2,
+        finetune_iters=20,
+        finetune_restarts=2,
+        score_iters=6,
+        curriculum=3,
+        stall_epochs=4,
+        slot_ops={"leaf": ["sq"], "unary": ["id"], "binary": ["+"]},
+        rng=rng,
+    )
+    assert res.unique_skeletons == 1
+    assert res.epochs == 3 + 4
+
+
 @pytest.mark.parametrize(
     "opts",
     [
