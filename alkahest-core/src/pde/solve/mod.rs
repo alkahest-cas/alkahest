@@ -58,18 +58,20 @@ use crate::simplify::zero::{zero_test, ZeroStatus};
 
 use super::error::PdeError;
 use super::jet::{decode_unknown, JetSpace};
-use super::problem::{ArbitraryFunctions, PdeCondition, PdeProblem};
+use super::problem::{PdeCondition, PdeProblem};
 use super::verify::{verify_pde_solution, PdeVerification, ResidualCheck, VerificationStatus};
 
 pub(crate) mod cauchy;
 pub(crate) mod integrals;
 pub(crate) mod linear;
 pub(crate) mod m6;
+pub(crate) mod names;
 pub(crate) mod nonlinear;
 pub(crate) mod riccati;
 pub(crate) mod second_order_tier;
 pub(crate) mod util;
 
+use names::FreshNames;
 use util::*;
 
 /// What a [`PdeSolution`] is.
@@ -338,8 +340,9 @@ pub struct Ctx<'a> {
     /// The equation in jets.
     pub(crate) f: ExprId,
     pub(crate) affine: Option<Affine>,
-    pub(crate) taken: HashSet<String>,
-    pub(crate) arb: ArbitraryFunctions,
+    /// Fresh constants, internal symbols and arbitrary functions; the
+    /// dispatcher rolls it back between tiers.
+    pub(crate) names: FreshNames,
     /// The quadrature policy of the tier being run.
     pub(crate) quad: Quadrature,
     pub(crate) failures: Vec<String>,
@@ -390,7 +393,6 @@ impl<'a> Ctx<'a> {
         for &pi in &p {
             taken.insert(symbol_name(pi, pool).unwrap_or_default());
         }
-        let arb = ArbitraryFunctions::new(&opts.function_prefix).avoiding(&all, pool);
         let mut ctx = Ctx {
             problem,
             unknown,
@@ -401,8 +403,7 @@ impl<'a> Ctx<'a> {
             p,
             f,
             affine: None,
-            taken,
-            arb,
+            names: FreshNames::new(taken, &opts.function_prefix),
             quad: Quadrature::standard(),
             failures: Vec::new(),
             nonlinear: crate::pde::classify_pde(problem.equations()[0], unknown, pool)
@@ -443,11 +444,11 @@ impl<'a> Ctx<'a> {
     }
 
     pub(crate) fn fresh_constant(&mut self, pool: &ExprPool) -> ExprId {
-        fresh_symbol("C", &mut self.taken, pool)
+        self.names.symbol("C", pool)
     }
 
     pub(crate) fn fresh_internal(&mut self, pool: &ExprPool) -> ExprId {
-        fresh_symbol("__pde_s", &mut self.taken, pool)
+        self.names.symbol("__pde_s", pool)
     }
 
     pub(crate) fn fail(&mut self, why: String) {
@@ -520,6 +521,9 @@ fn run(
         }
         applicable += 1;
         let mut got = false;
+        // Every tier, and each pass of it, starts from the same names: its
+        // answer is written with F1 / C1 whatever earlier tiers tried.
+        let mark = ctx.names.checkpoint();
         // Pass 0 with the special-function quadratures; pass 1, only when
         // they were used and nothing verified, without them (an unevaluated
         // integral that verifies beats a closed form the zero test cannot
@@ -534,6 +538,7 @@ fn run(
                 }
                 Quadrature::without_special()
             };
+            ctx.names.rollback(mark);
             let cands = (tier.solve)(&mut ctx, pool);
             if cands.is_empty() {
                 ctx.fail(format!("{}: no candidate", tier.name));
@@ -569,6 +574,7 @@ fn run(
             // used what pass 1 switches off.
             used_special = ctx.quad.take_used();
         }
+        ctx.names.rollback(mark);
         ctx.quad = Quadrature::standard();
         if got && !all {
             break;
@@ -909,7 +915,7 @@ fn implicit_condition_residual(
     let g = simp(ctx.space.to_jets(relation, pool).ok()?, pool);
     let mut m = std::collections::HashMap::new();
     let mut tmp = Vec::new();
-    let mut taken = ctx.taken.clone();
+    let mut taken = ctx.names.taken().clone();
     for &x in &ctx.indep {
         let t = fresh_symbol("__pde_tmp", &mut taken, pool);
         tmp.push(t);

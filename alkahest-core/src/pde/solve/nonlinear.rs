@@ -279,7 +279,7 @@ pub(crate) fn solve_charpit(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
                 .map(|&c| simp(subs1(c, elim, root, pool), pool))
                 .collect();
             let field = VectorField::new(vec![x, y, w, keep], comps, pool);
-            let mut search = IntegralSearch::new(&field, ctx.taken.clone(), pol);
+            let mut search = IntegralSearch::new(&field, ctx.names.taken().clone(), pol);
             search.run(3, pool);
             for &phi in &search.found {
                 if !contains(phi, keep, pool) {
