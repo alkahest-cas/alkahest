@@ -2064,9 +2064,7 @@ fn ball_eval(
         memo.insert(e, v.clone());
         v
     }
-    use std::sync::OnceLock;
-    static REG: OnceLock<crate::primitive::PrimitiveRegistry> = OnceLock::new();
-    let reg = REG.get_or_init(crate::primitive::PrimitiveRegistry::dispatch_registry);
+    let reg = crate::primitive::builtin();
     let mut memo = HashMap::new();
     go(expr, pool, bind, prec, &mut memo, reg, 0)
 }

@@ -160,7 +160,6 @@
 use crate::kernel::{ExprData, ExprId, ExprPool};
 use crate::primitive::PrimitiveRegistry;
 use crate::simplify::engine::simplify;
-use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
 // Verdicts
@@ -852,8 +851,7 @@ fn is_syntactic_zero(expr: ExprId, pool: &ExprPool) -> bool {
 // ---------------------------------------------------------------------------
 
 fn registry() -> &'static PrimitiveRegistry {
-    static REGISTRY: OnceLock<PrimitiveRegistry> = OnceLock::new();
-    REGISTRY.get_or_init(PrimitiveRegistry::dispatch_registry)
+    crate::primitive::builtin()
 }
 
 /// Evaluate `expr` at `var = x` in `f64`.
