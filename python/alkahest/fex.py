@@ -1268,6 +1268,156 @@ def _prior_logits(template: Template, prior: Any) -> list[np.ndarray]:
     return [zi + np.asarray(p, dtype=float).reshape(-1) for zi, p in zip(z, pr)]
 
 
+def _softmax(z: np.ndarray) -> np.ndarray:
+    z = z - z.max()
+    p = np.exp(z)
+    return p / p.sum()
+
+
+def _reward(loss: float) -> float:
+    """The search reward ``1/(1 + sqrt(loss))`` (0 for a non-finite loss)."""
+    return 1.0 / (1.0 + math.sqrt(abs(loss))) if math.isfinite(loss) else 0.0
+
+
+@dataclass
+class _ControllerOptions:
+    """The policy-gradient settings every controller of a :func:`search` shares."""
+
+    arities: list[int]
+    lr: float
+    greedy: float
+    random_steps: int
+    percentile: float
+    baseline: str
+    baseline_decay: float
+    entropy_weight: float
+    pqt_weight: float
+
+
+@dataclass
+class _Controller:
+    """One search controller: a categorical distribution per slot (softmax of
+    ``logits``) trained by Adam (moments ``m1``, ``m2``, step ``t``), and the
+    restart bookkeeping (``best`` reward so far, epochs ``since`` it improved)."""
+
+    logits: list[np.ndarray]
+    m1: list[np.ndarray]
+    m2: list[np.ndarray]
+    t: int = 0
+    best: float = 0.0
+    since: int = 0
+
+    @classmethod
+    def fresh(cls, logits: list[np.ndarray]) -> _Controller:
+        return cls(
+            logits=[z.copy() for z in logits],
+            m1=[np.zeros(len(z)) for z in logits],
+            m2=[np.zeros(len(z)) for z in logits],
+        )
+
+    def restart(self, logits: list[np.ndarray]) -> None:
+        """Start again from ``logits`` with fresh optimiser state."""
+        self.logits = logits
+        self.m1 = [np.zeros(len(z)) for z in logits]
+        self.m2 = [np.zeros(len(z)) for z in logits]
+        self.t, self.since, self.best = 0, 0, 0.0
+
+    def sample(
+        self,
+        rng: np.random.Generator,
+        step: int,
+        batch: int,
+        masks: list[np.ndarray] | None,
+        opts: _ControllerOptions,
+    ) -> tuple[list[np.ndarray], np.ndarray]:
+        """``batch`` skeletons: uniform over the allowed operators for the
+        first ``random_steps`` epochs, then from the policy with
+        ``greedy``-probability uniform resampling of each slot.  Returns the
+        slot distributions and the skeletons.  (Without masks, ``rng.choice``
+        over ``arange(k)`` draws the same stream as ``rng.integers(0, k)``.)"""
+        probs = []
+        for s, z in enumerate(self.logits):
+            zz = z.copy()
+            if masks is not None:
+                zz[~masks[s]] = -np.inf
+            probs.append(_softmax(zz))
+        es = np.empty((batch, len(opts.arities)), dtype=np.int64)
+        for s, k in enumerate(opts.arities):
+            allowed = np.arange(k) if masks is None else np.flatnonzero(masks[s])
+            if step < opts.random_steps:
+                es[:, s] = rng.choice(allowed, size=batch)
+            else:
+                es[:, s] = rng.choice(k, size=batch, p=probs[s])
+                flip = rng.random(batch) < opts.greedy
+                es[flip, s] = rng.choice(allowed, size=int(flip.sum()))
+        return probs, es
+
+    def update(
+        self,
+        losses: np.ndarray,
+        probs: list[np.ndarray],
+        es: np.ndarray,
+        pq: list[tuple[float, np.ndarray]],
+        opts: _ControllerOptions,
+        ewma: float | None,
+    ) -> float | None:
+        """One risk-seeking policy-gradient step (plus the priority-queue and
+        entropy terms) from the batch ``es`` and its ``losses``; returns the
+        updated moving-average baseline."""
+        rewards = np.where(np.isfinite(losses), 1.0 / (1.0 + np.sqrt(np.abs(losses))), 0.0)
+        order = np.argsort(-rewards)
+        nb = len(es)
+        nq = max(1, int(nb * opts.percentile))
+        q = rewards[order[min(nq, nb - 1)]]
+        if opts.baseline == "quantile":
+            base, chosen, norm = q, order[:nq], nq
+        elif opts.baseline == "ewma":
+            d = opts.baseline_decay
+            ewma = q if ewma is None else d * ewma + (1 - d) * q
+            base, chosen, norm = ewma, order[:nq], nq
+        else:
+            mean = float(rewards.mean())
+            d = opts.baseline_decay
+            ewma = mean if ewma is None else d * ewma + (1 - d) * mean
+            base, chosen, norm = ewma, order, nb
+        n_slots = len(opts.arities)
+        grads = [np.zeros(k) for k in opts.arities]
+        for idx in chosen:
+            adv = rewards[idx] - base
+            if adv == 0.0:
+                continue
+            for s in range(n_slots):
+                g = -probs[s].copy()
+                g[es[idx, s]] += 1.0
+                grads[s] += adv * g / norm
+        if pq:
+            for _r, e in pq:
+                for s in range(n_slots):
+                    g = -probs[s].copy()
+                    g[e[s]] += 1.0
+                    grads[s] += opts.pqt_weight * g / len(pq)
+        if opts.entropy_weight:
+            for s in range(n_slots):
+                p = probs[s]
+                lp = np.log(np.where(p > 0, p, 1.0))
+                h = -float((p * lp).sum())
+                grads[s] += opts.entropy_weight * (-p * (lp + h))
+        self.t += 1
+        t = self.t
+        for s in range(n_slots):
+            self.m1[s] = 0.9 * self.m1[s] + 0.1 * grads[s]
+            self.m2[s] = 0.999 * self.m2[s] + 0.001 * grads[s] ** 2
+            mh = self.m1[s] / (1 - 0.9**t)
+            vh = self.m2[s] / (1 - 0.999**t)
+            self.logits[s] += opts.lr * mh / (np.sqrt(vh) + 1e-8)
+        top = float(rewards.max()) if len(rewards) else 0.0
+        if top > self.best + 1e-12:
+            self.best, self.since = top, 0
+        else:
+            self.since += 1
+        return ewma
+
+
 def search(
     template: Template,
     problem: Problem,
@@ -1379,41 +1529,24 @@ def search(
     hard = _slot_masks(template, slot_ops)
     stages = _curriculum_masks(template) if curriculum else [None]
     init = _prior_logits(template, prior)
-    members: list[dict[str, Any]] = []
-    for _ in range(population):
-        members.append(
-            {
-                "logits": [z.copy() for z in init],
-                "m1": [np.zeros(k) for k in arities],
-                "m2": [np.zeros(k) for k in arities],
-                "t": 0,
-                "best": 0.0,
-                "since": 0,
-            }
-        )
+    opts = _ControllerOptions(
+        arities=list(arities),
+        lr=lr,
+        greedy=greedy,
+        random_steps=random_steps,
+        percentile=percentile,
+        baseline=baseline,
+        baseline_decay=baseline_decay,
+        entropy_weight=entropy_weight,
+        pqt_weight=pqt_weight,
+    )
+    members = [_Controller.fresh(init) for _ in range(population)]
     scorer = scorer if scorer is not None else ev
     cache: dict[str, FitResult] = {}
     pq: dict[str, tuple[float, np.ndarray]] = {}
     scored = 0
     history: list[float] = []
-    ewma: float | None = None
     t_target: float | None = None
-    plain = (
-        hard is None
-        and prior is None
-        and curriculum is None
-        and population == 1
-        and pqt_size == 0
-        and entropy_weight == 0.0
-        and baseline == "quantile"
-        and restart_patience is None
-        and not seeds
-    )
-
-    def softmax(z: np.ndarray) -> np.ndarray:
-        z = z - z.max()
-        p = np.exp(z)
-        return p / p.sum()
 
     def score(es: np.ndarray) -> list[str]:
         nonlocal scored
@@ -1433,14 +1566,11 @@ def search(
                 cache[keys[i]] = best
         return keys
 
-    def reward_of(loss: float) -> float:
-        return 1.0 / (1.0 + math.sqrt(abs(loss))) if math.isfinite(loss) else 0.0
-
     def push_pq(keys: list[str], es: np.ndarray) -> None:
         if pqt_size <= 0:
             return
         for k, e in zip(keys, es):
-            pq[k] = (reward_of(cache[k].loss), np.array(e))
+            pq[k] = (_reward(cache[k].loss), np.array(e))
         if len(pq) > pqt_size:
             for k, _ in sorted(pq.items(), key=lambda kv: kv[1][0])[: len(pq) - pqt_size]:
                 del pq[k]
@@ -1451,41 +1581,11 @@ def search(
 
     step = 0
     stall, n_seen = 0, len(cache)
+    ewma: float | None = None
     for step in range(epochs):
         stage = stages[min(step // curriculum, len(stages) - 1)] if curriculum else None
         masks = _combine(hard, stage)
-        if plain:
-            # #582's controller, unchanged (same random stream).
-            mem = members[0]
-            probs = [softmax(z) for z in mem["logits"]]
-            es = np.empty((batch, len(arities)), dtype=np.int64)
-            for s, k in enumerate(arities):
-                if step < random_steps:
-                    es[:, s] = rng.integers(0, k, size=batch)
-                else:
-                    es[:, s] = rng.choice(k, size=batch, p=probs[s])
-                    flip = rng.random(batch) < greedy
-                    es[flip, s] = rng.integers(0, k, size=int(flip.sum()))
-            samples = [(mem, probs, es)]
-        else:
-            samples = []
-            for mem in members:
-                probs = []
-                for s, z in enumerate(mem["logits"]):
-                    zz = z.copy()
-                    if masks is not None:
-                        zz[~masks[s]] = -np.inf
-                    probs.append(softmax(zz))
-                es = np.empty((batch, len(arities)), dtype=np.int64)
-                for s, k in enumerate(arities):
-                    allowed = np.arange(k) if masks is None else np.flatnonzero(masks[s])
-                    if step < random_steps:
-                        es[:, s] = rng.choice(allowed, size=batch)
-                    else:
-                        es[:, s] = rng.choice(k, size=batch, p=probs[s])
-                        flip = rng.random(batch) < greedy
-                        es[flip, s] = rng.choice(allowed, size=int(flip.sum()))
-                samples.append((mem, probs, es))
+        samples = [(mem, *mem.sample(rng, step, batch, masks, opts)) for mem in members]
         all_es = np.concatenate([x[2] for x in samples])
         keys_all = score(all_es)
         push_pq(keys_all, all_es)
@@ -1500,66 +1600,16 @@ def search(
             keys = keys_all[off : off + len(es)]
             off += len(es)
             losses = np.array([cache[k].loss for k in keys])
-            rewards = np.where(np.isfinite(losses), 1.0 / (1.0 + np.sqrt(np.abs(losses))), 0.0)
-            order = np.argsort(-rewards)
-            nb = len(es)
-            nq = max(1, int(nb * percentile))
-            q = rewards[order[min(nq, nb - 1)]]
-            if baseline == "quantile":
-                base, chosen, norm = q, order[:nq], nq
-            elif baseline == "ewma":
-                ewma = q if ewma is None else baseline_decay * ewma + (1 - baseline_decay) * q
-                base, chosen, norm = ewma, order[:nq], nq
-            else:
-                mean = float(rewards.mean())
-                ewma = mean if ewma is None else baseline_decay * ewma + (1 - baseline_decay) * mean
-                base, chosen, norm = ewma, order, nb
-            grads = [np.zeros(k) for k in arities]
-            for idx in chosen:
-                adv = rewards[idx] - base
-                if adv == 0.0:
-                    continue
-                for s in range(len(arities)):
-                    g = -probs[s].copy()
-                    g[es[idx, s]] += 1.0
-                    grads[s] += adv * g / norm
-            if pqt_size and pq:
-                for _r, e in pq.values():
-                    for s in range(len(arities)):
-                        g = -probs[s].copy()
-                        g[e[s]] += 1.0
-                        grads[s] += pqt_weight * g / len(pq)
-            if entropy_weight:
-                for s in range(len(arities)):
-                    p = probs[s]
-                    lp = np.log(np.where(p > 0, p, 1.0))
-                    h = -float((p * lp).sum())
-                    grads[s] += entropy_weight * (-p * (lp + h))
-            mem["t"] += 1
-            t = mem["t"]
-            for s in range(len(arities)):
-                mem["m1"][s] = 0.9 * mem["m1"][s] + 0.1 * grads[s]
-                mem["m2"][s] = 0.999 * mem["m2"][s] + 0.001 * grads[s] ** 2
-                mh = mem["m1"][s] / (1 - 0.9**t)
-                vh = mem["m2"][s] / (1 - 0.999**t)
-                mem["logits"][s] += lr * mh / (np.sqrt(vh) + 1e-8)
-            top = float(rewards.max()) if len(rewards) else 0.0
-            if top > mem["best"] + 1e-12:
-                mem["best"], mem["since"] = top, 0
-            else:
-                mem["since"] += 1
+            ewma = mem.update(losses, probs, es, list(pq.values()), opts, ewma)
         if restart_patience is not None:
-            lead = max(members, key=lambda m: m["best"])
+            lead = max(members, key=lambda m: m.best)
             for mem in members:
-                if mem["since"] < restart_patience:
+                if mem.since < restart_patience:
                     continue
                 if population > 1 and mem is not lead:
-                    mem["logits"] = [z + rng.normal(0.0, 0.5, z.shape) for z in lead["logits"]]
+                    mem.restart([z + rng.normal(0.0, 0.5, z.shape) for z in lead.logits])
                 else:
-                    mem["logits"] = [z.copy() for z in init]
-                mem["m1"] = [np.zeros(k) for k in arities]
-                mem["m2"] = [np.zeros(k) for k in arities]
-                mem["t"], mem["since"], mem["best"] = 0, 0, 0.0
+                    mem.restart([z.copy() for z in init])
         if target_loss is not None and best_loss <= target_loss:
             break
         if stall_epochs is not None:
