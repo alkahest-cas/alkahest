@@ -439,6 +439,7 @@ fn integrate_base_unchecked(
             *log = log.clone().merge(inner_log);
             return Ok(r);
         }
+        Err(e) if e.is_budget() => return Err(e),
         Err(IE::NotImplemented(_)) => {}
         Err(other) => return Err(other),
     }
@@ -539,6 +540,7 @@ fn integrate_base(
             }
             // Rule engine introduced the current generator — fall through.
         }
+        Err(e) if e.is_budget() => return Err(e),
         Err(IE::NotImplemented(_)) => {}
         Err(other) => return Err(other),
     }

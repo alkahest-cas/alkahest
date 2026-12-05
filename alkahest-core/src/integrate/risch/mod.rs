@@ -480,15 +480,6 @@ fn integrate_risch_unguarded(
             Ok(result) => {
                 return finish(result, log);
             }
-            Err(IntegrationError::NonElementary(msg)) => {
-                return Err(IntegrationError::NonElementary(msg));
-            }
-            Err(IntegrationError::DivisionByZero) => {
-                return Err(IntegrationError::DivisionByZero);
-            }
-            Err(IntegrationError::UnsupportedExtensionDegree(d)) => {
-                return Err(IntegrationError::UnsupportedExtensionDegree(d));
-            }
             Err(e) if e.is_budget() => {
                 // A budget/cancellation trip is never a "this route declined"
                 // signal — propagate it immediately instead of falling
@@ -499,6 +490,8 @@ fn integrate_risch_unguarded(
             Err(IntegrationError::NotImplemented(_)) => {
                 // Fall through to sum decomposition below.
             }
+            // A `NonElementary` verdict is final.
+            Err(e) => return Err(e),
         }
     }
 
