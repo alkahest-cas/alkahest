@@ -2034,3 +2034,33 @@ fn cascade_attempt_rolls_back_a_declined_class() {
         .expect("second class answers");
     assert_eq!(p.display(solved[0].constants[0]).to_string(), "C1");
 }
+
+// ---------------------------------------------------------------------------
+// Proof status
+// ---------------------------------------------------------------------------
+
+#[test]
+fn proof_status_reports_a_symbolic_certificate() {
+    let (pool, input, sol) = solve_src(2, "ypp + y");
+    assert_eq!(sol.proof(&input, &pool), DsolveProof::Symbolic);
+    let plain = dsolve(&input, &pool).expect("solves");
+    assert_eq!(
+        plain.solutions[0].proof(&input, &pool),
+        DsolveProof::Symbolic
+    );
+}
+
+/// `y'' + y = tan x`: the variation-of-parameters answer carries
+/// `log(sec x + tan x)`-type terms whose residual the simplifier does not close
+/// to `0`; the gate accepted it on sampled residuals, and the status says so
+/// rather than letting it pass for a proof.
+#[test]
+fn proof_status_reports_acceptance_by_sampling() {
+    let (pool, input, sol) = solve_src(2, "ypp + y - tan(x)");
+    assert_eq!(sol.proof(&input, &pool), DsolveProof::Sampled);
+    assert!(!super::verify::certifies_symbolically(
+        &input,
+        explicit_of(&sol),
+        &pool
+    ));
+}

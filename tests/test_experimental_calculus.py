@@ -305,3 +305,17 @@ def test_fps_div_and_inverse():
 def _numeric(expr, env: dict) -> float:
     """Numerically evaluate an Expr at the given symbol bindings."""
     return float(A.eval_expr(expr, {sym: float(v) for sym, v in env.items()}))
+
+
+def test_dsolve_reports_how_the_answer_was_verified():
+    # `verification` separates a proof (the residual simplifies to 0) from
+    # acceptance on sampled residuals.
+    p = A.ExprPool()
+    x = p.symbol("x")
+    y = p.symbol("y")
+    yp = p.symbol("y'")
+    ypp = p.symbol("y''")
+    (sol,) = ex.dsolve(ypp + y, x, y, [yp, ypp])
+    assert sol["verification"] == "symbolic"
+    (sol,) = ex.dsolve(ypp + y - A.tan(x), x, y, [yp, ypp])
+    assert sol["verification"] == "sampled"
