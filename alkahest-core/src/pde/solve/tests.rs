@@ -298,3 +298,21 @@ fn unclassifiable_equation_is_not_treated_as_linear() {
     assert_eq!(e.code(), "E-PDE-050", "{e}");
     assert!(e.to_string().contains("classification failed"), "{e}");
 }
+
+#[test]
+fn cauchy_data_on_a_curve_without_derivative_is_refused_as_such() {
+    // u_x + u_y = 0 with u(x, re(x)) = sin(x): `re` cannot be
+    // differentiated, so the non-characteristic test cannot be formed.  It
+    // used to substitute the curve itself for its derivative.
+    let f = fx();
+    let p = &f.pool;
+    let eq = p.add(vec![dd(&f, f.x), dd(&f, f.y)]);
+    let ic = p.func("u", vec![f.x, p.func("re", vec![f.x])]);
+    let prob = PdeProblem::new(&[eq], &[f.u], p)
+        .unwrap()
+        .ic(ic, p.func("sin", vec![f.x]), p)
+        .unwrap();
+    let e = pdsolve(&prob, &PdsolveOptions::default(), p).unwrap_err();
+    assert_eq!(e.code(), "E-PDE-053", "{e}");
+    assert!(e.to_string().contains("could not differentiate"), "{e}");
+}
