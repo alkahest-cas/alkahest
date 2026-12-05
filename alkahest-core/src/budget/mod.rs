@@ -303,9 +303,9 @@ pub fn remaining() -> Option<(Budget, Option<u64>)> {
 /// starts from the step count at capture, so a step limit bounds every worker
 /// but not their sum until they are charged back.
 pub(crate) struct Handoff {
-    /// The capturing thread: frame ids are per thread, so only it may be
-    /// charged.
-    thread: std::thread::ThreadId,
+    /// The capturing thread, when there is a frame to charge: frame ids are
+    /// per thread, so only it may be charged.
+    thread: Option<std::thread::ThreadId>,
     frame: Option<FrameSnapshot>,
     armed: bool,
     spent: std::sync::atomic::AtomicU64,
@@ -348,7 +348,9 @@ impl Handoff {
             })
         });
         Handoff {
-            thread: std::thread::current().id(),
+            // Only looked up when there is something to charge back: the
+            // common capture (no budget active) is two thread-local reads.
+            thread: frame.map(|_| std::thread::current().id()),
             frame,
             armed: is_armed(),
             spent: std::sync::atomic::AtomicU64::new(0),
@@ -417,7 +419,13 @@ impl Drop for Handoff {
     /// Charge what the workers spent to the frame this was captured from, and
     /// hand their trip to the armed block that is waiting for it.
     fn drop(&mut self) {
-        if std::thread::current().id() != self.thread {
+        if self.frame.is_none() && !self.armed {
+            return;
+        }
+        if self
+            .thread
+            .is_some_and(|t| t != std::thread::current().id())
+        {
             return;
         }
         let spent = *self.spent.get_mut();

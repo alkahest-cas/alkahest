@@ -239,15 +239,17 @@ impl AmbientSnapshot {
     /// Push the captured frames on the current thread, innermost last, until
     /// the returned scope is dropped.
     pub(crate) fn enter(&self) -> AmbientScope {
-        AMBIENT.with(|s| {
-            let mut s = s.borrow_mut();
-            for (pool, predicates) in &self.frames {
-                s.push(AmbientFrame {
-                    pool: *pool,
-                    predicates: predicates.clone(),
-                });
-            }
-        });
+        if !self.frames.is_empty() {
+            AMBIENT.with(|s| {
+                let mut s = s.borrow_mut();
+                for (pool, predicates) in &self.frames {
+                    s.push(AmbientFrame {
+                        pool: *pool,
+                        predicates: predicates.clone(),
+                    });
+                }
+            });
+        }
         AmbientScope {
             pushed: self.frames.len(),
             _not_send: PhantomData,
@@ -257,6 +259,9 @@ impl AmbientSnapshot {
 
 impl Drop for AmbientScope {
     fn drop(&mut self) {
+        if self.pushed == 0 {
+            return;
+        }
         AMBIENT.with(|s| {
             let mut s = s.borrow_mut();
             let keep = s.len().saturating_sub(self.pushed);
