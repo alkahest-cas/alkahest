@@ -37,11 +37,10 @@
 //! References: Bronstein (2005), §6; Geddes, Czapor, Labahn §12.3.
 
 use crate::deriv::log::{DerivationLog, RewriteStep};
+use crate::integrate::ctx::IntegrateCtx;
 use crate::integrate::engine::IntegrationError;
 use crate::kernel::{ExprData, ExprId, ExprPool};
 use crate::simplify::engine::simplify;
-use std::cell::RefCell;
-use std::collections::HashSet;
 
 use super::exp_case::{
     build_field_and_gens, build_krational_ext, detect_algebraic_extension,
@@ -53,38 +52,25 @@ use super::poly_rde::{apply_const, contains_subexpr, is_free_of_var, split_const
 use super::rational_rde::solve_rational_rde_k;
 use super::tower::{decompose_as_log_poly, ExtensionKind, TowerLevel};
 
-thread_local! {
-    /// Full-engine fallback is allowed only to descend to a lower log tower.
-    /// Track active dispatches so a fallback cannot re-enter the same IBP
-    /// coefficient and consume the thread stack before returning a decline.
-    static ACTIVE_LOWER_TOWER_DISPATCHES: RefCell<HashSet<(ExprId, ExprId, ExprId)>> =
-        RefCell::new(HashSet::new());
-}
-
-struct LowerTowerDispatchGuard {
-    key: (ExprId, ExprId, ExprId),
-}
-
-impl LowerTowerDispatchGuard {
-    fn enter(expr: ExprId, excluded_gen: ExprId, var: ExprId) -> Result<Self, IntegrationError> {
-        let key = (expr, excluded_gen, var);
-        let inserted = ACTIVE_LOWER_TOWER_DISPATCHES.with(|active| active.borrow_mut().insert(key));
-        if inserted {
-            Ok(Self { key })
-        } else {
-            Err(IntegrationError::NotImplemented(
-                "lower-tower integration would re-enter the active log generator".to_string(),
-            ))
-        }
-    }
-}
-
-impl Drop for LowerTowerDispatchGuard {
-    fn drop(&mut self) {
-        ACTIVE_LOWER_TOWER_DISPATCHES.with(|active| {
-            active.borrow_mut().remove(&self.key);
-        });
-    }
+/// The full-engine fallback of [`integrate_base`] is allowed only to descend
+/// to a lower log tower: `IntegrateCtx::lower_tower` holds the running
+/// dispatches, so a fallback cannot re-enter the same IBP coefficient and
+/// consume the thread stack before returning a decline.
+fn lower_tower_dispatch(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    excluded_gen: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Result<crate::deriv::log::DerivedExpr<ExprId>, IntegrationError> {
+    ctx.enter_lower_tower((expr, excluded_gen, var), |ctx| {
+        crate::integrate::engine::integrate_sub(ctx, expr, var, pool)
+    })
+    .unwrap_or_else(|| {
+        Err(IntegrationError::NotImplemented(
+            "lower-tower integration would re-enter the active log generator".to_string(),
+        ))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -97,6 +83,18 @@ impl Drop for LowerTowerDispatchGuard {
 /// Handles expressions that are polynomials in `log(h)` with polynomial (or
 /// rational function) coefficients in `x`.
 pub fn integrate_log_tower(
+    expr: ExprId,
+    level: &TowerLevel,
+    var: ExprId,
+    pool: &ExprPool,
+    log: &mut DerivationLog,
+) -> Result<ExprId, IntegrationError> {
+    integrate_log_tower_in(&mut IntegrateCtx::detached(), expr, level, var, pool, log)
+}
+
+/// [`integrate_log_tower`] on the integrator's context.
+pub(crate) fn integrate_log_tower_in(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     level: &TowerLevel,
     var: ExprId,
@@ -138,7 +136,7 @@ pub fn integrate_log_tower(
 
     // Integrate the polynomial in log_gen using the IBP recursion.
     // Pass log_gen so integrate_base can guard against re-introducing it.
-    integrate_log_poly(&coeffs, log_gen, h, var, pool, log)
+    integrate_log_poly(ctx, &coeffs, log_gen, h, var, pool, log)
 }
 
 // ---------------------------------------------------------------------------
@@ -149,6 +147,7 @@ pub fn integrate_log_tower(
 ///
 /// `coeffs[k]` is the coefficient of `log(h)^k` (as a symbolic ExprId).
 fn integrate_log_poly(
+    ctx: &mut IntegrateCtx,
     coeffs: &[ExprId],
     log_gen: ExprId, // log(h)
     h: ExprId,       // argument of log
@@ -169,7 +168,7 @@ fn integrate_log_poly(
     // log_gen — it's the final "rest" term and is combined with term_top.
     if n == 0 {
         let c0 = coeffs[0];
-        return integrate_base_unchecked(c0, log_gen, var, pool, log);
+        return integrate_base_unchecked(ctx, c0, log_gen, var, pool, log);
     }
 
     // General step: work from degree n down to 0.
@@ -198,11 +197,12 @@ fn integrate_log_poly(
     }
 
     // Start with the full polynomial and collect terms.
-    integrate_log_poly_recursive(coeffs, log_gen, h, var, pool, log)
+    integrate_log_poly_recursive(ctx, coeffs, log_gen, h, var, pool, log)
 }
 
 /// Recursive helper: integrate `sum_k c_k · log(h)^k` by reducing from the top.
 fn integrate_log_poly_recursive(
+    ctx: &mut IntegrateCtx,
     coeffs: &[ExprId],
     log_gen: ExprId,
     h: ExprId,
@@ -222,7 +222,7 @@ fn integrate_log_poly_recursive(
         // Only a constant (in log) term.  Result may contain log_gen — safe here.
         let c0 = simplify(coeffs[0], pool).value;
         let (k_alg0, c0_rest) = split_const_factor(c0, var, pool);
-        let integral0 = integrate_base_unchecked(c0_rest, log_gen, var, pool, log)?;
+        let integral0 = integrate_base_unchecked(ctx, c0_rest, log_gen, var, pool, log)?;
         return Ok(apply_const(k_alg0, integral0, pool));
     }
 
@@ -231,7 +231,7 @@ fn integrate_log_poly_recursive(
 
     // If c_n is zero, recurse with degree n-1.
     if is_zero(c_n, pool) {
-        return integrate_log_poly_recursive(&coeffs[..n], log_gen, h, var, pool, log);
+        return integrate_log_poly_recursive(ctx, &coeffs[..n], log_gen, h, var, pool, log);
     }
 
     // Step 1: compute P_n = ∫ c_n(x) dx (in the base field).
@@ -255,7 +255,7 @@ fn integrate_log_poly_recursive(
             pool.mul(vec![coeff, log_np1])
         };
         // No IBP correction: the formula absorbs it. Recurse on lower degrees.
-        let rest = integrate_log_poly_recursive(&coeffs[..n], log_gen, h, var, pool, log)?;
+        let rest = integrate_log_poly_recursive(ctx, &coeffs[..n], log_gen, h, var, pool, log)?;
         let result = if is_zero(rest, pool) {
             term
         } else {
@@ -287,7 +287,7 @@ fn integrate_log_poly_recursive(
         let (ibp_top, mut new_coeffs) = if is_zero(hermite_part, pool) {
             (pool.integer(0_i32), coeffs[..n].to_vec())
         } else {
-            let p_h = integrate_base(hermite_part, log_gen, var, pool, log)?;
+            let p_h = integrate_base(ctx, hermite_part, log_gen, var, pool, log)?;
             let p_h_full = apply_const(k_alg, p_h, pool);
             let p_h_s = simplify(p_h_full, pool).value;
             let log_n = log_power(log_gen, n as i64, pool);
@@ -316,7 +316,7 @@ fn integrate_log_poly_recursive(
         if new_coeffs.is_empty() {
             new_coeffs.push(zero);
         }
-        let rest = integrate_log_poly_recursive(&new_coeffs, log_gen, h, var, pool, log)?;
+        let rest = integrate_log_poly_recursive(ctx, &new_coeffs, log_gen, h, var, pool, log)?;
         let combined = [ld_term, ibp_top, rest]
             .into_iter()
             .filter(|&e| !is_zero(e, pool))
@@ -331,7 +331,7 @@ fn integrate_log_poly_recursive(
         return Ok(s.value);
     }
 
-    let p_rest_raw = integrate_base(c_n_rest, log_gen, var, pool, log)?;
+    let p_rest_raw = integrate_base(ctx, c_n_rest, log_gen, var, pool, log)?;
     let p_n_raw = apply_const(k_alg, p_rest_raw, pool);
     // Simplify P_n to avoid propagating complex unsimplified forms.
     let p_n = simplify(p_n_raw, pool).value;
@@ -374,7 +374,7 @@ fn integrate_log_poly_recursive(
     new_coeffs[n - 1] = simplify(combined, pool).value;
 
     // Step 5: recursively integrate the remaining polynomial.
-    let rest = integrate_log_poly_recursive(&new_coeffs, log_gen, h, var, pool, log)?;
+    let rest = integrate_log_poly_recursive(ctx, &new_coeffs, log_gen, h, var, pool, log)?;
 
     // Step 6: combine.
     let result = if is_zero(rest, pool) {
@@ -417,6 +417,7 @@ fn integrate_log_poly_recursive(
 /// is allowed to contain the current log generator (it is combined with other
 /// terms in the running sum and the degree cannot increase).
 fn integrate_base_unchecked(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     excluded_gen: ExprId,
     var: ExprId,
@@ -424,7 +425,7 @@ fn integrate_base_unchecked(
     log: &mut DerivationLog,
 ) -> Result<ExprId, IntegrationError> {
     use crate::integrate::engine::{integrate_raw, IntegrationError as IE};
-    use crate::integrate::risch::rational_integrate::try_integrate_rational;
+    use crate::integrate::risch::rational_integrate::try_integrate_rational_with;
 
     let expr = crate::simplify::engine::simplify(expr, pool).value;
     if is_zero(expr, pool) {
@@ -432,7 +433,7 @@ fn integrate_base_unchecked(
     }
 
     let mut inner_log = DerivationLog::new();
-    match integrate_raw(expr, var, pool, &mut inner_log) {
+    match integrate_raw(ctx, expr, var, pool, &mut inner_log) {
         Ok(r) => {
             let r = crate::simplify::engine::simplify(r, pool).value;
             *log = log.clone().merge(inner_log);
@@ -442,7 +443,7 @@ fn integrate_base_unchecked(
         Err(other) => return Err(other),
     }
 
-    if let Some(r) = try_integrate_rational(expr, var, pool) {
+    if let Some(r) = try_integrate_rational_with(ctx.root_sum, expr, var, pool) {
         return Ok(crate::simplify::engine::simplify(r, pool).value);
     }
 
@@ -459,8 +460,7 @@ fn integrate_base_unchecked(
 
     // Full engine for lower-tower generators (Gap B). A guard makes accidental
     // re-entry into this same tower a controlled decline rather than recursion.
-    let _dispatch_guard = LowerTowerDispatchGuard::enter(expr, excluded_gen, var)?;
-    match crate::integrate::engine::integrate(expr, var, pool) {
+    match lower_tower_dispatch(ctx, expr, excluded_gen, var, pool) {
         Ok(d) => Ok(crate::simplify::engine::simplify(d.value, pool).value),
         Err(IE::NonElementary(msg)) => Err(coefficient_verdict(expr, excluded_gen, var, msg, pool)),
         // A budget trip is not "not integrable in the base field": keep it.
@@ -506,6 +506,7 @@ fn coefficient_verdict(
 }
 
 fn integrate_base(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     excluded_gen: ExprId, // current log generator — must not appear in the result
     var: ExprId,
@@ -513,7 +514,7 @@ fn integrate_base(
     log: &mut DerivationLog,
 ) -> Result<ExprId, IntegrationError> {
     use crate::integrate::engine::{integrate_raw, IntegrationError as IE};
-    use crate::integrate::risch::rational_integrate::try_integrate_rational;
+    use crate::integrate::risch::rational_integrate::try_integrate_rational_with;
 
     // Simplify first to canonicalize expressions like `(-1) * x * (x^-1) = -1`.
     let expr = crate::simplify::engine::simplify(expr, pool).value;
@@ -529,7 +530,7 @@ fn integrate_base(
     let mut inner_log = DerivationLog::new();
 
     // Fast path 1: rule-based engine (handles polynomials, exp(linear), 1/x, etc.)
-    match integrate_raw(expr, var, pool, &mut inner_log) {
+    match integrate_raw(ctx, expr, var, pool, &mut inner_log) {
         Ok(r) => {
             let r = crate::simplify::engine::simplify(r, pool).value;
             if is_safe(r) {
@@ -543,7 +544,7 @@ fn integrate_base(
     }
 
     // Fast path 2: rational-function integration (Hermite + Rothstein–Trager).
-    if let Some(r) = try_integrate_rational(expr, var, pool) {
+    if let Some(r) = try_integrate_rational_with(ctx.root_sum, expr, var, pool) {
         let r = crate::simplify::engine::simplify(r, pool).value;
         if is_safe(r) {
             return Ok(r);
@@ -575,8 +576,7 @@ fn integrate_base(
     // that live in the lower tower (e.g. log(x) coefficients when integrating
     // at the log(log(x)) level).  Guard: the result must not contain
     // excluded_gen, otherwise the IBP recursion would diverge.
-    let _dispatch_guard = LowerTowerDispatchGuard::enter(expr, excluded_gen, var)?;
-    match crate::integrate::engine::integrate(expr, var, pool) {
+    match lower_tower_dispatch(ctx, expr, excluded_gen, var, pool) {
         Ok(d) => {
             let r = crate::simplify::engine::simplify(d.value, pool).value;
             if is_safe(r) {
@@ -1016,11 +1016,14 @@ mod tests {
         let outer_log = pool.func("log", vec![pool.func("log", vec![x])]);
         let expr = pool.pow(x, pool.integer(-1_i32));
 
-        let _active = LowerTowerDispatchGuard::enter(expr, outer_log, x).unwrap();
-        assert!(matches!(
-            LowerTowerDispatchGuard::enter(expr, outer_log, x),
-            Err(IntegrationError::NotImplemented(_))
-        ));
+        let mut ctx = IntegrateCtx::detached();
+        ctx.enter_lower_tower((expr, outer_log, x), |ctx| {
+            assert!(matches!(
+                lower_tower_dispatch(ctx, expr, outer_log, x, &pool),
+                Err(IntegrationError::NotImplemented(_))
+            ));
+        })
+        .unwrap();
     }
 
     #[test]

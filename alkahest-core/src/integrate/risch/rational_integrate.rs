@@ -39,6 +39,7 @@
 //! References: Rothstein (1976); Trager (1976); Lazard & Rioboo (1990);
 //! Bronstein (2005) §2.2–2.5; SymPy `sympy/integrals/risch.py`.
 
+use crate::integrate::ctx::RootSumUse;
 use rug::{Integer, Rational};
 
 use crate::kernel::{Domain, ExprId, ExprPool};
@@ -56,116 +57,16 @@ use super::rational_rde::{
 use super::subresultant_lrt::{log_argument_from_prs, multiplicity, subresultant_prs, BPoly};
 
 // ---------------------------------------------------------------------------
-// "A RootSum answer is not worth its cost here" — see `RootSumSuppressed`
+// "A RootSum answer is not worth its cost here" — see `RootSumUse`
 // ---------------------------------------------------------------------------
 
-/// What the *caller* of this integration will do with a `RootSum` in the result.
-///
-/// This is a statement about the caller's frame, not about the integral: it says
-/// only whether the Lazard–Rioboo–Trager work needed to build the `RootSum` can
-/// end up in an answer, or is certain to be thrown away.  No variant of it ever
-/// changes a verdict from `Solved` to `NonElementary` or back — the strict ones
-/// turn a `Some(F)` into a `None`, which is a decline.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum RootSumUse {
-    /// Default: whatever comes back is kept as-is, so emit `RootSum`s freely.
-    Keep,
-    /// The caller pipes the result through
-    /// [`crate::integrate::algebraic::rootsum_expand::expand_rootsums`] before
-    /// anything else looks at it, so a `RootSum` *is* usable — but only if that
-    /// pass can rewrite it into explicit real form.  See
-    /// [`RootSumExpandedByCaller`].
-    Expandable,
-    /// The caller cannot use a `RootSum` at all.  See [`RootSumSuppressed`].
-    Discard,
-}
-
-std::thread_local! {
-    /// What a `RootSum` in the result is worth to the caller, on this thread.
-    static ROOT_SUM_USE: std::cell::Cell<RootSumUse> =
-        const { std::cell::Cell::new(RootSumUse::Keep) };
-}
-
-/// Scope guard declaring that a [`crate::kernel::ExprData::RootSum`] is not
-/// worth building for this caller.
-///
-/// **This is a cost decision, and it did not used to be.**  Until the numeric
-/// `RootSum` evaluator landed (`crate::eval`'s `root_sum` module) the guard
-/// recorded an impossibility: the callers below gate through
-/// [`crate::integrate::verify_antiderivative_status`], whose exact arm asks
-/// `simplify` whether `d/dx(candidate) − integrand` is zero — and `simplify`
-/// replaces every `RootSum` with an *opaque atom* (`simplify/egraph.rs`), so
-/// such a residual never reduces to 0 — while its numeric arm evaluated with
-/// `jit::eval_interp`, which had no `RootSum` arm and returned `None`.  No tier
-/// could accept one, so building it was pure waste.
-///
-/// The numeric arm can now read a `RootSum`, so the second half of that
-/// argument is gone: a suppressed answer is one the gate *might* have accepted.
-/// What is left is the price.  The Lazard–Rioboo–Trager log argument is a
-/// number-field GCD that dominates the whole integration (measured: 3.72 s of a
-/// 3.74 s `∫ cos·sin¹²/(sin⁹+sin+1)`), and the frames below try many candidates
-/// and would pay it on every one.  So the guard stays — but as a **cost**
-/// decision that is now worth re-measuring, not as a statement that the work
-/// could not have been used.  The **top-level** rational route is not
-/// suppressed, and that is where the capability the evaluator unlocked lives.
-///
-/// # Scope
-///
-/// The guard is a thread-local, so it also covers every *nested* integration
-/// underneath the caller — and that is where it used to overreach.  A frame
-/// that consumes `RootSum`s itself rather than passing them up (today:
-/// [`super::super::algebraic::parametrize`], which calls `expand_rootsums`
-/// before anything else touches its sub-integral) re-declares its own frame
-/// with [`RootSumExpandedByCaller`], and that inner declaration wins for the
-/// duration of the sub-integration.  Nothing about the outer caller's gate
-/// changes: what reaches it still contains no `RootSum`.
-pub(crate) struct RootSumSuppressed(RootSumUse);
-
-impl RootSumSuppressed {
-    /// Suppress `RootSum` results until the returned guard is dropped.
-    pub(crate) fn enter() -> Self {
-        Self(ROOT_SUM_USE.with(|c| c.replace(RootSumUse::Discard)))
-    }
-}
-
-impl Drop for RootSumSuppressed {
-    fn drop(&mut self) {
-        ROOT_SUM_USE.with(|c| c.set(self.0));
-    }
-}
-
-/// Scope guard declaring that the caller runs
-/// [`crate::integrate::algebraic::rootsum_expand::expand_rootsums`] on this
-/// integration's result — and declines when it will not expand.
-///
-/// A `RootSum` is therefore *not* waste here even though the caller's own gate
-/// could never accept one: it is consumed and replaced by explicit real
-/// `log`/`atan` before the gate ever sees it.  What remains worth suppressing is
-/// the narrower set that expansion cannot reach, and that is decided from the
-/// minimal polynomial by
-/// [`crate::integrate::algebraic::rootsum_expand::minpoly_expandable`] at the
-/// one point where the expensive work would otherwise start.
-pub(crate) struct RootSumExpandedByCaller(RootSumUse);
-
-impl RootSumExpandedByCaller {
-    /// Treat `RootSum` results as usable-if-expandable until the guard drops.
-    pub(crate) fn enter() -> Self {
-        Self(ROOT_SUM_USE.with(|c| c.replace(RootSumUse::Expandable)))
-    }
-}
-
-impl Drop for RootSumExpandedByCaller {
-    fn drop(&mut self) {
-        ROOT_SUM_USE.with(|c| c.set(self.0));
-    }
-}
-
-/// Whether emitting `RootSum(qf, r, …)` is worth the work on this thread.
+/// Whether emitting `RootSum(qf, r, …)` is worth the work to a caller with
+/// the given [`RootSumUse`].
 ///
 /// `qf` is the minimal polynomial of the residues the binder would range over —
 /// exactly the polynomial `expand_rootsums` would later have to split.
-fn root_sum_wanted(qf: &QPoly, pool: &ExprPool) -> bool {
-    match ROOT_SUM_USE.with(|c| c.get()) {
+fn root_sum_wanted(root_sum: RootSumUse, qf: &QPoly, pool: &ExprPool) -> bool {
+    match root_sum {
         RootSumUse::Keep => true,
         RootSumUse::Expandable => {
             crate::integrate::algebraic::rootsum_expand::minpoly_expandable(qf, pool)
@@ -192,6 +93,18 @@ fn root_sum_wanted(qf: &QPoly, pool: &ExprPool) -> bool {
 /// reports `E-BUDGET-*`, so a bail-out is never mistaken for a mathematical
 /// decline.
 pub fn try_integrate_rational(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
+    try_integrate_rational_with(RootSumUse::Keep, expr, var, pool)
+}
+
+/// [`try_integrate_rational`] for a caller with the given [`RootSumUse`]
+/// (`IntegrateCtx::root_sum`): `Discard` and `Expandable` decline before the
+/// Lazard–Rioboo–Trager work on a `RootSum` the caller would throw away.
+pub(crate) fn try_integrate_rational_with(
+    root_sum: RootSumUse,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Option<ExprId> {
     crate::budget::check().ok()?;
     let (a, d) = expr_to_qrational(expr, var, pool)?;
     let a = trim(a);
@@ -249,7 +162,7 @@ pub fn try_integrate_rational(expr: ExprId, var: ExprId, pool: &ExprPool) -> Opt
                     Some(logs) => logs,
                     None => {
                         crate::budget::check().ok()?;
-                        partial_fraction_log_arctan(&h, &drad, var, pool)?
+                        partial_fraction_log_arctan(root_sum, &h, &drad, var, pool)?
                     }
                 };
                 terms.extend(logs);
@@ -671,6 +584,7 @@ fn scaled(c: &Rational, e: ExprId, pool: &ExprPool) -> ExprId {
 /// Returns `None` for any irreducible factor of degree ≥ 3, which would require a
 /// symbolic `RootSum` over the (degree ≥ 3) algebraic residues — see module docs.
 fn partial_fraction_log_arctan(
+    root_sum: RootSumUse,
     h: &QPoly,
     d: &QPoly,
     var: ExprId,
@@ -787,7 +701,7 @@ fn partial_fraction_log_arctan(
                             // because no `RootSum` can be, or because this one's
                             // minimal polynomial is outside `rootsum_expand`'s
                             // reach and the caller would decline on it anyway.
-                            if !root_sum_wanted(qf, pool) {
+                            if !root_sum_wanted(root_sum, qf, pool) {
                                 return None;
                             }
                             let prs = chain.get_or_insert_with(|| {
@@ -1218,11 +1132,8 @@ mod tests {
         let plain = try_integrate_rational(f, x, &pool).expect("unguarded RootSum path");
         assert!(pool.display(plain).to_string().contains("RootSum"));
 
-        // The guard the four `parametrize` sub-integrations declare.
-        let expandable = {
-            let _g = RootSumExpandedByCaller::enter();
-            try_integrate_rational(f, x, &pool)
-        };
+        // What the four `parametrize` sub-integrations declare.
+        let expandable = try_integrate_rational_with(RootSumUse::Expandable, f, x, &pool);
         assert_eq!(
             expandable,
             Some(plain),
@@ -1230,10 +1141,7 @@ mod tests {
         );
 
         // The three callers that cannot use a `RootSum` at all are unchanged.
-        let suppressed = {
-            let _g = RootSumSuppressed::enter();
-            try_integrate_rational(f, x, &pool)
-        };
+        let suppressed = try_integrate_rational_with(RootSumUse::Discard, f, x, &pool);
         assert_eq!(suppressed, None, "full suppression must still suppress");
     }
 
@@ -1260,42 +1168,14 @@ mod tests {
         let plain = try_integrate_rational(f, x, &pool).expect("unguarded RootSum path");
         assert!(pool.display(plain).to_string().contains("RootSum"));
 
-        let expandable = {
-            let _g = RootSumExpandedByCaller::enter();
-            try_integrate_rational(f, x, &pool)
-        };
+        let expandable = try_integrate_rational_with(RootSumUse::Expandable, f, x, &pool);
         assert_eq!(
             expandable, None,
             "a minimal polynomial `rootsum_expand` cannot split must stay suppressed"
         );
 
-        let suppressed = {
-            let _g = RootSumSuppressed::enter();
-            try_integrate_rational(f, x, &pool)
-        };
+        let suppressed = try_integrate_rational_with(RootSumUse::Discard, f, x, &pool);
         assert_eq!(suppressed, None);
-    }
-
-    /// A guard restores the enclosing mode rather than resetting to the default,
-    /// so `RootSumSuppressed` nested inside `RootSumExpandedByCaller` (an
-    /// engine u-substitution under a `parametrize` frame) leaves the outer frame
-    /// intact when it drops.
-    #[test]
-    fn root_sum_guards_nest_and_restore() {
-        let pool = pool();
-        let x = pool.symbol("x", Domain::Real);
-        let den = pool.add(vec![pool.pow(x, pool.integer(4_i32)), pool.integer(1_i32)]);
-        let num = pool.mul(vec![pool.integer(2_i32), pool.pow(x, pool.integer(2_i32))]);
-        let f = pool.mul(vec![num, pool.pow(den, pool.integer(-1_i32))]);
-
-        let outer = RootSumExpandedByCaller::enter();
-        {
-            let _inner = RootSumSuppressed::enter();
-            assert_eq!(try_integrate_rational(f, x, &pool), None);
-        }
-        assert!(try_integrate_rational(f, x, &pool).is_some());
-        drop(outer);
-        assert!(try_integrate_rational(f, x, &pool).is_some());
     }
 
     #[test]

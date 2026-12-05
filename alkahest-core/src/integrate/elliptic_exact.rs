@@ -651,11 +651,6 @@ pub(super) fn try_definite(
     definite(expr, var, lower, upper, pool).ok()
 }
 
-#[cfg(test)]
-std::thread_local! {
-    static SKIP_QUADRATURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// [`try_definite`] with the reason for a decline (for tests and debugging).
 fn definite(
     expr: ExprId,
@@ -663,6 +658,19 @@ fn definite(
     lower: ExprId,
     upper: ExprId,
     pool: &ExprPool,
+) -> Result<ExprId, &'static str> {
+    definite_with(expr, var, lower, upper, pool, true)
+}
+
+/// [`definite`], with the independent quadrature check on finite intervals
+/// switched by `check_quadrature` (the tests compare the exact value itself).
+fn definite_with(
+    expr: ExprId,
+    var: ExprId,
+    lower: ExprId,
+    upper: ExprId,
+    pool: &ExprPool,
+    check_quadrature: bool,
 ) -> Result<ExprId, &'static str> {
     let (mut a, mut b) = (
         bound(lower, pool).ok_or("bound")?,
@@ -796,8 +804,7 @@ fn definite(
     factors.push(inv_c);
     factors.push(diff);
     let value = simplify(pool.mul(factors), pool).value;
-    #[cfg(test)]
-    if SKIP_QUADRATURE.with(|c| c.get()) {
+    if !check_quadrature {
         return Ok(value);
     }
 
@@ -834,9 +841,7 @@ mod tests {
     }
 
     fn check(f: ExprId, x: ExprId, a: ExprId, b: ExprId, want: f64, pool: &ExprPool) {
-        SKIP_QUADRATURE.with(|c| c.set(true));
-        let raw = definite(f, x, a, b, pool);
-        SKIP_QUADRATURE.with(|c| c.set(false));
+        let raw = definite_with(f, x, a, b, pool, false);
         if let Ok(r) = raw {
             let v = value(r, pool);
             assert!(

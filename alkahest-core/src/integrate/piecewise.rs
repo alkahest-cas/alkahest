@@ -23,9 +23,10 @@
 //!    `±∞`) is cut at the breakpoints and each piece is integrated with
 //!    [`integrate_definite`], so improper pieces get its pole/limit analysis.
 
-use super::engine::{integrate, integrate_definite, IntegrationError};
+use super::engine::{integrate_definite_in, integrate_sub, IntegrationError};
 use crate::deriv::log::{DerivationLog, DerivedExpr, RewriteStep};
 use crate::eval::{eval_exact_rational, eval_f64};
+use crate::integrate::ctx::IntegrateCtx;
 use crate::kernel::expr::PredicateKind;
 use crate::kernel::subs::{mentions_var, subs};
 use crate::kernel::{ExprData, ExprId, ExprPool, IdMap, IdSet};
@@ -558,11 +559,16 @@ fn split(expr: ExprId, var: ExprId, pool: &ExprPool) -> Result<Split, Integratio
 // ---------------------------------------------------------------------------
 
 /// `Some(result)` when `expr` has a `Piecewise`/`abs`/`min`/`max`/… in `var`.
-pub(crate) fn try_integrate(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<IntResult> {
+pub(crate) fn try_integrate(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Option<IntResult> {
     if !needs_piecewise(expr, var, pool) {
         return None;
     }
-    Some(integrate_piecewise(expr, var, pool))
+    Some(integrate_piecewise(ctx, expr, var, pool))
 }
 
 fn value_at(
@@ -606,13 +612,18 @@ fn value_at(
     Ok(v)
 }
 
-fn integrate_piecewise(expr: ExprId, var: ExprId, pool: &ExprPool) -> IntResult {
+fn integrate_piecewise(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> IntResult {
     let sp = split(expr, var, pool)?;
     let k = sp.bps.len();
     let mut log = DerivationLog::new();
     let mut fs: Vec<ExprId> = Vec::with_capacity(k + 1);
     for &p in &sp.pieces {
-        let r = integrate(p, var, pool)?;
+        let r = integrate_sub(ctx, p, var, pool)?;
         log = log.merge(r.log);
         fs.push(r.value);
     }
@@ -729,6 +740,7 @@ fn bound_cmp(a: &Bound, b: &Bound) -> Ordering {
 /// Definite integral of a `Piecewise`-carrying integrand, or `None` when the
 /// integrand has none.
 pub(crate) fn try_definite(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     lower: ExprId,
@@ -738,10 +750,11 @@ pub(crate) fn try_definite(
     if !needs_piecewise(expr, var, pool) {
         return None;
     }
-    Some(definite_piecewise(expr, var, lower, upper, pool))
+    Some(definite_piecewise(ctx, expr, var, lower, upper, pool))
 }
 
 fn definite_piecewise(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     lower: ExprId,
@@ -787,7 +800,7 @@ fn definite_piecewise(
         } else {
             sp.bps[i].expr
         };
-        let r = integrate_definite(sp.pieces[i], var, lo, hi, pool)?;
+        let r = integrate_definite_in(ctx, sp.pieces[i], var, lo, hi, pool)?;
         log = log.merge(r.log);
         terms.push(r.value);
     }
@@ -811,6 +824,7 @@ fn definite_piecewise(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::integrate::engine::{integrate, integrate_definite};
     use crate::kernel::{Domain, ExprPool};
 
     fn num(pool: &ExprPool, e: ExprId) -> f64 {

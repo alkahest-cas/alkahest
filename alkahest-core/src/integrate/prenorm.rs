@@ -50,6 +50,7 @@
 //! otherwise it declines and the caller's ordinary route reports the missing
 //! sign.
 
+use super::ctx::{IntegrateCtx, Pass};
 use super::engine::{
     classify_sample, collect_gate_parameters, is_free_of, verify_antiderivative_exact,
     IntegrationError, SampleVerdict, GATE_X_SAMPLES,
@@ -59,7 +60,6 @@ use crate::kernel::{ExprData, ExprId, ExprPool};
 use crate::simplify::engine::simplify;
 use crate::simplify::{assumed_sign, Sign};
 use rug::ops::Pow;
-use std::cell::Cell;
 use std::collections::HashMap;
 
 /// Most summands an expansion may produce before the pass gives up.
@@ -70,33 +70,6 @@ const MAX_EXPAND_POWER: i64 = 12;
 const MAX_TABULAR_DEGREE: i64 = 24;
 /// Most free parameters the verification sweep will enumerate.
 const MAX_VERIFY_PARAMS: usize = 4;
-
-thread_local! {
-    /// Set while this pass is running, so the full integrator it calls on a
-    /// single term does not re-enter it (the term is already normalised).
-    static ACTIVE: Cell<bool> = const { Cell::new(false) };
-}
-
-struct ActiveGuard;
-
-impl ActiveGuard {
-    fn enter() -> Option<Self> {
-        ACTIVE.with(|a| {
-            if a.get() {
-                None
-            } else {
-                a.set(true);
-                Some(ActiveGuard)
-            }
-        })
-    }
-}
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        ACTIVE.with(|a| a.set(false));
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Small constructors and numeric helpers
@@ -1169,98 +1142,99 @@ fn verify(
 /// `Ok(None)` is a decline (the caller keeps its own diagnostic); `Err` is
 /// only a budget trip.
 pub(crate) fn try_prenormalised(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
 ) -> Result<Option<DerivedExpr<ExprId>>, IntegrationError> {
-    let Some(_guard) = ActiveGuard::enter() else {
-        return Ok(None);
-    };
-    if !crate::kernel::expr_props::mult_tree_is_commutative(pool, expr) {
-        return Ok(None);
-    }
-    crate::budget::check()?;
-    let Some(terms) = expand_terms(expr, var, pool, 0) else {
-        return Ok(None);
-    };
-    let mut terms: Vec<ExprId> = terms
-        .into_iter()
-        .map(|t| normalise_product(t, var, pool))
-        .filter(|&t| !is_int(t, pool, 0))
-        .collect();
-    // Products and powers of sin/cos → sums of single trig factors, so
-    // `P(x)·e^{ax}·sin(x)·cos(2x)` and `eˣ·sin²x` reach the tabular formula.
-    let mut lin = Vec::with_capacity(terms.len());
-    for &t in &terms {
-        match linearize_trig_product(t, var, pool) {
-            Some(ts) => lin.extend(ts),
-            None => lin.push(t),
-        }
-        if lin.len() > MAX_TERMS {
+    ctx.enter_pass(Pass::Prenorm, |ctx| {
+        if !crate::kernel::expr_props::mult_tree_is_commutative(pool, expr) {
             return Ok(None);
         }
-    }
-    terms = lin;
-
-    let mut conds: Vec<SideCondition> = Vec::new();
-    let mut pieces = Vec::with_capacity(terms.len());
-    let mut matched_any = false;
-    let mut pending: Vec<ExprId> = Vec::new();
-    for &t in &terms {
         crate::budget::check()?;
-        if is_free_of(t, var, pool) {
-            pieces.push(pool.mul(vec![t, var]));
-            continue;
-        }
-        match integrate_shape(t, var, pool, &mut conds) {
-            Some(f) => {
-                matched_any = true;
-                pieces.push(f);
+        let Some(terms) = expand_terms(expr, var, pool, 0) else {
+            return Ok(None);
+        };
+        let mut terms: Vec<ExprId> = terms
+            .into_iter()
+            .map(|t| normalise_product(t, var, pool))
+            .filter(|&t| !is_int(t, pool, 0))
+            .collect();
+        // Products and powers of sin/cos → sums of single trig factors, so
+        // `P(x)·e^{ax}·sin(x)·cos(2x)` and `eˣ·sin²x` reach the tabular formula.
+        let mut lin = Vec::with_capacity(terms.len());
+        for &t in &terms {
+            match linearize_trig_product(t, var, pool) {
+                Some(ts) => lin.extend(ts),
+                None => lin.push(t),
             }
-            None => pending.push(t),
+            if lin.len() > MAX_TERMS {
+                return Ok(None);
+            }
         }
-    }
-    // Nothing changed shape and nothing matched: the full integrator already
-    // saw exactly this, so asking it again would only repeat its decline.
-    if !matched_any && terms.len() == 1 && terms[0] == expr {
-        return Ok(None);
-    }
-    for t in pending {
+        terms = lin;
+
+        let mut conds: Vec<SideCondition> = Vec::new();
+        let mut pieces = Vec::with_capacity(terms.len());
+        let mut matched_any = false;
+        let mut pending: Vec<ExprId> = Vec::new();
+        for &t in &terms {
+            crate::budget::check()?;
+            if is_free_of(t, var, pool) {
+                pieces.push(pool.mul(vec![t, var]));
+                continue;
+            }
+            match integrate_shape(t, var, pool, &mut conds) {
+                Some(f) => {
+                    matched_any = true;
+                    pieces.push(f);
+                }
+                None => pending.push(t),
+            }
+        }
+        // Nothing changed shape and nothing matched: the full integrator already
+        // saw exactly this, so asking it again would only repeat its decline.
+        if !matched_any && terms.len() == 1 && terms[0] == expr {
+            return Ok(None);
+        }
+        for t in pending {
+            crate::budget::check()?;
+            match super::engine::integrate_sub(ctx, t, var, pool) {
+                Ok(r) => pieces.push(r.value),
+                Err(e) if e.is_budget() => return Err(e),
+                Err(_) => return Ok(None),
+            }
+        }
+        let raw = mk_add(pieces, pool);
+        let f = simplify(raw, pool).value;
+        // Deduplicate the conditions (several terms can need the same one).
+        let mut uniq: Vec<SideCondition> = Vec::new();
+        for c in conds {
+            if !uniq.contains(&c) {
+                uniq.push(c);
+            }
+        }
         crate::budget::check()?;
-        match super::engine::integrate(t, var, pool) {
-            Ok(r) => pieces.push(r.value),
-            Err(e) if e.is_budget() => return Err(e),
-            Err(_) => return Ok(None),
+        if !verify(f, expr, var, &uniq, pool) {
+            return Ok(None);
         }
-    }
-    let raw = mk_add(pieces, pool);
-    let f = simplify(raw, pool).value;
-    // Deduplicate the conditions (several terms can need the same one).
-    let mut uniq: Vec<SideCondition> = Vec::new();
-    for c in conds {
-        if !uniq.contains(&c) {
-            uniq.push(c);
+        // The outermost `integrate` refuses an answer that is right only where the
+        // integrand is real. Ask the same question here, so such a candidate is
+        // this tier's decline — and the tiers after it (by-parts, which closes
+        // `∫dx/(√x·√(1+x))` as `2·asinh(√x)`) still get their turn.
+        if super::branch_check::complex_branch_mismatch(f, expr, var, pool).is_some() {
+            return Ok(None);
         }
-    }
-    crate::budget::check()?;
-    if !verify(f, expr, var, &uniq, pool) {
-        return Ok(None);
-    }
-    // The outermost `integrate` refuses an answer that is right only where the
-    // integrand is real. Ask the same question here, so such a candidate is
-    // this tier's decline — and the tiers after it (by-parts, which closes
-    // `∫dx/(√x·√(1+x))` as `2·asinh(√x)`) still get their turn.
-    if super::branch_check::complex_branch_mismatch(f, expr, var, pool).is_some() {
-        return Ok(None);
-    }
-    let mut log = DerivationLog::new();
-    log.push(RewriteStep::with_conditions(
-        "int_prenormalise_termwise",
-        expr,
-        f,
-        uniq,
-    ));
-    Ok(Some(DerivedExpr::with_log(f, log)))
+        let mut log = DerivationLog::new();
+        log.push(RewriteStep::with_conditions(
+            "int_prenormalise_termwise",
+            expr,
+            f,
+            uniq,
+        ));
+        Ok(Some(DerivedExpr::with_log(f, log)))
+    })
+    .unwrap_or(Ok(None))
 }
 
 /// `Γ(s)` for an exact `s > 0`: `(s−1)!` at integers, `(2m)!/(4^m m!)·√π` at

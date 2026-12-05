@@ -44,49 +44,25 @@
 //! existing route has had its turn, so no answer the integrator already gave
 //! changes.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 
 use crate::deriv::log::{DerivationLog, DerivedExpr, RewriteStep};
 use crate::kernel::{Domain, ExprData, ExprId, ExprPool};
 use crate::simplify::engine::simplify;
 
+use super::ctx::{IntegrateCtx, RootSumUse};
 use super::engine::{
-    integrate, is_free_of, verify_antiderivative_status_parametric, IntegrationError,
+    integrate_sub, is_free_of, verify_antiderivative_status_parametric, IntegrationError,
 };
 
-thread_local! {
-    /// Nesting depth of this pass.  The inner integrals it starts are rational
-    /// in `u` (or free of hyperbolic functions), so re-entry is bounded anyway;
-    /// the cap keeps a pathological nesting from multiplying the cost.
-    static DEPTH: Cell<u32> = const { Cell::new(0) };
-}
-
+/// Nesting cap of this pass (`IntegrateCtx::exp_subst_depth`).  The inner
+/// integrals it starts are rational in `u` (or free of hyperbolic functions),
+/// so re-entry is bounded anyway; the cap keeps a pathological nesting from
+/// multiplying the cost.
 const MAX_DEPTH: u32 = 2;
 /// Largest `|n|` in `u^n` the substitution produces before giving up: the
 /// rational integrator's cost grows with the degree.
 const MAX_EXPONENT: i64 = 24;
-
-struct DepthGuard;
-
-impl DepthGuard {
-    fn enter() -> Option<Self> {
-        DEPTH.with(|d| {
-            if d.get() >= MAX_DEPTH {
-                None
-            } else {
-                d.set(d.get() + 1);
-                Some(DepthGuard)
-            }
-        })
-    }
-}
-
-impl Drop for DepthGuard {
-    fn drop(&mut self) {
-        DEPTH.with(|d| d.set(d.get() - 1));
-    }
-}
 
 fn neg(e: ExprId, pool: &ExprPool) -> ExprId {
     pool.mul(vec![pool.integer(-1_i32), e])
@@ -393,6 +369,7 @@ pub(crate) enum ExpStage {
 ///
 /// `Ok(None)` is a decline.  A budget error propagates.
 pub(crate) fn try_exp_substitution(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -405,9 +382,24 @@ pub(crate) fn try_exp_substitution(
     if !rewritable && probe.is_empty() {
         return Ok(None);
     }
-    let Some(_guard) = DepthGuard::enter() else {
+    if ctx.exp_subst_depth >= MAX_DEPTH {
         return Ok(None);
-    };
+    }
+    ctx.scoped(
+        |c| c.exp_subst_depth += 1,
+        |ctx| substitute(ctx, expr, var, pool, stage, rewritable),
+    )
+}
+
+/// [`try_exp_substitution`] past its shape and depth checks.
+fn substitute(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+    stage: ExpStage,
+    rewritable: bool,
+) -> Result<Option<DerivedExpr<ExprId>>, IntegrationError> {
     let rewritten = if rewritable {
         simplify(to_exponential(expr, var, pool), pool).value
     } else {
@@ -425,14 +417,12 @@ pub(crate) fn try_exp_substitution(
         // `1/g` is kept outside the inner integral: a symbolic `g` (`log 2`
         // for `2ˣ`) would otherwise stop the rational integrator.
         let h = simplify(pool.mul(vec![r, recip(u, pool)]), pool).value;
-        let inner = {
-            let _no_root_sum = super::risch::rational_integrate::RootSumSuppressed::enter();
-            match integrate(h, u, pool) {
+        let inner =
+            match ctx.with_root_sum(RootSumUse::Discard, |ctx| integrate_sub(ctx, h, u, pool)) {
                 Ok(v) => Some(pool.mul(vec![recip(g, pool), v.value])),
                 Err(e) if e.is_budget() => return Err(e),
                 Err(_) => None,
-            }
-        };
+            };
         if let Some(inner) = inner {
             // `log u = g·x` exactly (`u > 0`); substitute that first so the
             // answer does not carry `log(exp(g·x))`.
@@ -456,7 +446,7 @@ pub(crate) fn try_exp_substitution(
     //    integrator (the Risch tower sees plain exponentials).
     if stage == ExpStage::Rewrite && rewritable && rewritten != expr {
         crate::budget::check()?;
-        match integrate(rewritten, var, pool) {
+        match integrate_sub(ctx, rewritten, var, pool) {
             Ok(v) => {
                 let f = v.value;
                 if verify_antiderivative_status_parametric(f, expr, var, pool).is_some() {
@@ -474,6 +464,7 @@ pub(crate) fn try_exp_substitution(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::integrate::engine::integrate;
     use crate::integrate::engine::verify_antiderivative_status;
 
     fn parsed(src: &str) -> (ExprPool, ExprId, ExprId) {

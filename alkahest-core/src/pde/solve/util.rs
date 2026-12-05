@@ -1099,10 +1099,7 @@ fn integrate_core(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
     // Principal-branch logs: first integrals are defined up to a constant, and
     // the algebra downstream (solving for parameters, exponentiating) wants
     // `log x`, not `log|x|`.
-    let r = {
-        let _principal = crate::integrate::real_log::PrincipalLogs::enter();
-        crate::integrate::integrate(e, v, pool).ok()?
-    };
+    let r = { crate::integrate::engine::integrate_principal_logs(e, v, pool).ok()? };
     let val = r.value;
     if names_in(&[val], pool).contains("Integral") {
         return None;

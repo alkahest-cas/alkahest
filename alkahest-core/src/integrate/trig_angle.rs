@@ -20,39 +20,14 @@
 //! trigonometric sum in the denominator — and the answer is back-substituted
 //! `y ↦ g·x` and gated against the original integrand.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 
 use crate::deriv::log::{DerivationLog, DerivedExpr, RewriteStep};
 use crate::kernel::{Domain, ExprData, ExprId, ExprPool};
 use crate::simplify::engine::{simplify, simplify_expanded};
 
-use super::engine::{integrate, is_free_of, verify_antiderivative_status, IntegrationError};
-
-thread_local! {
-    static ACTIVE: Cell<bool> = const { Cell::new(false) };
-}
-
-struct ActiveGuard;
-
-impl ActiveGuard {
-    fn enter() -> Option<Self> {
-        ACTIVE.with(|a| {
-            if a.get() {
-                None
-            } else {
-                a.set(true);
-                Some(ActiveGuard)
-            }
-        })
-    }
-}
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        ACTIVE.with(|a| a.set(false));
-    }
-}
+use super::ctx::{IntegrateCtx, Pass};
+use super::engine::{integrate_sub, is_free_of, verify_antiderivative_status, IntegrationError};
 
 /// Largest multiple `|k|` of the base angle that is expanded.
 const MAX_MULTIPLE: i64 = 8;
@@ -219,6 +194,7 @@ fn is_monomial(d: ExprId, s: ExprId, c: ExprId, pool: &ExprPool) -> bool {
 
 /// See the module docs.  `Ok(None)` is a decline.
 pub(crate) fn try_trig_angle_reduction(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -227,76 +203,78 @@ pub(crate) fn try_trig_angle_reduction(
     if collect(expr, var, pool, &mut slopes).is_none() || slopes.is_empty() {
         return Ok(None);
     }
-    let Some(_guard) = ActiveGuard::enter() else {
-        return Ok(None);
-    };
-    crate::budget::check()?;
-    // θ = g·x with g = gcd of the slopes (as rationals).
-    let mut den = rug::Integer::from(1);
-    for a in &slopes {
-        den = den.lcm(a.denom());
-    }
-    let mut num = rug::Integer::from(0);
-    for a in &slopes {
-        num = num.gcd(&(rug::Integer::from(a.numer() * &den) / a.denom()));
-    }
-    let g = rug::Rational::from((num, den));
-    let s = pool.symbol("__trig_angle_s", Domain::Real);
-    let c = pool.symbol("__trig_angle_c", Domain::Real);
-    let Some(r) = rewrite(expr, var, &g, s, c, pool) else {
-        return Ok(None);
-    };
-    let Ok((n, d)) = crate::poly::cancel::together_parts(r, vec![s, c], pool) else {
-        return Ok(None);
-    };
-    let body = if is_monomial(d, s, c, pool) {
-        simplify_expanded(pool.mul(vec![n, pool.pow(d, pool.integer(-1_i32))]), pool).value
-    } else {
-        pool.mul(vec![n, pool.pow(d, pool.integer(-1_i32))])
-    };
-    let y = pool.symbol("__trig_angle_y", Domain::Real);
-    let mut to_y = HashMap::new();
-    to_y.insert(s, pool.func("sin", vec![y]));
-    to_y.insert(c, pool.func("cos", vec![y]));
-    let g_expr = pool.rational(g.numer().clone(), g.denom().clone());
-    let h = simplify(
-        pool.mul(vec![
-            crate::kernel::subs(body, &to_y, pool),
-            pool.pow(g_expr, pool.integer(-1_i32)),
-        ]),
-        pool,
-    )
-    .value;
-    // Nothing to gain when the reduction reproduces the integrand.
-    let mut same = HashMap::new();
-    same.insert(y, var);
-    if g == 1
-        && simplify(crate::kernel::subs(h, &same, pool), pool).value == simplify(expr, pool).value
-    {
-        return Ok(None);
-    }
-    let inner = match integrate(h, y, pool) {
-        Ok(v) => v.value,
-        Err(e) if e.is_budget() => return Err(e),
-        Err(_) => return Ok(None),
-    };
-    let mut back = HashMap::new();
-    back.insert(y, pool.mul(vec![g_expr, var]));
-    let f = simplify(crate::kernel::subs(inner, &back, pool), pool).value;
-    if verify_antiderivative_status(f, expr, var, pool).is_none() {
-        return Ok(None);
-    }
-    let mut log = DerivationLog::new();
-    // The inner half-angle logarithms (`log(tan(x/8) − 1)`) are negative on
-    // part of the real line: give the real branch.
-    let f = super::real_log::realify_logs(f, expr, var, pool);
-    log.push(RewriteStep::simple("int_trig_single_angle", expr, f));
-    Ok(Some(DerivedExpr::with_log(f, log)))
+    ctx.enter_pass(Pass::TrigAngle, |ctx| {
+        crate::budget::check()?;
+        // θ = g·x with g = gcd of the slopes (as rationals).
+        let mut den = rug::Integer::from(1);
+        for a in &slopes {
+            den = den.lcm(a.denom());
+        }
+        let mut num = rug::Integer::from(0);
+        for a in &slopes {
+            num = num.gcd(&(rug::Integer::from(a.numer() * &den) / a.denom()));
+        }
+        let g = rug::Rational::from((num, den));
+        let s = pool.symbol("__trig_angle_s", Domain::Real);
+        let c = pool.symbol("__trig_angle_c", Domain::Real);
+        let Some(r) = rewrite(expr, var, &g, s, c, pool) else {
+            return Ok(None);
+        };
+        let Ok((n, d)) = crate::poly::cancel::together_parts(r, vec![s, c], pool) else {
+            return Ok(None);
+        };
+        let body = if is_monomial(d, s, c, pool) {
+            simplify_expanded(pool.mul(vec![n, pool.pow(d, pool.integer(-1_i32))]), pool).value
+        } else {
+            pool.mul(vec![n, pool.pow(d, pool.integer(-1_i32))])
+        };
+        let y = pool.symbol("__trig_angle_y", Domain::Real);
+        let mut to_y = HashMap::new();
+        to_y.insert(s, pool.func("sin", vec![y]));
+        to_y.insert(c, pool.func("cos", vec![y]));
+        let g_expr = pool.rational(g.numer().clone(), g.denom().clone());
+        let h = simplify(
+            pool.mul(vec![
+                crate::kernel::subs(body, &to_y, pool),
+                pool.pow(g_expr, pool.integer(-1_i32)),
+            ]),
+            pool,
+        )
+        .value;
+        // Nothing to gain when the reduction reproduces the integrand.
+        let mut same = HashMap::new();
+        same.insert(y, var);
+        if g == 1
+            && simplify(crate::kernel::subs(h, &same, pool), pool).value
+                == simplify(expr, pool).value
+        {
+            return Ok(None);
+        }
+        let inner = match integrate_sub(ctx, h, y, pool) {
+            Ok(v) => v.value,
+            Err(e) if e.is_budget() => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let mut back = HashMap::new();
+        back.insert(y, pool.mul(vec![g_expr, var]));
+        let f = simplify(crate::kernel::subs(inner, &back, pool), pool).value;
+        if verify_antiderivative_status(f, expr, var, pool).is_none() {
+            return Ok(None);
+        }
+        let mut log = DerivationLog::new();
+        // The inner half-angle logarithms (`log(tan(x/8) − 1)`) are negative on
+        // part of the real line: give the real branch.
+        let f = super::real_log::realify_logs(f, expr, var, pool);
+        log.push(RewriteStep::simple("int_trig_single_angle", expr, f));
+        Ok(Some(DerivedExpr::with_log(f, log)))
+    })
+    .unwrap_or(Ok(None))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::integrate::engine::integrate;
 
     fn solves(src: &str) {
         let pool = ExprPool::new();

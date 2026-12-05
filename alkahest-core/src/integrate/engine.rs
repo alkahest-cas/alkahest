@@ -1,3 +1,4 @@
+use super::ctx::{IntegrateCtx, IntegrateOptions, Role, RootSumUse};
 use crate::calculus::trig_pole::Side;
 /// Symbolic integration — rule-based Risch subset.
 ///
@@ -552,35 +553,14 @@ fn inverse_trig_derivative(name: &str, var: ExprId, pool: &ExprPool) -> Option<E
 /// it decline cleanly rather than expanding a huge intermediate form).
 const MAX_INVERSE_TRIG_POWER: i64 = 12;
 
-thread_local! {
-    /// Re-entry depth of [`try_inverse_trig_ibp`] on the current thread.  Needed
-    /// because a `k ≥ 2` residual of a *rational*-derivative inverse function
-    /// (atan/atanh) is `∫ log(1∓x²)/(1∓x²) dx`, which the Risch log-case
-    /// integrates by parts back into `∫ atan(x)·(…) dx` — a product that re-enters
-    /// this branch, forming a mutual-recursion cycle with no elementary fixed
-    /// point.  Bounding the re-entry depth breaks the cycle so those genuinely
-    /// non-elementary integrals decline cleanly instead of overflowing the stack.
-    /// The elementary (algebraic-derivative) cases never re-enter, so the bound
-    /// does not affect them.
-    static INVERSE_TRIG_IBP_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-/// Maximum re-entry depth for [`try_inverse_trig_ibp`].  The elementary
-/// (asin/acos/asinh/acosh) reductions enter exactly once, so `1` suffices;
-/// deeper re-entry only ever arises from the non-elementary atan²/atanh² cycle,
-/// which must decline.
+/// Maximum re-entry depth for [`try_inverse_trig_ibp`]
+/// (`IntegrateCtx::inverse_trig_ibp_depth`).  Needed because a `k ≥ 2` residual
+/// of a *rational*-derivative inverse function (atan/atanh) is
+/// `∫ log(1∓x²)/(1∓x²) dx`, which the Risch log-case integrates by parts back
+/// into `∫ atan(x)·(…) dx` — a product that re-enters this branch, forming a
+/// mutual-recursion cycle with no elementary fixed point.  The elementary
+/// (asin/acos/asinh/acosh) reductions enter exactly once, so `1` suffices.
 const INVERSE_TRIG_IBP_MAX_DEPTH: u32 = 1;
-
-/// RAII guard that increments [`INVERSE_TRIG_IBP_DEPTH`] on construction and
-/// decrements it on drop, so the depth is restored on every exit path (including
-/// the `?` early returns in [`try_inverse_trig_ibp`]).
-struct InverseTrigIbpDepthGuard;
-
-impl Drop for InverseTrigIbpDepthGuard {
-    fn drop(&mut self) {
-        INVERSE_TRIG_IBP_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-    }
-}
 
 /// If `a` is `f(var)` or `f(var)^k` for an inverse-trig `f` and integer `k ≥ 1`,
 /// return `(fname, k)`.  A bare function is treated as `k = 1`.  Non-integer,
@@ -676,6 +656,7 @@ fn match_inverse_trig_power(
 /// residual `∫ log(1∓x²)/(1∓x²) dx`).  Returns `None` if any sub-integral
 /// declines.
 fn integrate_inverse_trig_power(
+    ctx: &mut IntegrateCtx,
     coeff: ExprId,
     fname: &str,
     k: i64,
@@ -684,13 +665,13 @@ fn integrate_inverse_trig_power(
 ) -> Option<ExprId> {
     // Base case: pure ∫ coeff dx (coeff is inverse-trig-free ⇒ no re-entry).
     if k <= 0 {
-        return integrate_additive(coeff, var, pool);
+        return integrate_additive(ctx, coeff, var, pool);
     }
 
     let fprime = inverse_trig_derivative(fname, var, pool)?;
 
     // C = ∫ coeff dx (full engine, so rational/algebraic-√ residuals resolve).
-    let cap = simplify(integrate_additive(coeff, var, pool)?, pool).value;
+    let cap = simplify(integrate_additive(ctx, coeff, var, pool)?, pool).value;
 
     // Main term C·f^k.
     let f = pool.func(fname, vec![var]);
@@ -709,7 +690,7 @@ fn integrate_inverse_trig_power(
     // top-level sum (e.g. `(asin − x√)/(2√) → asin/(2√) − x/2`); the base case
     // then integrates each summand independently through the full pipeline.
     let new_coeff = simplify_expanded(pool.mul(vec![cap, fprime]), pool).value;
-    let residual = integrate_inverse_trig_power(new_coeff, fname, k - 1, var, pool)?;
+    let residual = integrate_inverse_trig_power(ctx, new_coeff, fname, k - 1, var, pool)?;
     let neg = pool.mul(vec![pool.integer(-k), residual]);
 
     Some(pool.add(vec![main, neg]))
@@ -722,15 +703,20 @@ fn integrate_inverse_trig_power(
 /// inverse-trig IBP reduction (which needs the u-substitution fallback to close)
 /// would be missed; splitting here routes each term through the fallback.
 /// Returns `None` if any summand declines.
-fn integrate_additive(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
+fn integrate_additive(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Option<ExprId> {
     if let ExprData::Add(args) = pool.get(expr) {
         let mut terms = Vec::with_capacity(args.len());
         for a in args {
-            terms.push(integrate_additive(a, var, pool)?);
+            terms.push(integrate_additive(ctx, a, var, pool)?);
         }
         return Some(pool.add(terms));
     }
-    integrate(expr, var, pool).ok().map(|d| d.value)
+    integrate_sub(ctx, expr, var, pool).ok().map(|d| d.value)
 }
 
 /// Integrate `∫ rest(x)·f(x)^k dx` by parts, where `f ∈ {atan, asin, acos,
@@ -754,6 +740,7 @@ fn integrate_additive(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<Expr
 /// so a wrong integral is never emitted.  Returns `None` (decline) when the
 /// shape does not match or any sub-integral declines.
 fn try_inverse_trig_ibp(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -767,14 +754,13 @@ fn try_inverse_trig_ibp(
     }
 
     // Break the atan²/atanh² mutual-recursion cycle with the Risch log-case.
-    let depth = INVERSE_TRIG_IBP_DEPTH.with(|d| d.get());
-    if depth >= INVERSE_TRIG_IBP_MAX_DEPTH {
+    if ctx.inverse_trig_ibp_depth >= INVERSE_TRIG_IBP_MAX_DEPTH {
         return None;
     }
-    INVERSE_TRIG_IBP_DEPTH.with(|d| d.set(depth + 1));
-    let _depth_guard = InverseTrigIbpDepthGuard;
-
-    let result = integrate_inverse_trig_power(rest, &fname, k, var, pool)?;
+    let result = ctx.scoped(
+        |c| c.inverse_trig_ibp_depth += 1,
+        |ctx| integrate_inverse_trig_power(ctx, rest, &fname, k, var, pool),
+    )?;
 
     // Soundness gate: only emit when d/dx result equals the integrand.
     if !verify_antiderivative(result, expr, var, pool) {
@@ -1569,6 +1555,7 @@ fn weierstrass_rewrite(expr: ExprId, var: ExprId, t: ExprId, pool: &ExprPool) ->
 /// single most expensive route in the elementary integrator. A budget error now
 /// propagates; a genuine decline still returns `Ok(None)`.
 fn try_weierstrass_rational_trig(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -1588,7 +1575,7 @@ fn try_weierstrass_rational_trig(
     // `(−π, π)`. Normalise first, and if the denominator disappears integrate
     // the polynomial directly: power reduction gives a closed form that is
     // continuous on ℝ.
-    if let Some(found) = try_trig_normal_form_first(expr, var, pool, log)? {
+    if let Some(found) = try_trig_normal_form_first(ctx, expr, var, pool, log)? {
         return Ok(Some(found));
     }
 
@@ -1618,19 +1605,16 @@ fn try_weierstrass_rational_trig(
     // cannot evaluate one).  Tell the rational integrator so, and it declines
     // before paying for the Lazard–Rioboo–Trager number-field GCD instead of
     // after — same answer, without the dominant cost of this route.
-    let inner = {
-        let _no_root_sum = super::risch::rational_integrate::RootSumSuppressed::enter();
-        match integrate(g, t, pool) {
-            Ok(inner) => inner,
-            // Not this route declining — the caller wants out.
-            Err(e) if e.is_budget() => return Err(e),
-            // `P′/(P² + k)`, whose real form the suppressed `RootSum` would
-            // have carried: `atan(P/√k)/√k` (gated below with the rest).
-            Err(_) => match super::rational_atan::atan_of_polynomial(g, t, pool) {
-                Some(f) => DerivedExpr::new(f),
-                None => return Ok(None),
-            },
-        }
+    let inner = match ctx.with_root_sum(RootSumUse::Discard, |ctx| integrate_sub(ctx, g, t, pool)) {
+        Ok(inner) => inner,
+        // Not this route declining — the caller wants out.
+        Err(e) if e.is_budget() => return Err(e),
+        // `P′/(P² + k)`, whose real form the suppressed `RootSum` would
+        // have carried: `atan(P/√k)/√k` (gated below with the rest).
+        Err(_) => match super::rational_atan::atan_of_polynomial(g, t, pool) {
+            Some(f) => DerivedExpr::new(f),
+            None => return Ok(None),
+        },
     };
 
     // Back-substitute t = tan(x/2), rewriting every `atan(a·t + b)` into a
@@ -1673,7 +1657,7 @@ fn try_weierstrass_rational_trig(
     if half_angle_result_jumps(result, expr, var, pool) {
         // Cancel the jumps exactly where they can be sized (one-sided limits
         // at the odd multiples of π); only what resists keeps the local label.
-        if super::continuity::step_correction_enabled() {
+        if !ctx.options.raw_antiderivative {
             if let Some(fixed) =
                 super::continuity::periodic_step_correction(result, expr, var, pool)
             {
@@ -1717,6 +1701,7 @@ pub(crate) const WEIERSTRASS_LOCAL_RULE: &str = "int_weierstrass_trig_local";
 /// not close; a budget error propagates. The candidate is gated against the
 /// *original* integrand.
 fn try_trig_normal_form_first(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -1728,7 +1713,7 @@ fn try_trig_normal_form_first(
     }
     // `normal` has no rational-trig denominator, so the half-angle route
     // cannot fire again on it: the recursion is one level deep.
-    let found = match integrate(normal, var, pool) {
+    let found = match integrate_sub(ctx, normal, var, pool) {
         Ok(found) => found,
         Err(e) if e.is_budget() => return Err(e),
         Err(_) => return Ok(None),
@@ -2253,6 +2238,7 @@ const BIOCHE_RULE: &str = "int_bioche_tan_trig";
 /// [`super::continuity::periodic_step_correction`] (or, failing that, the
 /// result is labelled valid on `(−π/2, π/2)` only).
 fn try_bioche_tan_rational_trig(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -2299,16 +2285,14 @@ fn try_bioche_tan_rational_trig(
     if !is_free_of(g_t, c, pool) || !is_free_of(g_t, var, pool) {
         return Ok(None);
     }
-    let inner = {
-        let _no_root_sum = super::risch::rational_integrate::RootSumSuppressed::enter();
-        match integrate(g_t, t, pool) {
-            Ok(inner) => inner,
-            Err(e) if e.is_budget() => return Err(e),
-            Err(_) => match super::rational_atan::atan_of_polynomial(g_t, t, pool) {
-                Some(f) => DerivedExpr::new(f),
-                None => return Ok(None),
-            },
-        }
+    let inner = match ctx.with_root_sum(RootSumUse::Discard, |ctx| integrate_sub(ctx, g_t, t, pool))
+    {
+        Ok(inner) => inner,
+        Err(e) if e.is_budget() => return Err(e),
+        Err(_) => match super::rational_atan::atan_of_polynomial(g_t, t, pool) {
+            Some(f) => DerivedExpr::new(f),
+            None => return Ok(None),
+        },
     };
     let two_x = pool.mul(vec![pool.integer(2_i32), var]);
     let mut back = HashMap::new();
@@ -2333,7 +2317,7 @@ fn try_bioche_tan_rational_trig(
     if !verify_antiderivative(result, expr, var, pool) {
         return Ok(None);
     }
-    if super::continuity::step_correction_enabled() {
+    if !ctx.options.raw_antiderivative {
         if let Some(fixed) = super::continuity::periodic_step_correction(result, expr, var, pool) {
             log.push(RewriteStep::simple(BIOCHE_RULE, expr, result));
             log.push(RewriteStep::simple(
@@ -2438,6 +2422,7 @@ const BIOCHE_SINCOS_RULE: &str = "int_bioche_sincos_trig";
 /// pole the integrand does not have, so the antiderivative is continuous
 /// wherever the integrand is.  Gated against the original integrand.
 fn try_bioche_sincos_rational_trig(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -2505,14 +2490,12 @@ fn try_bioche_sincos_rational_trig(
         if !is_free_of(g_u, s, pool) || !is_free_of(g_u, c, pool) || !is_free_of(g_u, var, pool) {
             continue;
         }
-        let inner = {
-            let _no_root_sum = super::risch::rational_integrate::RootSumSuppressed::enter();
-            match integrate(g_u, u, pool) {
+        let inner =
+            match ctx.with_root_sum(RootSumUse::Discard, |ctx| integrate_sub(ctx, g_u, u, pool)) {
                 Ok(inner) => inner,
                 Err(e) if e.is_budget() => return Err(e),
                 Err(_) => continue,
-            }
-        };
+            };
         let mut back = HashMap::new();
         back.insert(u, back_to);
         let result = simplify(crate::kernel::subs(inner.value, &back, pool), pool).value;
@@ -2538,6 +2521,7 @@ fn try_bioche_sincos_rational_trig(
 /// branch, and `F(x) = −G(π/2 − u)/u′` for `G = ∫R(tan y)dy`. `G`'s `tan y` is
 /// written back as `tan(u)^{-1}` (the same value).
 fn try_cot_reflection(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -2600,7 +2584,7 @@ fn try_cot_reflection(
     if !is_free_of(g, var, pool) {
         return Ok(None);
     }
-    let big_g = match integrate(g, y, pool) {
+    let big_g = match integrate_sub(ctx, g, y, pool) {
         Ok(r) => r,
         Err(e) if e.is_budget() => return Err(e),
         Err(_) => return Ok(None),
@@ -2903,6 +2887,7 @@ fn match_log_denominator(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<(
 /// Crate-internal entry to the rule-based integrator (no algebraic dispatch).
 /// Used by the algebraic engine to integrate the rational part A(x).
 pub(crate) fn integrate_raw(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -2926,7 +2911,7 @@ pub(crate) fn integrate_raw(
     //   ∫ rest(x)·f(x) dx with f ∈ {atan, asin, acos} and arg == var.
     // Handles both the bare case (∫ atan(x) dx) and the product case
     // (∫ x·atan(x) dx). Soundness-gated inside the helper.
-    if let Some(result) = try_inverse_trig_ibp(expr, var, pool, log) {
+    if let Some(result) = try_inverse_trig_ibp(ctx, expr, var, pool, log) {
         return Ok(result);
     }
 
@@ -2968,18 +2953,18 @@ pub(crate) fn integrate_raw(
     // integrands they decline (e.g. 1/(2+cos x), 1/(1+sin x)); the nicer closed
     // forms for ∫sin², ∫sec², ∫sin(2x)cos(x) are preserved.  Soundness-gated in
     // the helper.
-    if let Some(result) = try_weierstrass_rational_trig(expr, var, pool, log)? {
+    if let Some(result) = try_weierstrass_rational_trig(ctx, expr, var, pool, log)? {
         return Ok(result);
     }
     // What half-angle declines, `t = tan x` may still close when the integrand
     // is invariant under `x ↦ x + π` (`1/(1 + sin²x)`).
-    if let Some(result) = try_bioche_tan_rational_trig(expr, var, pool, log)? {
+    if let Some(result) = try_bioche_tan_rational_trig(ctx, expr, var, pool, log)? {
         return Ok(result);
     }
     // And `u = cos x` / `u = sin x` when the integrand is odd under `x ↦ −x`
     // / `x ↦ π − x` (`sin x/(1 + sin²x)`): the substituted integrand has no
     // doubled degree and no tangent poles, so the answer is continuous.
-    if let Some(result) = try_bioche_sincos_rational_trig(expr, var, pool, log)? {
+    if let Some(result) = try_bioche_sincos_rational_trig(ctx, expr, var, pool, log)? {
         return Ok(result);
     }
 
@@ -3034,7 +3019,7 @@ pub(crate) fn integrate_raw(
         Node::Add(args) => {
             let mut int_args = Vec::with_capacity(args.len());
             for a in &args {
-                let ia = integrate_raw(*a, var, pool, log)?;
+                let ia = integrate_raw(ctx, *a, var, pool, log)?;
                 int_args.push(ia);
             }
             let result = pool.add(int_args);
@@ -3080,7 +3065,7 @@ pub(crate) fn integrate_raw(
             }
 
             // Integrate the non-constant part
-            let int_inner = integrate_raw(inner, var, pool, log)?;
+            let int_inner = integrate_raw(ctx, inner, var, pool, log)?;
 
             let result = match const_factor {
                 None => int_inner,
@@ -3297,42 +3282,111 @@ pub fn integrate(
     var: ExprId,
     pool: &ExprPool,
 ) -> Result<DerivedExpr<ExprId>, IntegrationError> {
-    let frame = IntegrateFrame::enter(pool);
-    let mut result = match integrate_dispatch(expr, var, pool) {
-        Ok(r) => r,
-        // A certificate is a claim about the *caller's* integrand, so it names
-        // that integrand. The engines that prove non-elementarity describe the
-        // obstruction they found — often on a sub-integrand or coefficient
-        // (`1/log(x)` for `∫ sin(x)/log(x) dx`) — and that text used to be the
-        // whole message, which read as though the caller had asked about
-        // `1/log(x)`.
-        Err(IntegrationError::NonElementary(msg)) if frame.outermost => {
-            return Err(IntegrationError::NonElementary(format!(
-                "∫ {} d{} — {msg}",
-                crate::kernel::render_unicode(expr, pool),
-                crate::kernel::render_unicode(var, pool),
-            )));
-        }
-        Err(e) => return Err(e),
+    integrate_with_options(IntegrateOptions::default(), expr, var, pool)
+}
+
+/// [`integrate`] with caller-chosen [`IntegrateOptions`].
+pub(crate) fn integrate_with_options(
+    options: IntegrateOptions,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Result<DerivedExpr<ExprId>, IntegrationError> {
+    integrate_in(
+        &mut IntegrateCtx::new(options),
+        Role::Caller,
+        expr,
+        var,
+        pool,
+    )
+}
+
+/// [`integrate`] keeping principal-branch logarithms (`log x`, not `log|x|`),
+/// for a caller whose antiderivative feeds an expression with a free constant
+/// that absorbs the difference — `dsolve`'s `exp(∫p dx)` is `x`, not `|x|`, for
+/// `p = 1/x`, and `C·x` is the same family as `C·|x|`.
+pub(crate) fn integrate_principal_logs(
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Result<DerivedExpr<ExprId>, IntegrationError> {
+    let options = IntegrateOptions {
+        principal_logs: true,
+        ..IntegrateOptions::default()
     };
-    if frame.outermost {
-        if let Some(at) =
-            super::branch_check::complex_branch_mismatch(result.value, expr, var, pool)
-        {
-            return Err(IntegrationError::NotImplemented(format!(
-                "the antiderivative found, {}, differentiates back to the integrand where the \
-                 integrand is real but not on its complex (principal) branch — it disagrees at \
-                 {} = {at} — so it is wrong by a branch on part of the line; declining rather \
-                 than returning it",
-                pool.display(result.value),
-                pool.display(var),
-            )));
+    integrate_with_options(options, expr, var, pool)
+}
+
+/// [`integrate`] of a sub-problem a route invented, on the route's context.
+pub(crate) fn integrate_sub(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Result<DerivedExpr<ExprId>, IntegrationError> {
+    integrate_in(ctx, Role::Sub, expr, var, pool)
+}
+
+/// One frame of the integrator: [`integrate_dispatch`], then — in the frame
+/// whose answer the caller receives — the certificate wording, the complex
+/// branch check, real-valued logarithms and the step correction.
+pub(crate) fn integrate_in(
+    ctx: &mut IntegrateCtx,
+    role: Role,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Result<DerivedExpr<ExprId>, IntegrationError> {
+    let _memos = (!ctx.has_frame()).then(|| MemoScope::enter(pool));
+    ctx.frame(role, |ctx| {
+        let outermost = ctx.is_outermost();
+        let result = match integrate_dispatch(ctx, expr, var, pool) {
+            Ok(r) => r,
+            // A certificate is a claim about the *caller's* integrand, so it
+            // names that integrand: the engines that prove non-elementarity
+            // describe the obstruction they found, often on a sub-integrand or
+            // coefficient (`1/log(x)` for `∫ sin(x)/log(x) dx`).
+            Err(IntegrationError::NonElementary(msg)) if outermost => {
+                return Err(IntegrationError::NonElementary(format!(
+                    "∫ {} d{} — {msg}",
+                    crate::kernel::render_unicode(expr, pool),
+                    crate::kernel::render_unicode(var, pool),
+                )));
+            }
+            Err(e) => return Err(e),
+        };
+        if outermost {
+            finish_caller_answer(ctx, result, expr, var, pool)
+        } else {
+            Ok(result)
         }
-        // Real-valued logarithms, whichever route produced the answer: a
-        // `log(a)` with `a < 0` somewhere on the integrand's real domain is an
-        // antiderivative there only up to an imaginary constant, so it becomes
-        // `log(−a)`, `log|a|` or `½·log(a²)` (see `real_log`, which checks the
-        // rewrite against the answer just verified).
+    })
+}
+
+/// The post-processing of the answer the caller receives.
+fn finish_caller_answer(
+    ctx: &IntegrateCtx,
+    mut result: DerivedExpr<ExprId>,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Result<DerivedExpr<ExprId>, IntegrationError> {
+    if let Some(at) = super::branch_check::complex_branch_mismatch(result.value, expr, var, pool) {
+        return Err(IntegrationError::NotImplemented(format!(
+            "the antiderivative found, {}, differentiates back to the integrand where the \
+             integrand is real but not on its complex (principal) branch — it disagrees at \
+             {} = {at} — so it is wrong by a branch on part of the line; declining rather \
+             than returning it",
+            pool.display(result.value),
+            pool.display(var),
+        )));
+    }
+    // Real-valued logarithms, whichever route produced the answer: a `log(a)`
+    // with `a < 0` somewhere on the integrand's real domain is an
+    // antiderivative there only up to an imaginary constant, so it becomes
+    // `log(−a)`, `log|a|` or `½·log(a²)` (see `real_log`, which checks the
+    // rewrite against the answer just verified).
+    if !ctx.options.principal_logs {
         if let Some(real) = super::real_log::realify_answer(result.value, expr, var, pool) {
             let mut log = DerivationLog::new();
             log.push(RewriteStep::simple(
@@ -3342,84 +3396,69 @@ pub fn integrate(
             ));
             result = DerivedExpr::with_log(real, result.log.merge(log));
         }
-        // A substitution antiderivative (`t = tan(x/2)`, `t = tan x`, …) can
-        // jump by a constant where the substituted tangent has a pole although
-        // the integrand is regular there. Cancel those jumps exactly, so the
-        // answer is an antiderivative on every interval where the integrand
-        // is continuous rather than only between consecutive poles.
-        if super::continuity::step_correction_enabled() {
-            if let Some(fixed) =
-                super::continuity::periodic_step_correction(result.value, expr, var, pool)
-            {
-                let mut log = DerivationLog::new();
-                log.push(RewriteStep::simple(
-                    super::continuity::STEP_CORRECTION_RULE,
-                    result.value,
-                    fixed,
-                ));
-                result = DerivedExpr::with_log(fixed, result.log.merge(log));
-            }
+    }
+    // A substitution antiderivative (`t = tan(x/2)`, `t = tan x`, …) can jump
+    // by a constant where the substituted tangent has a pole although the
+    // integrand is regular there. Cancel those jumps exactly, so the answer is
+    // an antiderivative on every interval where the integrand is continuous
+    // rather than only between consecutive poles.
+    if !ctx.options.raw_antiderivative {
+        if let Some(fixed) =
+            super::continuity::periodic_step_correction(result.value, expr, var, pool)
+        {
+            let mut log = DerivationLog::new();
+            log.push(RewriteStep::simple(
+                super::continuity::STEP_CORRECTION_RULE,
+                result.value,
+                fixed,
+            ));
+            result = DerivedExpr::with_log(fixed, result.log.merge(log));
         }
     }
     Ok(result)
 }
 
-thread_local! {
-    /// Nesting depth of [`integrate`] on this thread: routes integrate
-    /// sub-problems recursively, and only the outermost answer is the one the
-    /// caller receives (and the one `branch_check` has to vouch for).
-    static INTEGRATE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// `true` inside the outermost [`integrate`] call on this thread (and not in
-/// the sub-problems its routes integrate recursively).  Passes that start
-/// several full integrations of their own run only there, so their cost is
-/// paid once per caller rather than once per nested sub-integral.
-pub(crate) fn in_outermost_integrate() -> bool {
-    INTEGRATE_DEPTH.with(|d| d.get() == 1)
-}
-
-struct IntegrateFrame {
-    outermost: bool,
-    /// The outermost call's [`simplify`] and `cancel` memos (see
-    /// `SimplifyMemoScope`, `CancelMemoScope`).
-    _memos: Option<(
+/// The memos of one outermost call: the gate's verdicts and the [`simplify`]
+/// and `cancel` memos (see `SimplifyMemoScope`, `CancelMemoScope`).  Each is
+/// installed only when no enclosing call owns one already.
+struct MemoScope {
+    gate_owner: bool,
+    _memos: (
         crate::simplify::engine::SimplifyMemoScope,
         crate::poly::cancel::CancelMemoScope,
-    )>,
+    ),
 }
 
-impl IntegrateFrame {
+impl MemoScope {
     fn enter(pool: &ExprPool) -> Self {
-        INTEGRATE_DEPTH.with(|d| {
-            let depth = d.get();
-            d.set(depth + 1);
-            if depth == 0 {
-                GATE_MEMO.with(|m| *m.borrow_mut() = Some((pool_key(pool), HashMap::new())));
+        let gate_owner = GATE_MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.is_some() {
+                return false;
             }
-            IntegrateFrame {
-                outermost: depth == 0,
-                _memos: (depth == 0).then(|| {
-                    (
-                        crate::simplify::engine::SimplifyMemoScope::enter(pool),
-                        crate::poly::cancel::CancelMemoScope::enter(pool),
-                    )
-                }),
-            }
-        })
+            *m = Some((pool_key(pool), HashMap::new()));
+            true
+        });
+        MemoScope {
+            gate_owner,
+            _memos: (
+                crate::simplify::engine::SimplifyMemoScope::enter(pool),
+                crate::poly::cancel::CancelMemoScope::enter(pool),
+            ),
+        }
     }
 }
 
-impl Drop for IntegrateFrame {
+impl Drop for MemoScope {
     fn drop(&mut self) {
-        INTEGRATE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-        if self.outermost {
+        if self.gate_owner {
             GATE_MEMO.with(|m| *m.borrow_mut() = None);
         }
     }
 }
 
 fn integrate_dispatch(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -3438,7 +3477,7 @@ fn integrate_dispatch(
     // the normal form, gated against the caller's integrand.
     let normal = super::exp_log_normal::normalize_exp_log(expr, pool);
     if normal != expr {
-        match integrate(normal, var, pool) {
+        match integrate_in(ctx, Role::Rewrite, normal, var, pool) {
             Ok(r) => {
                 if verify_antiderivative(r.value, expr, var, pool) {
                     let mut log = DerivationLog::new();
@@ -3456,13 +3495,13 @@ fn integrate_dispatch(
 
     // `Piecewise` / `abs` / `min` / `max` integrands: split at the roots of the
     // conditions, integrate each smooth piece, glue continuously.
-    if let Some(r) = super::piecewise::try_integrate(expr, var, pool) {
+    if let Some(r) = super::piecewise::try_integrate(ctx, expr, var, pool) {
         return r;
     }
 
     // Undefined functions and their `Derivative` nodes: only exact
     // derivatives (chain-rule reversal, polynomial-by-parts) integrate.
-    if let Some(r) = super::derivative::try_integrate(expr, var, pool) {
+    if let Some(r) = super::derivative::try_integrate(ctx, expr, var, pool) {
         return r;
     }
 
@@ -3481,7 +3520,7 @@ fn integrate_dispatch(
 
     // `∫ R(cot u)` through a radical: reflect to `tan` before the algebraic
     // engine sees `(tan(u)^{-1})^{p/q}` and loses its branch.
-    if let Some(r) = try_cot_reflection(expr, var, pool)? {
+    if let Some(r) = try_cot_reflection(ctx, expr, var, pool)? {
         return Ok(r);
     }
 
@@ -3546,7 +3585,7 @@ fn integrate_dispatch(
     let algebraic_applies = has_algebraic && !contains_inverse_trig(expr, pool);
 
     if algebraic_applies && !has_transcendental {
-        match super::algebraic::integrate_algebraic(expr, var, pool) {
+        match super::algebraic::integrate_algebraic_in(ctx, expr, var, pool) {
             Ok(result) => return Ok(result),
             // A budget trip travels *as* a `NotImplemented` (see the carrier
             // note on `IntegrationError`), so it must be split off ahead of the
@@ -3557,18 +3596,18 @@ fn integrate_dispatch(
             // fallback can overturn it, and re-deriving it downstream would
             // risk the weaker `NotImplemented` replacing a proof.
             Err(e @ IntegrationError::NotImplemented(_)) => declined = Some(e),
-            Err(other) => return emit_or_keep(other, expr, var, pool),
+            Err(other) => return emit_or_keep(ctx, other, expr, var, pool),
         }
     }
 
     // V2+: Route transcendental Risch cases (exp polynomial, log powers, etc.)
     // Also covers mixed algebraic+transcendental (has_algebraic && has_transcendental).
     if has_transcendental {
-        match super::risch::integrate_risch(expr, var, pool) {
+        match super::risch::integrate_risch_in(ctx, expr, var, pool) {
             Ok(result) => return Ok(result),
             Err(e) if e.is_budget() => return Err(e),
             Err(e @ IntegrationError::NotImplemented(_)) => declined = Some(e),
-            Err(other) => return emit_or_keep(other, expr, var, pool),
+            Err(other) => return emit_or_keep(ctx, other, expr, var, pool),
         }
 
         // The algebraic engine was skipped above because `contains_risch_form`
@@ -3590,7 +3629,7 @@ fn integrate_dispatch(
         // discarded on this path: a routing change must not be able to create a
         // new certificate.  Budget trips still short-circuit.
         if algebraic_applies && declined.is_some() {
-            match super::algebraic::integrate_algebraic(expr, var, pool) {
+            match super::algebraic::integrate_algebraic_in(ctx, expr, var, pool) {
                 Ok(result) => return Ok(result),
                 Err(e) if e.is_budget() => return Err(e),
                 Err(_) => {}
@@ -3634,10 +3673,16 @@ fn integrate_dispatch(
     // `∫sin(x)/x² dx` (non-elementary, but `−sin(x)/x + Ci(x)`) is the standing
     // counterexample that would make the stronger reading a false certificate.
     if let Some(reason) = known_nonelementary(expr, var, pool) {
-        return emit_or_keep(IntegrationError::NonElementary(reason), expr, var, pool);
+        return emit_or_keep(
+            ctx,
+            IntegrationError::NonElementary(reason),
+            expr,
+            var,
+            pool,
+        );
     }
 
-    match integrate_inner(expr, var, pool, 0) {
+    match integrate_inner(ctx, expr, var, pool, 0) {
         Ok(result) => Ok(result),
         // Budget trips keep their own error untouched and short-circuit ahead
         // of every tier below: "the caller asked to stop spending" must not
@@ -3684,6 +3729,7 @@ fn integrate_dispatch(
             // roundabout form of the same answer.
             crate::budget::check()?;
             if let Some(r) = super::exp_subst::try_exp_substitution(
+                ctx,
                 expr,
                 var,
                 pool,
@@ -3706,7 +3752,7 @@ fn integrate_dispatch(
             // and `integrate_inner` cannot see the `declined` diagnostic.
             crate::budget::check()?;
             let mut bp = DerivationLog::new();
-            if let Some(f) = super::by_parts::try_by_parts(expr, var, pool, &mut bp) {
+            if let Some(f) = super::by_parts::try_by_parts_in(ctx, expr, var, pool, &mut bp) {
                 let s = simplify(f, pool);
                 let final_log = bp.merge(s.log);
                 return Ok(DerivedExpr::with_log(s.value, final_log));
@@ -3716,7 +3762,7 @@ fn integrate_dispatch(
             // cofactor (`asin(x)/(1+√(1−x²))`), then integrate termwise.
             // Re-verified against `expr`; not re-entrant.
             crate::budget::check()?;
-            if let Some(r) = super::algebraic::try_rationalized_cofactor(expr, var, pool) {
+            if let Some(r) = super::algebraic::try_rationalized_cofactor(ctx, expr, var, pool) {
                 return Ok(r);
             }
 
@@ -3737,6 +3783,7 @@ fn integrate_dispatch(
             // gives the principal-branch answer (`∫dx/(√x·√(1+x))`).
             crate::budget::check()?;
             if let Some(r) = super::exp_subst::try_exp_substitution(
+                ctx,
                 expr,
                 var,
                 pool,
@@ -3748,31 +3795,33 @@ fn integrate_dispatch(
             // Rational trig at several commensurable angles, or with only
             // monomial denominators: one angle, then the full integrator.
             crate::budget::check()?;
-            if let Some(r) = super::trig_angle::try_trig_angle_reduction(expr, var, pool)? {
+            if let Some(r) = super::trig_angle::try_trig_angle_reduction(ctx, expr, var, pool)? {
                 return Ok(r);
             }
 
             crate::budget::check()?;
-            if INTEGRATE_DEPTH.with(|d| d.get()) == 1 {
-                if let Some(r) = super::prenorm::try_prenormalised(expr, var, pool)? {
+            if ctx.is_caller_like() {
+                if let Some(r) = super::prenorm::try_prenormalised(ctx, expr, var, pool)? {
                     return Ok(r);
                 }
                 // Two square roots of linear radicands, rationalised together
                 // by `s = √(αx+β₁) + √(αx+β₂)` (`∫asin(√x − √(x+1))`).
                 crate::budget::check()?;
-                if let Some(r) = super::radical_pair::try_radical_pair(expr, var, pool) {
+                if let Some(r) = super::radical_pair::try_radical_pair(ctx, expr, var, pool) {
                     return Ok(r);
                 }
                 // A radical function of one `sin θ` (or `cos θ`) alone:
                 // `s = sin θ` with the sign of `cos θ` kept explicitly.
                 crate::budget::check()?;
-                if let Some(r) = super::sine_subst::try_sine_substitution(expr, var, pool) {
+                if let Some(r) = super::sine_subst::try_sine_substitution(ctx, expr, var, pool) {
                     return Ok(r);
                 }
             }
 
             crate::budget::check()?;
-            if let Some(result) = super::special::try_special_composite_derived(expr, var, pool) {
+            if let Some(result) =
+                super::special::try_special_composite_derived(ctx, expr, var, pool)
+            {
                 return Ok(result);
             }
 
@@ -3792,7 +3841,7 @@ fn integrate_dispatch(
             // says far more than the rule engine's generic decline.
             Err(declined.unwrap_or(e))
         }
-        Err(other) => emit_or_keep(other, expr, var, pool),
+        Err(other) => emit_or_keep(ctx, other, expr, var, pool),
     }
 }
 
@@ -3818,6 +3867,7 @@ fn integrate_dispatch(
 /// declines when the budget is spent, and a decline here would be
 /// indistinguishable from "no closed form".
 fn emit_or_keep(
+    ctx: &mut IntegrateCtx,
     err: IntegrationError,
     expr: ExprId,
     var: ExprId,
@@ -3834,7 +3884,7 @@ fn emit_or_keep(
     // before handing back the verdict: a trip must not be delivered as a
     // mathematical answer of any kind, certificate included.
     crate::budget::check()?;
-    if let Some(result) = super::special::try_special_composite_derived(expr, var, pool) {
+    if let Some(result) = super::special::try_special_composite_derived(ctx, expr, var, pool) {
         return Ok(result);
     }
     crate::budget::check()?;
@@ -3886,6 +3936,7 @@ pub fn integrate_classified(
 /// increments it for the inner integral and only recurses while
 /// `depth < U_SUBST_MAX_DEPTH`.
 fn integrate_inner(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -3898,7 +3949,7 @@ fn integrate_inner(
     crate::budget::check()?;
 
     let mut log = DerivationLog::new();
-    match integrate_raw(expr, var, pool, &mut log) {
+    match integrate_raw(ctx, expr, var, pool, &mut log) {
         Ok(raw) => {
             let simplified = simplify(raw, pool);
             let final_log = log.merge(simplified.log);
@@ -3928,9 +3979,12 @@ fn integrate_inner(
             // land with this gate rather than after it.  Without it, adding the
             // gate would have deleted the entire degree-≥3 residue capability
             // instead of checking it.
-            if let Some(result) =
-                super::risch::rational_integrate::try_integrate_rational(expr, var, pool)
-            {
+            if let Some(result) = super::risch::rational_integrate::try_integrate_rational_with(
+                ctx.root_sum,
+                expr,
+                var,
+                pool,
+            ) {
                 let simplified = simplify(result, pool);
                 if verify_antiderivative(simplified.value, expr, var, pool) {
                     let mut rlog = DerivationLog::new();
@@ -3961,7 +4015,7 @@ fn integrate_inner(
             // returned only when its derivative matches the integrand, so a
             // wrong antiderivative is never produced (a clean decline falls
             // through to the existing error).
-            if let Some(result) = try_u_substitution(expr, var, pool, depth)? {
+            if let Some(result) = try_u_substitution(ctx, expr, var, pool, depth)? {
                 let simplified = simplify(result, pool);
                 let mut rlog = DerivationLog::new();
                 rlog.push(RewriteStep::simple(
@@ -4008,6 +4062,18 @@ pub fn integrate_definite(
     upper: ExprId,
     pool: &ExprPool,
 ) -> Result<DerivedExpr<ExprId>, IntegrationError> {
+    integrate_definite_in(&mut IntegrateCtx::detached(), expr, var, lower, upper, pool)
+}
+
+/// [`integrate_definite`] on a route's context.
+pub(crate) fn integrate_definite_in(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    var: ExprId,
+    lower: ExprId,
+    upper: ExprId,
+    pool: &ExprPool,
+) -> Result<DerivedExpr<ExprId>, IntegrationError> {
     // A pole of the integrand strictly inside (or at an endpoint of) the
     // interval makes the integral improper: `F` is discontinuous there, so the
     // FTC difference `F(b) - F(a)` is not the integral and is often a clean,
@@ -4022,11 +4088,11 @@ pub fn integrate_definite(
 
     // `Piecewise` / `abs` / `min` / `max` integrand: cut `[lower, upper]` at the
     // breakpoints and integrate each smooth piece.
-    if let Some(r) = super::piecewise::try_definite(expr, var, lower, upper, pool) {
+    if let Some(r) = super::piecewise::try_definite(ctx, expr, var, lower, upper, pool) {
         return r;
     }
 
-    if let Some(r) = super::derivative::try_definite(expr, var, lower, upper, pool) {
+    if let Some(r) = super::derivative::try_definite(ctx, expr, var, lower, upper, pool) {
         return r;
     }
 
@@ -4080,7 +4146,7 @@ pub fn integrate_definite(
     // constant: `∫₀¹ atan(x)/x`, `∫₀¹ log(x)/(1+x²)`, `∫₀^{π/4} log tan x`, …):
     // their antiderivatives (`Ti₂`, Clausen) are not elementary, so the FTC
     // below refuses them. See [`super::classics`].
-    if let Some(r) = super::classics::try_definite(expr, var, lower, upper, pool) {
+    if let Some(r) = super::classics::try_definite(ctx, expr, var, lower, upper, pool) {
         return r;
     }
 
@@ -4131,7 +4197,7 @@ pub fn integrate_definite(
                     log.push(RewriteStep::simple("residue_theorem_jordan", expr, value));
                     return Ok(DerivedExpr::with_log(value, log));
                 }
-                return definite_via_ftc(expr, var, lower, upper, pool).map_err(|e| match e {
+                return definite_via_ftc(ctx, expr, var, lower, upper, pool).map_err(|e| match e {
                     IntegrationError::NotImplemented(msg) => IntegrationError::NotImplemented(
                         format!("{msg} (the residue-theorem route did not apply: {reason})"),
                     ),
@@ -4141,7 +4207,7 @@ pub fn integrate_definite(
         }
     }
 
-    definite_via_ftc(expr, var, lower, upper, pool)
+    definite_via_ftc(ctx, expr, var, lower, upper, pool)
 }
 
 /// The fundamental-theorem path of [`integrate_definite`]: antiderivative,
@@ -4155,19 +4221,20 @@ pub fn integrate_definite(
 ///
 /// Bounds arrive already simplified.
 fn definite_via_ftc(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     lower: ExprId,
     upper: ExprId,
     pool: &ExprPool,
 ) -> Result<DerivedExpr<ExprId>, IntegrationError> {
-    let first = {
-        let _principal = super::real_log::PrincipalLogs::enter();
-        definite_via_ftc_once(expr, var, lower, upper, pool)
-    };
+    let first = ctx.scoped(
+        |c| c.options.principal_logs = true,
+        |ctx| definite_via_ftc_once(ctx, expr, var, lower, upper, pool),
+    );
     match first {
         Err(IntegrationError::NotImplemented(msg)) if msg.contains("undefined across") => {
-            definite_via_ftc_once(expr, var, lower, upper, pool)
+            definite_via_ftc_once(ctx, expr, var, lower, upper, pool)
                 .map_err(|_| IntegrationError::NotImplemented(msg))
         }
         other => other,
@@ -4175,6 +4242,7 @@ fn definite_via_ftc(
 }
 
 fn definite_via_ftc_once(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     lower: ExprId,
@@ -4213,10 +4281,10 @@ fn definite_via_ftc_once(
     // The raw antiderivative: the interval is split at substitution poles
     // below and each piece is evaluated with one-sided limits, which is the
     // exact form of the global step correction `integrate` would otherwise add.
-    let antideriv = {
-        let _raw = super::continuity::RawAntiderivative::enter();
-        integrate(expr, var, pool)?
-    };
+    let antideriv = ctx.scoped(
+        |c| c.options.raw_antiderivative = true,
+        |ctx| integrate_sub(ctx, expr, var, pool),
+    )?;
     let f = antideriv.value;
 
     // An antiderivative carrying `f64`-derived constants (`…/2⁵²` rationals,
@@ -6164,6 +6232,7 @@ const U_SUBST_MAX_CANDIDATES: usize = 12;
 /// therefore only interruptible in its first instants, whatever the binding did
 /// about the GIL. A budget error now propagates; everything else still skips.
 fn try_u_substitution(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -6248,14 +6317,13 @@ fn try_u_substitution(
             // `RootSum` — so suppress the Lazard–Rioboo–Trager number-field GCD
             // that would build one rather than paying for an answer that is
             // certain to be rejected.
-            let inner = {
-                let _no_root_sum = super::risch::rational_integrate::RootSumSuppressed::enter();
-                match integrate_inner(replaced, u, pool, depth + 1) {
-                    Ok(inner) => inner,
-                    // Not this candidate declining — the caller wants out.
-                    Err(e) if e.is_budget() => return Err(e),
-                    Err(_) => continue,
-                }
+            let inner = match ctx.with_root_sum(RootSumUse::Discard, |ctx| {
+                integrate_inner(ctx, replaced, u, pool, depth + 1)
+            }) {
+                Ok(inner) => inner,
+                // Not this candidate declining — the caller wants out.
+                Err(e) if e.is_budget() => return Err(e),
+                Err(_) => continue,
             };
 
             // Back-substitute u ↦ g.
@@ -7040,7 +7108,8 @@ mod tests {
         let e = hard_trig_integrand(&pool, x, 6, 3);
 
         let _guard = crate::budget::enter(crate::budget::Budget::new().with_max_steps(0));
-        let err = try_u_substitution(e, x, &pool, 0).expect_err("the budget must stop the search");
+        let err = try_u_substitution(&mut IntegrateCtx::detached(), e, x, &pool, 0)
+            .expect_err("the budget must stop the search");
         assert!(err.is_budget(), "expected a budget trip, got {err:?}");
         assert_eq!(err.budget_code(), Some("E-BUDGET-002"));
     }
@@ -7057,8 +7126,9 @@ mod tests {
         let mut log = DerivationLog::new();
 
         let _guard = crate::budget::enter(crate::budget::Budget::new().with_max_steps(0));
-        let err = try_weierstrass_rational_trig(e, x, &pool, &mut log)
-            .expect_err("the budget must stop the route");
+        let err =
+            try_weierstrass_rational_trig(&mut IntegrateCtx::detached(), e, x, &pool, &mut log)
+                .expect_err("the budget must stop the route");
         assert!(err.is_budget(), "expected a budget trip, got {err:?}");
     }
 
@@ -9952,7 +10022,7 @@ mod tests {
         ]);
         let mut log = DerivationLog::new();
         assert!(matches!(
-            try_weierstrass_rational_trig(f, x, &pool, &mut log),
+            try_weierstrass_rational_trig(&mut IntegrateCtx::detached(), f, x, &pool, &mut log),
             Ok(None)
         ));
     }

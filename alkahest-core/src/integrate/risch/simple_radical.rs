@@ -57,6 +57,7 @@
 //!   integration yields (the MC logarithmic part) is not attempted.
 
 use crate::deriv::log::{DerivationLog, DerivedExpr, RewriteStep};
+use crate::integrate::ctx::IntegrateCtx;
 use crate::integrate::engine::{integrate_raw, IntegrationError};
 use crate::kernel::{ExprId, ExprPool};
 use crate::simplify::engine::simplify;
@@ -85,6 +86,16 @@ pub fn try_integrate_simple_radical(
     var: ExprId,
     pool: &ExprPool,
 ) -> Option<Result<DerivedExpr<ExprId>, IntegrationError>> {
+    try_integrate_simple_radical_in(&mut IntegrateCtx::detached(), expr, var, pool)
+}
+
+/// [`try_integrate_simple_radical`] on the integrator's context.
+pub(crate) fn try_integrate_simple_radical_in(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Option<Result<DerivedExpr<ExprId>, IntegrationError>> {
     let (n, p) = detect_radical_generator(expr, var, pool)?;
     if n < 3 {
         return None; // degree 2 → existing genus-0 sqrt path
@@ -97,7 +108,7 @@ pub fn try_integrate_simple_radical(
     // `D_{i−1} = 1`).  Non-squarefree radicand → general integral basis below.
     let p_prime = poly_deriv(&p);
     if degree(&poly_gcd(&p, &p_prime)) >= 1 {
-        return integrate_general_radical(expr, n, &p, var, pool);
+        return integrate_general_radical(ctx, expr, n, &p, var, pool);
     }
 
     let e = AlgExtension::radical(n, &p);
@@ -119,7 +130,7 @@ pub fn try_integrate_simple_radical(
         if j == 0 {
             // eq 23: ∫ b₀ dx over ℚ(x) (the rational/logarithmic part).
             let b0 = build_rational(&num, &den, var, pool);
-            match integrate_raw(b0, var, pool, &mut log) {
+            match integrate_raw(ctx, b0, var, pool, &mut log) {
                 Ok(v0) => terms.push(v0),
                 Err(err) => return Some(Err(err)),
             }
@@ -168,6 +179,7 @@ pub fn try_integrate_simple_radical(
 /// the integrand.  Returns `None` for a non-monic radicand (the leading
 /// coefficient would introduce an irrational constant `lc^{1/n}` — deferred).
 fn integrate_general_radical(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     n: usize,
     a: &QPoly,
@@ -234,7 +246,7 @@ fn integrate_general_radical(
         let v = if k == 0 {
             // ω₀ = 0 ⇒ ∫ A₀ dx over ℚ(x) (eq 23).  w₀ = 1, so add the integral.
             let a0 = build_rational(&a_num, &a_den, var, pool);
-            match integrate_raw(a0, var, pool, &mut log) {
+            match integrate_raw(ctx, a0, var, pool, &mut log) {
                 Ok(v0) => terms.push(v0),
                 Err(err) => return Some(Err(err)),
             }

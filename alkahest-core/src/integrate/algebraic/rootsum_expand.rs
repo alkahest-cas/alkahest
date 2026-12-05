@@ -18,7 +18,7 @@
 //!   `t ↦ t(x)` silently leaves the internal Euler symbol inside it;
 //! * `simplify` treats a `RootSum` as an opaque atom, and `gate::eval_at` has no
 //!   numeric rule for one, so **no** verification tier can ever accept it (the
-//!   same observation that motivates `rational_integrate::RootSumSuppressed`).
+//!   same observation that motivates `RootSumUse::Discard` (`integrate::ctx`)).
 //!
 //! So every Euler reduction whose `t`-integral had an algebraic residue died at
 //! the gate, even though the antiderivative is elementary and real.  Measured on

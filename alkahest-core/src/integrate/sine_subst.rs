@@ -18,13 +18,14 @@
 //! integral goes through the full integrator, and the result is gated against
 //! the original integrand in `x`.
 
+use crate::integrate::ctx::IntegrateCtx;
 use std::collections::HashMap;
 
 use crate::deriv::log::{DerivationLog, DerivedExpr, RewriteStep};
 use crate::kernel::{ExprData, ExprId, ExprPool};
 use crate::simplify::engine::simplify;
 
-use super::engine::{integrate, is_free_of, is_linear_in, verify_antiderivative_status};
+use super::engine::{integrate_sub, is_free_of, is_linear_in, verify_antiderivative_status};
 
 pub(crate) const SINE_SUBST_RULE: &str = "int_sine_substitution_signed";
 
@@ -77,6 +78,7 @@ fn has_radical(e: ExprId, var: ExprId, pool: &ExprPool) -> bool {
 }
 
 pub(crate) fn try_sine_substitution(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -119,10 +121,10 @@ pub(crate) fn try_sine_substitution(
     crate::budget::check().ok()?;
     // The reduced integrand can carry a pair of radicals the integrator does
     // not rationalise on its own (`√(1/s + 1)`, `√(1/s − 1)` from `sec x`).
-    let big_g = match integrate(inner, s, pool) {
+    let big_g = match integrate_sub(ctx, inner, s, pool) {
         Ok(r) => r,
         Err(e) if e.is_budget() => return None,
-        Err(_) => super::radical_pair::try_radical_pair(inner, s, pool)?,
+        Err(_) => super::radical_pair::try_radical_pair(ctx, inner, s, pool)?,
     };
     let back = crate::kernel::subs(big_g.value, &HashMap::from([(s, g)]), pool);
     let other = pool.func(if is_sin { "cos" } else { "sin" }, vec![theta]);
@@ -148,7 +150,7 @@ mod tests {
         let x = pool.symbol("x", Domain::Real);
         let mut syms = HashMap::from([("x".to_string(), x)]);
         let f = crate::parse::parse(src, &pool, &mut syms).unwrap();
-        let r = try_sine_substitution(f, x, &pool).expect("closes");
+        let r = try_sine_substitution(&mut IntegrateCtx::detached(), f, x, &pool).expect("closes");
         assert!(verify_antiderivative_status(r.value, f, x, &pool).is_some());
         // Real and right on both signs of cos x (x = 0.4 and x = 2.6).
         for at in [0.4, 1.1, 2.0, 2.6] {
@@ -187,7 +189,10 @@ mod tests {
             "x*sqrt(sin(x))",
         ] {
             let f = crate::parse::parse(src, &pool, &mut syms).unwrap();
-            assert!(try_sine_substitution(f, x, &pool).is_none(), "{src}");
+            assert!(
+                try_sine_substitution(&mut IntegrateCtx::detached(), f, x, &pool).is_none(),
+                "{src}"
+            );
         }
     }
 }

@@ -55,7 +55,6 @@ use super::asymptotic_common::{
     AsymptoticReport, Hypothesis, Rigor, DEFAULT_SLACK,
 };
 use crate::diff::diff;
-use crate::integrate::integrate;
 use crate::jit::eval_interp;
 use crate::kernel::{subs, ExprId, ExprPool};
 use crate::simplify::simplify;
@@ -120,8 +119,7 @@ pub fn euler_maclaurin(
     // Principal-branch logs: the expansion is for `n → +∞`, where `log n` and
     // `log|n|` agree, and `C` absorbs any constant.
     let antiderivative = {
-        let _principal = crate::integrate::real_log::PrincipalLogs::enter();
-        integrate(f, k, pool)
+        crate::integrate::engine::integrate_principal_logs(f, k, pool)
             .map_err(|_| AsymptoticError::UnsupportedScale)?
             .value
     };

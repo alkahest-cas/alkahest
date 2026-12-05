@@ -41,6 +41,7 @@
 //! additive.
 
 use crate::deriv::log::{DerivationLog, DerivedExpr, RewriteStep};
+use crate::integrate::ctx::IntegrateCtx;
 use crate::integrate::engine::IntegrationError;
 use crate::kernel::{Domain, ExprData, ExprId, ExprPool};
 use crate::simplify::engine::simplify;
@@ -71,7 +72,17 @@ pub fn try_integrate_radical_over_exp(
     var: ExprId,
     pool: &ExprPool,
 ) -> Option<Result<DerivedExpr<ExprId>, IntegrationError>> {
-    try_integrate_radical_over_transcendental(expr, var, pool)
+    try_integrate_radical_over_exp_in(&mut IntegrateCtx::detached(), expr, var, pool)
+}
+
+/// [`try_integrate_radical_over_exp`] on the integrator's context.
+pub(crate) fn try_integrate_radical_over_exp_in(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Option<Result<DerivedExpr<ExprId>, IntegrationError>> {
+    try_integrate_radical_over_transcendental_in(ctx, expr, var, pool)
 }
 
 /// `Dt = h′/h` for a log tower generator `t = log(h)`, or `None` when `h` is
@@ -99,6 +110,16 @@ pub fn try_integrate_radical_over_transcendental(
     var: ExprId,
     pool: &ExprPool,
 ) -> Option<Result<DerivedExpr<ExprId>, IntegrationError>> {
+    try_integrate_radical_over_transcendental_in(&mut IntegrateCtx::detached(), expr, var, pool)
+}
+
+/// [`try_integrate_radical_over_transcendental`] on the integrator's context.
+pub(crate) fn try_integrate_radical_over_transcendental_in(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Option<Result<DerivedExpr<ExprId>, IntegrationError>> {
     let (n, a_expr) = detect_radical_with_transcendental_radicand(expr, var, pool)?;
 
     // The radicand must involve exactly one transcendental generator.
@@ -113,7 +134,7 @@ pub fn try_integrate_radical_over_transcendental(
         let t_gen = pool.func("exp", vec![eta]);
         let eta_poly = expr_to_qpoly(eta, var, pool)?;
         let field = ExpTowerField::new(RatFn::from_poly(&poly_deriv(&eta_poly)));
-        integrate_radical_over_tower(&field, t_gen, expr, n, a_expr, var, pool)
+        integrate_radical_over_tower(ctx, &field, t_gen, expr, n, a_expr, var, pool)
     } else if g.is_log() {
         // t = log(h),  Dt = h'/h.
         let h = g.argument();
@@ -121,7 +142,7 @@ pub fn try_integrate_radical_over_transcendental(
         let h_poly = expr_to_qpoly(h, var, pool)?;
         let dh_over_h = log_generator_derivative(h_poly)?;
         let field = LogTowerField::new(dh_over_h);
-        integrate_radical_over_tower(&field, t_gen, expr, n, a_expr, var, pool)
+        integrate_radical_over_tower(ctx, &field, t_gen, expr, n, a_expr, var, pool)
     } else {
         None
     }
@@ -325,7 +346,9 @@ where
 /// The field-generic integration core: decompose over the radical, solve each
 /// component (`i=0` → engine, `i≥1` → `solve_tower_rde`), reconstruct, and
 /// verify `d/dx F = integrand`.
+#[allow(clippy::too_many_arguments)]
 fn integrate_radical_over_tower<F>(
+    ctx: &mut IntegrateCtx,
     field: &F,
     t_gen: ExprId,
     expr: ExprId,
@@ -373,7 +396,7 @@ where
         if i == 0 {
             // eq 23: ∫ c₀ dx — recurse into the engine.
             let c0_expr = texpr_to_expr(ci, var, t_gen, pool);
-            match crate::integrate::engine::integrate(c0_expr, var, pool) {
+            match crate::integrate::engine::integrate_sub(ctx, c0_expr, var, pool) {
                 Ok(d) => terms.push(d.value),
                 Err(_) => return None,
             }

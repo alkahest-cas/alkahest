@@ -50,6 +50,7 @@
 //! Every emission is gated on a numeric `d/dx F = f` check against the
 //! **original** integrand in `x`, so a mis-recognised shape can only decline.
 
+use crate::integrate::ctx::IntegrateCtx;
 use std::collections::HashMap;
 
 use crate::deriv::log::{DerivationLog, DerivedExpr, RewriteStep};
@@ -74,6 +75,7 @@ const MAX_K: i64 = 12;
 /// `Some(Ok(..))` is a gate-verified antiderivative.  Never returns
 /// `Some(Err(..))` — this route has no verdict of its own to report.
 pub(super) fn try_power_pullback(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -104,7 +106,7 @@ pub(super) fn try_power_pullback(
         if is_free_of_var(g, u, pool) && !is_free_of_var(expr, var, pool) {
             continue; // degenerate match: nothing was actually pulled back
         }
-        let Ok(inner) = crate::integrate::engine::integrate(g, u, pool) else {
+        let Ok(inner) = crate::integrate::engine::integrate_sub(ctx, g, u, pool) else {
             continue;
         };
 
@@ -343,7 +345,7 @@ mod tests {
         let x = pool.symbol("x", Domain::Real);
         let f = parse("1/(x*sqrt(2))", &pool);
         assert!(!has_variable_radical(f, x, &pool));
-        assert!(try_power_pullback(f, x, &pool).is_none());
+        assert!(try_power_pullback(&mut IntegrateCtx::detached(), f, x, &pool).is_none());
     }
 
     /// The `asinh` half of the family — `∫x dx/√(1+x⁴)`, previously an honest
@@ -404,7 +406,7 @@ mod tests {
         let pool = ExprPool::new();
         let u = pool.symbol(U_NAME, Domain::Real);
         let f = pool.mul(vec![u, pool.pow(u, pool.integer(2_i32))]);
-        assert!(try_power_pullback(f, u, &pool).is_none());
+        assert!(try_power_pullback(&mut IntegrateCtx::detached(), f, u, &pool).is_none());
     }
 
     /// `∫x dx/√(1−x⁶)` is genuinely non-elementary (`½∫du/√(1−u³)` is an
