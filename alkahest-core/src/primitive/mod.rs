@@ -896,10 +896,15 @@ fn ball_supported(name: &str, p: &dyn Primitive) -> bool {
 }
 
 /// The capability bits that are resolved when they are read rather than when
-/// the primitive is registered: [`Capabilities::TAYLOR_MODEL`] and
-/// [`Capabilities::NUMERIC_BALL`].
+/// the primitive is registered: [`Capabilities::TAYLOR_MODEL`],
+/// [`Capabilities::NUMERIC_BALL`] and [`Capabilities::LOWER_LLVM`] (which the
+/// LLVM backend's lowering table decides; it was never set before).
 fn with_lazy_caps(name: &str, caps: Capabilities, p: &dyn Primitive) -> Capabilities {
-    let caps = with_taylor_model(name, caps);
+    let mut caps = with_taylor_model(name, caps);
+    // The LLVM backend's own lowering table, not a copy of it.
+    if crate::jit::llvm_unary_symbol(name).is_some() {
+        caps |= Capabilities::LOWER_LLVM;
+    }
     if ball_supported(name, p) {
         caps | Capabilities::NUMERIC_BALL
     } else {
@@ -4630,6 +4635,35 @@ mod arity_tests {
                 .is_some();
             assert_eq!(f64_two, ball_two, "{name} disagrees on the binary call");
             assert!(!f64_two, "{name}(x, y) has no value");
+        }
+    }
+}
+
+#[cfg(test)]
+mod lower_llvm_tests {
+    use super::{Capabilities, PrimitiveRegistry};
+
+    /// `LOWER_LLVM` is set exactly for the primitives the LLVM backend's
+    /// lowering table names (it was never set, so every primitive reported
+    /// `lower_llvm: false`).
+    #[test]
+    fn lower_llvm_is_the_backend_table() {
+        let reg = PrimitiveRegistry::default_registry();
+        let mut lowered = Vec::new();
+        for (name, caps) in reg.iter() {
+            let in_table = crate::jit::llvm_unary_symbol(name).is_some();
+            assert_eq!(caps.contains(Capabilities::LOWER_LLVM), in_table, "{name}");
+            if in_table {
+                lowered.push(name.to_string());
+            }
+        }
+        assert_eq!(lowered.len(), crate::jit::LLVM_UNARY.len());
+        assert_eq!(lowered.len(), 18);
+        for name in ["sin", "exp", "sqrt", "abs", "atanh"] {
+            assert!(reg.capabilities(name).contains(Capabilities::LOWER_LLVM));
+        }
+        for name in ["tan", "erf", "gamma", "bessel_j"] {
+            assert!(!reg.capabilities(name).contains(Capabilities::LOWER_LLVM));
         }
     }
 }
