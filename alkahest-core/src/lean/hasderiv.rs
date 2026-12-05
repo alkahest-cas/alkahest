@@ -390,13 +390,13 @@ impl Fn1 {
     }
 }
 
+/// Why a call to `name` withholds a certificate: a registered special
+/// function ([`Family::Special`](crate::primitive::Family::Special)) is
+/// `withheld_special_function`, anything else the emitter has no lemma for is
+/// `withheld_unsupported_function`.
 pub(super) fn special_function_reason(name: &str) -> IntegrationCertWithheld {
-    match name {
-        "erf" | "erfc" | "erfi" | "Si" | "Ci" | "Shi" | "Chi" | "Ei" | "li" | "Li" | "polylog"
-        | "fresnels" | "fresnelc" | "FresnelS" | "FresnelC" | "gamma" | "uppergamma"
-        | "lowergamma" | "EllipticF" | "EllipticE" | "EllipticPi" | "elliptic_f" | "elliptic_e"
-        | "hyper" | "besselj" | "bessely" | "airyai" | "airybi" | "lambertw" | "LambertW"
-        | "zeta" | "dilog" => WITHHELD_SPECIAL_FUNCTION,
+    match crate::primitive::builtin().family(name) {
+        Some(crate::primitive::Family::Special) => WITHHELD_SPECIAL_FUNCTION,
         _ => WITHHELD_UNSUPPORTED_FUNCTION,
     }
 }
