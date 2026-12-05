@@ -28,6 +28,7 @@
 //! identity `g' + h = f` is verified, and each `h` component is checked to have a
 //! squarefree denominator (modulo the branch locus, where simple poles remain).
 
+use crate::integrate::linear_q;
 use rug::Rational;
 
 use super::super::risch::alg_field::{AlgElem, AlgExtension, RatFn, RationalFunctionField};
@@ -384,7 +385,7 @@ fn lazy_solve_b(
             mat[eq][unk] = val.clone();
         }
     }
-    let sol = gauss_solve_q(mat, rhs, nunk)?;
+    let sol = linear_q::solve(mat, rhs, nunk, linear_q::never).solution()?;
 
     let mut b_w = vec![RatFn::int(0); n];
     for (i, slot) in b_w.iter_mut().enumerate() {
@@ -407,58 +408,6 @@ fn monomial_q(p: usize) -> QPoly {
     let mut v = vec![Rational::from(0); p + 1];
     v[p] = Rational::from(1);
     v
-}
-
-/// Solve `mat·x = rhs` over `ℚ` (square `n×n`); particular solution (free vars 0)
-/// or `None` if inconsistent.
-fn gauss_solve_q(
-    mut mat: Vec<Vec<Rational>>,
-    mut rhs: Vec<Rational>,
-    n: usize,
-) -> Option<Vec<Rational>> {
-    let nrows = mat.len();
-    let mut pivot_of_col = vec![None; n];
-    let mut row = 0usize;
-    for col in 0..n {
-        if row >= nrows {
-            break;
-        }
-        let Some(sel) = (row..nrows).find(|&r| mat[r][col] != 0) else {
-            continue;
-        };
-        mat.swap(row, sel);
-        rhs.swap(row, sel);
-        let piv = mat[row][col].clone();
-        for v in mat[row].iter_mut() {
-            *v /= &piv;
-        }
-        rhs[row] /= &piv;
-        let pr = mat[row].clone();
-        let pb = rhs[row].clone();
-        for r in 0..nrows {
-            if r != row && mat[r][col] != 0 {
-                let f = mat[r][col].clone();
-                for (dst, pv) in mat[r].iter_mut().zip(pr.iter()) {
-                    *dst -= f.clone() * pv;
-                }
-                rhs[r] -= f * &pb;
-            }
-        }
-        pivot_of_col[col] = Some(row);
-        row += 1;
-    }
-    for r in 0..nrows {
-        if mat[r].iter().all(|v| *v == 0) && rhs[r] != 0 {
-            return None; // inconsistent
-        }
-    }
-    let mut x = vec![Rational::from(0); n];
-    for (col, pr) in pivot_of_col.iter().enumerate() {
-        if let Some(r) = pr {
-            x[col] = rhs[*r].clone();
-        }
-    }
-    Some(x)
 }
 
 /// `ωᵢ = i·a'/(n·a) − dᵢ'/dᵢ`, the basis-derivative coefficient `wᵢ' = ωᵢ wᵢ`.
