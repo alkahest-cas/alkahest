@@ -79,7 +79,7 @@ fn affine(e: ExprId, x: ExprId, pool: &ExprPool) -> Option<(ExprId, ExprId)> {
     let mut slope = Vec::new();
     let mut intercept = Vec::new();
     for t in terms {
-        if !dists::contains(t, x, pool) {
+        if !crate::kernel::subs::mentions_var(t, x, pool) {
             intercept.push(t);
             continue;
         }
@@ -95,7 +95,7 @@ fn affine(e: ExprId, x: ExprId, pool: &ExprPool) -> Option<(ExprId, ExprId)> {
         for a in args {
             if a == x && !seen {
                 seen = true;
-            } else if dists::contains(a, x, pool) {
+            } else if crate::kernel::subs::mentions_var(a, x, pool) {
                 return None;
             } else {
                 rest.push(a);
@@ -141,7 +141,7 @@ fn recognise(term: ExprId, x: ExprId, pool: &ExprPool) -> Option<Term> {
     let mut logs = 0u32;
     let mut trig = None;
     for f in factors {
-        if !dists::contains(f, x, pool) {
+        if !crate::kernel::subs::mentions_var(f, x, pool) {
             constants.push(f);
             continue;
         }
@@ -150,7 +150,9 @@ fn recognise(term: ExprId, x: ExprId, pool: &ExprPool) -> Option<Term> {
             continue;
         }
         match pool.get(f) {
-            ExprData::Pow { base, exp: e } if base == x && !dists::contains(e, x, pool) => {
+            ExprData::Pow { base, exp: e }
+                if base == x && !crate::kernel::subs::mentions_var(e, x, pool) =>
+            {
                 powers.push(e)
             }
             ExprData::Pow { base, exp: e } => {

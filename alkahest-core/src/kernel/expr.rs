@@ -275,6 +275,140 @@ pub enum ExprData {
     },
 }
 
+impl ExprData {
+    /// Call `f` on every child, in a fixed order: `Add`/`Mul`/`Func`/
+    /// `Predicate` arguments in order; `Pow` base then exponent; each
+    /// `Piecewise` branch's condition then value, then the default; a
+    /// quantifier's bound variable then body; `BigO`'s argument; a `RootSum`'s
+    /// polynomial, bound variable, body. Atoms have none.
+    ///
+    /// **Every** child, conditions and bound variables included: a walk that
+    /// needs fewer (a rewrite pass skips `Piecewise` conditions, a free-variable
+    /// test skips a body whose binder shadows the variable) says so at its call
+    /// site rather than inheriting a default.
+    pub(crate) fn for_each_child(&self, mut f: impl FnMut(ExprId)) {
+        match self {
+            ExprData::Symbol { .. }
+            | ExprData::Integer(_)
+            | ExprData::Rational(_)
+            | ExprData::Float(_) => {}
+            ExprData::Add(args)
+            | ExprData::Mul(args)
+            | ExprData::Func { args, .. }
+            | ExprData::Predicate { args, .. } => args.iter().copied().for_each(f),
+            ExprData::Pow { base, exp } => {
+                f(*base);
+                f(*exp);
+            }
+            ExprData::Piecewise { branches, default } => {
+                for &(c, v) in branches {
+                    f(c);
+                    f(v);
+                }
+                f(*default);
+            }
+            ExprData::Forall { var, body } | ExprData::Exists { var, body } => {
+                f(*var);
+                f(*body);
+            }
+            ExprData::BigO(inner) => f(*inner),
+            ExprData::RootSum { poly, var, body } => {
+                f(*poly);
+                f(*var);
+                f(*body);
+            }
+        }
+    }
+
+    /// The children, in [`ExprData::for_each_child`] order.
+    pub(crate) fn children(&self) -> Vec<ExprId> {
+        let mut out = Vec::new();
+        self.for_each_child(|c| out.push(c));
+        out
+    }
+
+    /// `self` with every child replaced by `f(child)`, visited in
+    /// [`ExprData::for_each_child`] order; the first error is returned.
+    pub(crate) fn try_map_children<E>(
+        self,
+        mut f: impl FnMut(ExprId) -> Result<ExprId, E>,
+    ) -> Result<ExprData, E> {
+        fn all<E>(
+            v: Vec<ExprId>,
+            f: &mut impl FnMut(ExprId) -> Result<ExprId, E>,
+        ) -> Result<Vec<ExprId>, E> {
+            v.into_iter().map(f).collect()
+        }
+        Ok(match self {
+            ExprData::Symbol { .. }
+            | ExprData::Integer(_)
+            | ExprData::Rational(_)
+            | ExprData::Float(_) => self,
+            ExprData::Add(args) => ExprData::Add(all(args, &mut f)?),
+            ExprData::Mul(args) => ExprData::Mul(all(args, &mut f)?),
+            ExprData::Pow { base, exp } => ExprData::Pow {
+                base: f(base)?,
+                exp: f(exp)?,
+            },
+            ExprData::Func { name, args } => ExprData::Func {
+                name,
+                args: all(args, &mut f)?,
+            },
+            ExprData::Piecewise { branches, default } => ExprData::Piecewise {
+                branches: branches
+                    .into_iter()
+                    .map(|(c, v)| Ok((f(c)?, f(v)?)))
+                    .collect::<Result<_, E>>()?,
+                default: f(default)?,
+            },
+            ExprData::Predicate { kind, args } => ExprData::Predicate {
+                kind,
+                args: all(args, &mut f)?,
+            },
+            ExprData::Forall { var, body } => ExprData::Forall {
+                var: f(var)?,
+                body: f(body)?,
+            },
+            ExprData::Exists { var, body } => ExprData::Exists {
+                var: f(var)?,
+                body: f(body)?,
+            },
+            ExprData::BigO(inner) => ExprData::BigO(f(inner)?),
+            ExprData::RootSum { poly, var, body } => ExprData::RootSum {
+                poly: f(poly)?,
+                var: f(var)?,
+                body: f(body)?,
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod child_tests {
+    use super::*;
+    use crate::kernel::{Domain, ExprPool};
+
+    /// Every child, in the documented order, and `map_children` rebuilds the
+    /// same node under the identity.
+    #[test]
+    fn children_cover_every_slot() {
+        let pool = ExprPool::new();
+        let x = pool.symbol("x", Domain::Real);
+        let y = pool.symbol("y", Domain::Real);
+        let c = pool.predicate(PredicateKind::Lt, vec![x, y]);
+        let pw = pool.piecewise(vec![(c, x)], y);
+        assert_eq!(pool.get(pw).children(), vec![c, x, y]);
+        let poly = pool.pow(x, pool.integer(2_i32));
+        let rs = pool.root_sum(poly, x, y);
+        assert_eq!(pool.get(rs).children(), vec![poly, x, y]);
+        let one = pool.integer(1_i32);
+        for e in [pw, rs, pool.forall(x, c), pool.big_o(x), pool.pow(x, one)] {
+            let d = pool.get(e);
+            assert_eq!(d.clone().try_map_children(Ok::<_, ()>), Ok(d));
+        }
+    }
+}
+
 #[cfg(test)]
 mod number_hash_tests {
     //! `Hash` must agree with `Eq` for the number atoms: the intern table

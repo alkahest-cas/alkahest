@@ -196,10 +196,6 @@ fn is_symbol(e: ExprId, pool: &ExprPool) -> bool {
     pool.with(e, |d| matches!(d, ExprData::Symbol { .. }))
 }
 
-fn mentions(e: ExprId, v: ExprId, pool: &ExprPool) -> bool {
-    crate::kernel::subs::mentions_var(e, v, pool)
-}
-
 fn int_literal(e: ExprId, pool: &ExprPool) -> Option<i64> {
     pool.with(e, |d| match d {
         ExprData::Integer(n) => n.0.to_i64(),
@@ -220,7 +216,9 @@ pub fn product(body: ExprId, k: ExprId, lo: ExprId, hi: ExprId, pool: &ExprPool)
             pool.display(k)
         )));
     }
-    if mentions(lo, k, pool) || mentions(hi, k, pool) {
+    if crate::kernel::subs::mentions_var(lo, k, pool)
+        || crate::kernel::subs::mentions_var(hi, k, pool)
+    {
         return Err(PairSumError::Malformed(format!(
             "a bound of the product over {} mentions it",
             pool.display(k)
@@ -975,7 +973,7 @@ fn leaf(ctx: &Ctx, e: ExprId, bound: &[ExprId]) -> R<Term> {
     marks.dedup();
     let f = crate::kernel::subs::subs(e, &map, pool);
     for &lab in marks.iter().chain(bound) {
-        if mentions(f, lab, pool) {
+        if crate::kernel::subs::mentions_var(f, lab, pool) {
             return Err(PairSumError::Unsupported(format!(
                 "{} depends on the particle label {} itself, not only through coordinates",
                 pool.display(e),
@@ -1480,7 +1478,7 @@ fn to_form(ctx: &Ctx, e: ExprId, mode: SymMode) -> R<Form> {
 // ---------------------------------------------------------------------------
 
 fn has_coords(ctx: &Ctx, e: ExprId) -> bool {
-    mentions(e, ctx.sys.x, ctx.pool) || contains_binder(e, ctx.pool)
+    crate::kernel::subs::mentions_var(e, ctx.sys.x, ctx.pool) || contains_binder(e, ctx.pool)
 }
 
 /// Whether every symbol of `u` outside the particle coordinates (which are
@@ -1902,11 +1900,14 @@ fn linear_multiples(
     }
     let mut out = Vec::new();
     for (v, &y) in ys.iter().enumerate() {
-        if !mentions(arg, y, pool) {
+        if !crate::kernel::subs::mentions_var(arg, y, pool) {
             continue;
         }
         let c = crate::diff::diff(arg, y, pool).ok()?.value;
-        if ys.iter().any(|&w| mentions(c, w, pool)) {
+        if ys
+            .iter()
+            .any(|&w| crate::kernel::subs::mentions_var(c, w, pool))
+        {
             return None;
         }
         let k = *kappa.get_or_insert(c);
@@ -1942,7 +1943,10 @@ fn trig_plan(exprs: &[ExprId], coords: &[(ExprId, ExprId)], pool: &ExprPool) -> 
     let mut any = false;
     for &e in exprs {
         for (_, _, arg) in trig_nodes(e, pool) {
-            if !ys.iter().any(|&y| mentions(arg, y, pool)) {
+            if !ys
+                .iter()
+                .any(|&y| crate::kernel::subs::mentions_var(arg, y, pool))
+            {
                 continue;
             }
             linear_multiples(arg, coords, &mut kappa, pool)?;
@@ -2283,7 +2287,10 @@ fn to_expr(ctx: &Ctx, form: &Form) -> R<ExprId> {
             let probe = pool.symbol(names[r % names.len()], Domain::Integer);
             let mut av = avoid.clone();
             av.extend(labels.iter().copied());
-            let lab = if av.iter().any(|&a| a == probe || mentions(a, probe, pool)) {
+            let lab = if av
+                .iter()
+                .any(|&a| a == probe || crate::kernel::subs::mentions_var(a, probe, pool))
+            {
                 fresh_index(probe, &av, pool)
             } else {
                 probe
@@ -2344,7 +2351,7 @@ fn fresh_mark(ctx: &Ctx, avoid: &[ExprId]) -> ExprId {
     av.push(ctx.sys.n);
     if av
         .iter()
-        .any(|&a| a == probe || mentions(a, probe, ctx.pool))
+        .any(|&a| a == probe || crate::kernel::subs::mentions_var(a, probe, ctx.pool))
     {
         fresh_index(probe, &av, ctx.pool)
     } else {
@@ -2564,7 +2571,7 @@ pub fn verify_many_body(
     }
     require_closed(&ctx, potential, "the potential")?;
     require_closed(&ctx, energy, "the energy")?;
-    if mentions(energy, sys.x, pool) {
+    if crate::kernel::subs::mentions_var(energy, sys.x, pool) {
         return Err(PairSumError::Unsupported(
             "the energy must not depend on the coordinates".into(),
         ));
@@ -2665,7 +2672,7 @@ pub fn verify_many_body_concrete(
     }
     let conv_sym = |e: ExprId| -> R<ExprId> {
         let s = crate::kernel::subs::subs(e, &to_sym, pool);
-        if contains_binder(s, pool) || mentions(s, sys.x, pool) {
+        if contains_binder(s, pool) || crate::kernel::subs::mentions_var(s, sys.x, pool) {
             return Err(PairSumError::Unsupported(format!(
                 "{} still has sums or coordinates after expanding at N = {n}",
                 pool.display(s)

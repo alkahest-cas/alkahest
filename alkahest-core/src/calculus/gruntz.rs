@@ -1338,17 +1338,7 @@ fn expr_as_rational(e: ExprId, pool: &ExprPool) -> Option<rug::Rational> {
 // ---------------------------------------------------------------------------
 
 fn contains_var(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
-    if expr == var {
-        return true;
-    }
-    match pool.get(expr) {
-        ExprData::Add(xs) | ExprData::Mul(xs) => xs.iter().any(|a| contains_var(*a, var, pool)),
-        ExprData::Pow { base, exp } => {
-            contains_var(base, var, pool) || contains_var(exp, var, pool)
-        }
-        ExprData::Func { args, .. } => args.iter().any(|a| contains_var(*a, var, pool)),
-        _ => false,
-    }
+    crate::kernel::subs::mentions_var(expr, var, pool)
 }
 
 fn is_zero(e: ExprId, pool: &ExprPool) -> bool {

@@ -663,7 +663,7 @@ fn read_body(r: &mut Bounded<impl Read>, pool: &ExprPool) -> Result<Vec<ExprId>,
 /// `index` is corrupt data, and following it would read a node that does not
 /// exist yet.
 fn remap_children(data: ExprData, ids: &[ExprId], index: usize) -> Result<ExprData, IoError> {
-    map_children(data, |c| {
+    data.try_map_children(|c| {
         ids.get(c.0 as usize).copied().ok_or_else(|| {
             IoError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -673,61 +673,6 @@ fn remap_children(data: ExprData, ids: &[ExprId], index: usize) -> Result<ExprDa
                 ),
             ))
         })
-    })
-}
-
-/// `data` with every child reference replaced by `f(child)`, in a fixed
-/// order (the order the file format lists them).
-fn map_children(
-    data: ExprData,
-    mut f: impl FnMut(ExprId) -> Result<ExprId, IoError>,
-) -> Result<ExprData, IoError> {
-    fn map_all(
-        v: Vec<ExprId>,
-        f: &mut impl FnMut(ExprId) -> Result<ExprId, IoError>,
-    ) -> Result<Vec<ExprId>, IoError> {
-        v.into_iter().map(f).collect()
-    }
-    Ok(match data {
-        ExprData::Symbol { .. }
-        | ExprData::Integer(_)
-        | ExprData::Rational(_)
-        | ExprData::Float(_) => data,
-        ExprData::Add(args) => ExprData::Add(map_all(args, &mut f)?),
-        ExprData::Mul(args) => ExprData::Mul(map_all(args, &mut f)?),
-        ExprData::Pow { base, exp } => ExprData::Pow {
-            base: f(base)?,
-            exp: f(exp)?,
-        },
-        ExprData::Func { name, args } => ExprData::Func {
-            name,
-            args: map_all(args, &mut f)?,
-        },
-        ExprData::Piecewise { branches, default } => ExprData::Piecewise {
-            branches: branches
-                .into_iter()
-                .map(|(c, v)| Ok((f(c)?, f(v)?)))
-                .collect::<Result<_, IoError>>()?,
-            default: f(default)?,
-        },
-        ExprData::Predicate { kind, args } => ExprData::Predicate {
-            kind,
-            args: map_all(args, &mut f)?,
-        },
-        ExprData::Forall { var, body } => ExprData::Forall {
-            var: f(var)?,
-            body: f(body)?,
-        },
-        ExprData::Exists { var, body } => ExprData::Exists {
-            var: f(var)?,
-            body: f(body)?,
-        },
-        ExprData::BigO(inner) => ExprData::BigO(f(inner)?),
-        ExprData::RootSum { poly, var, body } => ExprData::RootSum {
-            poly: f(poly)?,
-            var: f(var)?,
-            body: f(body)?,
-        },
     })
 }
 
@@ -762,19 +707,15 @@ pub fn dag_to_bytes(pool: &ExprPool, roots: &[ExprId]) -> Vec<u8> {
         }
         let data = pool.get(id);
         if expanded {
-            let local = map_children(data, |c| Ok(ExprId(index[&c])))
+            let local = data
+                .try_map_children(|c| Ok::<_, IoError>(ExprId(index[&c])))
                 .expect("every child was emitted before its parent");
             index.insert(id, order.len() as u32);
             order.push(local);
             continue;
         }
         stack.push((id, true));
-        let mut children = Vec::new();
-        let _ = map_children(data, |c| {
-            children.push(c);
-            Ok(c)
-        });
-        for c in children.into_iter().rev() {
+        for c in data.children().into_iter().rev() {
             if !index.contains_key(&c) {
                 stack.push((c, false));
             }

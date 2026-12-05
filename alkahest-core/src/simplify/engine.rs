@@ -463,6 +463,23 @@ fn simplify_children(
     }
 }
 
+/// The children a rewrite pass descends into, in the order
+/// [`simplify_children`] visits them: every child except `Piecewise`
+/// conditions (no rule rewrites a predicate in place), quantifier variables,
+/// and anything under a `RootSum` (a binder whose body is not rewritten).
+#[cfg(feature = "parallel")]
+pub(crate) fn for_each_rewrite_child(data: &ExprData, mut f: impl FnMut(ExprId)) {
+    match data {
+        ExprData::Piecewise { branches, default } => {
+            branches.iter().for_each(|&(_, v)| f(v));
+            f(*default);
+        }
+        ExprData::Forall { body, .. } | ExprData::Exists { body, .. } => f(*body),
+        ExprData::RootSum { .. } => {}
+        other => other.for_each_child(f),
+    }
+}
+
 /// Simplify each argument in order, reporting whether any of them changed.
 fn simplify_args(
     args: &[ExprId],
