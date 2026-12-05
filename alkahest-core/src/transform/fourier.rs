@@ -172,10 +172,6 @@ impl crate::errors::AlkahestError for FourierError {
 // Small helpers
 // ===========================================================================
 
-fn is_free_of(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
-    crate::integrate::risch::poly_rde::is_free_of_var(expr, var, pool)
-}
-
 fn simp(expr: ExprId, pool: &ExprPool) -> ExprId {
     crate::simplify::simplify(expr, pool).value
 }
@@ -298,7 +294,7 @@ fn as_affine(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<(ExprId, Expr
     if expr == var {
         return Some((pool.integer(1_i32), pool.integer(0_i32)));
     }
-    if is_free_of(expr, var, pool) {
+    if !crate::kernel::subs::mentions_var(expr, var, pool) {
         return Some((pool.integer(0_i32), expr));
     }
     match pool.get(expr) {
@@ -310,7 +306,7 @@ fn as_affine(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<(ExprId, Expr
             let mut a_acc: Vec<ExprId> = Vec::new();
             let mut b_acc: Vec<ExprId> = Vec::new();
             for arg in args {
-                if is_free_of(arg, var, pool) {
+                if !crate::kernel::subs::mentions_var(arg, var, pool) {
                     b_acc.push(arg);
                 } else {
                     a_acc.push(affine_coeff(arg, var, pool)?);
@@ -346,7 +342,10 @@ fn affine_coeff(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
             .filter(|&(i, _)| i != pos)
             .map(|(_, &a)| a)
             .collect();
-        if others.iter().all(|&o| is_free_of(o, var, pool)) {
+        if others
+            .iter()
+            .all(|&o| !crate::kernel::subs::mentions_var(o, var, pool))
+        {
             return Some(match others.len() {
                 0 => pool.integer(1_i32),
                 1 => others[0],
@@ -544,7 +543,7 @@ fn fourier_inner(
     }
 
     // Constant (free of x): F{c} = c·δ(ξ).
-    if is_free_of(f, x, pool) {
+    if !crate::kernel::subs::mentions_var(f, x, pool) {
         let delta = pool.func("diracdelta", vec![xi]);
         return Ok(pool.mul(vec![f, delta]));
     }
@@ -592,8 +591,9 @@ fn fourier_mul(
     gen: &mut Genericity<'_>,
 ) -> Result<ExprId, FourierError> {
     // Pull out the constant (x-free) scalar prefactor (linearity).
-    let (consts, rest): (Vec<ExprId>, Vec<ExprId>) =
-        args.iter().partition(|&&a| is_free_of(a, x, pool));
+    let (consts, rest): (Vec<ExprId>, Vec<ExprId>) = args
+        .iter()
+        .partition(|&&a| !crate::kernel::subs::mentions_var(a, x, pool));
     let scalar = match consts.len() {
         0 => None,
         1 => Some(consts[0]),
@@ -699,7 +699,7 @@ fn match_modulation(fac: ExprId, x: ExprId, pool: &ExprPool) -> Option<ExprId> {
         _ => pool.mul(factors),
     };
     // `a` must be real (no leftover `I`).
-    if is_free_of(a, i_sym, pool) {
+    if !crate::kernel::subs::mentions_var(a, i_sym, pool) {
         Some(simp(a, pool))
     } else {
         None
@@ -778,7 +778,7 @@ fn try_lorentzian(
     let mut numer_parts: Vec<ExprId> = Vec::new();
     for &fac in &factors {
         if let ExprData::Pow { base, exp } = pool.get(fac) {
-            if exp == pool.integer(-1_i32) && !is_free_of(base, x, pool) {
+            if exp == pool.integer(-1_i32) && crate::kernel::subs::mentions_var(base, x, pool) {
                 if denom.is_some() {
                     return Ok(None); // more than one x-dependent denominator factor
                 }
@@ -796,7 +796,7 @@ fn try_lorentzian(
         1 => numer_parts[0],
         _ => pool.mul(numer_parts),
     };
-    if !is_free_of(numer, x, pool) {
+    if crate::kernel::subs::mentions_var(numer, x, pool) {
         return Ok(None);
     }
 
@@ -847,7 +847,7 @@ fn quadratic_in_x(expr: ExprId, x: ExprId, pool: &ExprPool) -> Option<(ExprId, E
     let mut c0_parts: Vec<ExprId> = Vec::new();
     let mut c2: Option<ExprId> = None;
     for term in terms {
-        if is_free_of(term, x, pool) {
+        if !crate::kernel::subs::mentions_var(term, x, pool) {
             c0_parts.push(term);
             continue;
         }
@@ -867,7 +867,10 @@ fn quadratic_in_x(expr: ExprId, x: ExprId, pool: &ExprPool) -> Option<(ExprId, E
                 .filter(|&(i, _)| i != pos)
                 .map(|(_, &m)| m)
                 .collect();
-            if others.iter().all(|&o| is_free_of(o, x, pool)) {
+            if others
+                .iter()
+                .all(|&o| !crate::kernel::subs::mentions_var(o, x, pool))
+            {
                 let coeff = match others.len() {
                     0 => pool.integer(1_i32),
                     1 => others[0],
@@ -1070,7 +1073,7 @@ fn quadratic_abc_structural(
     let mut b_parts: Vec<ExprId> = Vec::new();
     let mut c_parts: Vec<ExprId> = Vec::new();
     for term in terms {
-        if is_free_of(term, x, pool) {
+        if !crate::kernel::subs::mentions_var(term, x, pool) {
             c_parts.push(term);
             continue;
         }
@@ -1120,7 +1123,10 @@ fn coeff_of(term: ExprId, power: ExprId, var: ExprId, pool: &ExprPool) -> Option
             .filter(|&(i, _)| i != pos)
             .map(|(_, &m)| m)
             .collect();
-        if others.iter().all(|&o| is_free_of(o, var, pool)) {
+        if others
+            .iter()
+            .all(|&o| !crate::kernel::subs::mentions_var(o, var, pool))
+        {
             return Some(sum_or(&others, 1, pool));
         }
     }
@@ -1153,7 +1159,7 @@ fn squared_affine(term: ExprId, x: ExprId, pool: &ExprPool) -> Option<(ExprId, E
     let mut pq = None;
     for (i, &fac) in factors.iter().enumerate() {
         if let ExprData::Pow { base, exp } = pool.get(fac) {
-            if exp == pool.integer(2_i32) && !is_free_of(base, x, pool) {
+            if exp == pool.integer(2_i32) && crate::kernel::subs::mentions_var(base, x, pool) {
                 let (p, q) = as_affine(base, x, pool)?;
                 if sq_idx.is_some() {
                     return None; // product of two x-dependent squares ⇒ degree > 2
@@ -1167,7 +1173,7 @@ fn squared_affine(term: ExprId, x: ExprId, pool: &ExprPool) -> Option<(ExprId, E
     let (p, q) = pq?;
     // The remaining factors form the (x-free) scalar coefficient.
     let coeff = remove_index(&factors, idx, pool);
-    if !is_free_of(coeff, x, pool) {
+    if crate::kernel::subs::mentions_var(coeff, x, pool) {
         return None;
     }
     Some((coeff, p, q))
@@ -1195,7 +1201,10 @@ fn match_abs_neg(arg: ExprId, x: ExprId, pool: &ExprPool) -> Option<ExprId> {
             .filter(|&(i, _)| i != pos)
             .map(|(_, &a)| a)
             .collect();
-        if others.iter().all(|&o| is_free_of(o, x, pool)) {
+        if others
+            .iter()
+            .all(|&o| !crate::kernel::subs::mentions_var(o, x, pool))
+        {
             let c = match others.len() {
                 0 => pool.integer(1_i32),
                 1 => others[0],

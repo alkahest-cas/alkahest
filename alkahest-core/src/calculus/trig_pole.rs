@@ -123,10 +123,6 @@ fn numeric(expr: ExprId, pool: &ExprPool) -> Option<f64> {
     crate::jit::eval_interp(expr, &HashMap::new(), pool).filter(|v| v.is_finite())
 }
 
-fn mentions(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
-    crate::kernel::subs::mentions_var(expr, var, pool)
-}
-
 /// `lim_{var → point^side} expr`, for an `expr` whose plain substitution at
 /// `point` hits a pole of `tan`/`cot`/`sec`/`csc` (see [`contains_trig_pole`]).
 ///
@@ -161,7 +157,7 @@ fn eval(
     if depth > MAX_DEPTH {
         return None;
     }
-    if !mentions(expr, var, pool) {
+    if !crate::kernel::subs::mentions_var(expr, var, pool) {
         return (!contains_trig_pole(expr, pool)).then_some(Ext::Fin(expr));
     }
     // Plain substitution is the limit wherever it does not land on a pole.
@@ -223,7 +219,7 @@ fn eval(
             }
         }
         ExprData::Pow { base, exp } => {
-            if mentions(exp, var, pool) {
+            if crate::kernel::subs::mentions_var(exp, var, pool) {
                 return None;
             }
             match rec(base)? {

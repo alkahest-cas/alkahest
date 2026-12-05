@@ -294,18 +294,7 @@ pub fn liate_class(expr: ExprId, var: ExprId, pool: &ExprPool) -> Liate {
 // ---------------------------------------------------------------------------
 
 fn is_free_of(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
-    if expr == var {
-        return false;
-    }
-    match pool.get(expr) {
-        ExprData::Symbol { .. } => true,
-        ExprData::Integer(_) | ExprData::Rational(_) | ExprData::Float(_) => true,
-        ExprData::Add(args) | ExprData::Mul(args) | ExprData::Func { args, .. } => {
-            args.iter().all(|&a| is_free_of(a, var, pool))
-        }
-        ExprData::Pow { base, exp } => is_free_of(base, var, pool) && is_free_of(exp, var, pool),
-        _ => false,
-    }
+    !crate::kernel::subs::mentions_var(expr, var, pool)
 }
 
 fn node_count(expr: ExprId, pool: &ExprPool) -> usize {

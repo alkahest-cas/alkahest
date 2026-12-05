@@ -32,10 +32,6 @@ use crate::kernel::{Domain, ExprData, ExprId, ExprPool};
 use crate::simplify::engine::simplify;
 use std::collections::HashMap;
 
-fn mentions(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
-    crate::kernel::subs::mentions_var(expr, var, pool)
-}
-
 fn numeric(expr: ExprId, pool: &ExprPool) -> Option<f64> {
     crate::jit::eval_interp(expr, &HashMap::new(), pool).filter(|v| v.is_finite())
 }
@@ -57,7 +53,7 @@ fn split_radical(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<(ExprId, 
     let mut consts = Vec::new();
     let mut radical: Option<(ExprId, i32)> = None;
     for f in factors {
-        if !mentions(f, var, pool) {
+        if !crate::kernel::subs::mentions_var(f, var, pool) {
             consts.push(f);
             continue;
         }
@@ -100,7 +96,7 @@ struct TrigAffine {
 
 impl TrigAffine {
     fn absorb(&mut self, expr: ExprId, scale: ExprId, var: ExprId, pool: &ExprPool) -> Option<()> {
-        if !mentions(expr, var, pool) {
+        if !crate::kernel::subs::mentions_var(expr, var, pool) {
             self.constant.push(pool.mul(vec![scale, expr]));
             return Some(());
         }
@@ -115,7 +111,7 @@ impl TrigAffine {
                 let mut c = vec![scale];
                 let mut rest = None;
                 for f in xs {
-                    if mentions(f, var, pool) {
+                    if crate::kernel::subs::mentions_var(f, var, pool) {
                         if rest.is_some() {
                             return None;
                         }
@@ -194,7 +190,7 @@ pub(super) fn try_elliptic_trig(expr: ExprId, var: ExprId, pool: &ExprPool) -> O
     let u = t.arg?;
     // `u` must be linear in `var`, with a numeric non-zero slope.
     let alpha = simplify(crate::diff::diff(u, var, pool).ok()?.value, pool).value;
-    if mentions(alpha, var, pool) || numeric(alpha, pool)? == 0.0 {
+    if crate::kernel::subs::mentions_var(alpha, var, pool) || numeric(alpha, pool)? == 0.0 {
         return None;
     }
     let sum = |v: &Vec<ExprId>| -> ExprId {

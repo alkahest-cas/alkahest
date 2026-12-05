@@ -34,7 +34,7 @@
 #![cfg(feature = "parallel")]
 
 use crate::deriv::log::DerivedExpr;
-use crate::kernel::{ExprData, ExprId, ExprPool};
+use crate::kernel::{ExprId, ExprPool};
 use crate::simplify::engine::SimplifyConfig;
 use crate::simplify::idmap::IdMap;
 
@@ -124,7 +124,7 @@ fn shape(root: ExprId, pool: &ExprPool) -> (usize, u32) {
         if expanded {
             let h = pool.with(id, |data| {
                 let mut h = 0_u32;
-                for_each_child(data, |c| {
+                super::engine::for_each_rewrite_child(data, |c| {
                     let ch = height[&c];
                     debug_assert_ne!(ch, u32::MAX, "child measured after its parent");
                     h = h.max(ch.saturating_add(1));
@@ -142,7 +142,7 @@ fn shape(root: ExprId, pool: &ExprPool) -> (usize, u32) {
         height.insert(id, u32::MAX);
         stack.push((id, true));
         pool.with(id, |data| {
-            for_each_child(data, |c| {
+            super::engine::for_each_rewrite_child(data, |c| {
                 if !height.contains_key(&c) {
                     stack.push((c, false));
                 }
@@ -152,27 +152,6 @@ fn shape(root: ExprId, pool: &ExprPool) -> (usize, u32) {
 
     // Height counts edges; a single node is one level deep.
     (nodes, max_height + 1)
-}
-
-/// Children a rewrite pass descends into, matching `simplify_children`.
-fn for_each_child(data: &ExprData, mut f: impl FnMut(ExprId)) {
-    match data {
-        ExprData::Add(args) | ExprData::Mul(args) => args.iter().copied().for_each(f),
-        ExprData::Func { args, .. } | ExprData::Predicate { args, .. } => {
-            args.iter().copied().for_each(f)
-        }
-        ExprData::Pow { base, exp } => {
-            f(*base);
-            f(*exp);
-        }
-        ExprData::Piecewise { branches, default } => {
-            branches.iter().for_each(|&(_, v)| f(v));
-            f(*default);
-        }
-        ExprData::Forall { body, .. } | ExprData::Exists { body, .. } => f(*body),
-        ExprData::BigO(arg) => f(*arg),
-        _ => {}
-    }
 }
 
 #[cfg(test)]

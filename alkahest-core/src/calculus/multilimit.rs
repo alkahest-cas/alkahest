@@ -162,7 +162,9 @@ fn continuity_value(g: ExprId, u: ExprId, v: ExprId, pool: &ExprPool) -> Option<
     let at0 = simplify(subs(g, &m, pool), pool).value;
 
     // The substituted expression must contain no surviving u/v and be finite.
-    if contains_var(at0, u, pool) || contains_var(at0, v, pool) {
+    if crate::kernel::subs::mentions_var(at0, u, pool)
+        || crate::kernel::subs::mentions_var(at0, v, pool)
+    {
         return None;
     }
     let lv = eval2(at0, u, v, 0.0, 0.0, pool)?;
@@ -325,8 +327,8 @@ fn build_probes(g: ExprId, u: ExprId, v: ExprId, pool: &ExprPool) -> Vec<Probe> 
 /// Verify one probe: compute its univariate limit symbolically *and*
 /// numerically; only return a witness if both agree on a finite value.
 fn verify_probe(p: &Probe, u: ExprId, v: ExprId, pool: &ExprPool) -> Option<PathWitness> {
-    let uses_u = contains_var(p.expr_of_t, u, pool);
-    let uses_v = contains_var(p.expr_of_t, v, pool);
+    let uses_u = crate::kernel::subs::mentions_var(p.expr_of_t, u, pool);
+    let uses_v = crate::kernel::subs::mentions_var(p.expr_of_t, v, pool);
     let var = if uses_u && !uses_v {
         u
     } else if uses_v && !uses_u {
@@ -548,21 +550,6 @@ fn numer_denom(expr: ExprId, pool: &ExprPool) -> (ExprId, ExprId) {
 fn is_rational_in(expr: ExprId, u: ExprId, v: ExprId, pool: &ExprPool) -> bool {
     let (num, den) = numer_denom(expr, pool);
     RationalFunction::from_symbolic(num, den, vec![u, v], pool).is_ok()
-}
-
-/// Does `expr` syntactically contain `var`?
-fn contains_var(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
-    if expr == var {
-        return true;
-    }
-    match pool.get(expr) {
-        ExprData::Add(xs) | ExprData::Mul(xs) => xs.iter().any(|x| contains_var(*x, var, pool)),
-        ExprData::Pow { base, exp } => {
-            contains_var(base, var, pool) || contains_var(exp, var, pool)
-        }
-        ExprData::Func { args, .. } => args.iter().any(|a| contains_var(*a, var, pool)),
-        _ => false,
-    }
 }
 
 /// Numerically evaluate `expr` with `u := du`, `v := dv`. Returns `None` if a

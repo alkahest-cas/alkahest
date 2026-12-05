@@ -58,10 +58,6 @@ fn is_symbol(e: ExprId, pool: &ExprPool) -> bool {
     pool.with(e, |d| matches!(d, ExprData::Symbol { .. }))
 }
 
-fn mentions(e: ExprId, v: ExprId, pool: &ExprPool) -> bool {
-    crate::kernel::subs::mentions_var(e, v, pool)
-}
-
 fn int_literal(e: ExprId, pool: &ExprPool) -> Option<rug::Integer> {
     pool.with(e, |d| match d {
         ExprData::Integer(n) => Some(n.0.clone()),
@@ -88,7 +84,9 @@ pub fn sum(
             pool.display(k)
         )));
     }
-    if mentions(lo, k, pool) || mentions(hi, k, pool) {
+    if crate::kernel::subs::mentions_var(lo, k, pool)
+        || crate::kernel::subs::mentions_var(hi, k, pool)
+    {
         return Err(PdeError::MalformedSum(format!(
             "a bound of the sum over {} mentions {}",
             pool.display(k),
@@ -208,7 +206,10 @@ pub(crate) fn rename_bound(
     avoid: &[ExprId],
     pool: &ExprPool,
 ) -> (ExprId, ExprId) {
-    if !avoid.iter().any(|&a| mentions(a, k, pool)) {
+    if !avoid
+        .iter()
+        .any(|&a| crate::kernel::subs::mentions_var(a, k, pool))
+    {
         return (body, k);
     }
     let mut all = avoid.to_vec();
@@ -571,7 +572,7 @@ fn fold_sum(
         return term_at(body, k, lo, pool);
     }
     let inf = pool.pos_infinity();
-    if !mentions(body, k, pool) {
+    if !crate::kernel::subs::mentions_var(body, k, pool) {
         if hi == inf || lo == pool.mul(vec![pool.integer(-1), inf]) {
             return pool.func(SUM, vec![body, k, lo, hi]);
         }
@@ -591,8 +592,9 @@ fn fold_sum(
             return add_all(parts, pool);
         }
         ExprData::Mul(xs) => {
-            let (free, dep): (Vec<ExprId>, Vec<ExprId>) =
-                xs.iter().partition(|&&x| !mentions(x, k, pool));
+            let (free, dep): (Vec<ExprId>, Vec<ExprId>) = xs
+                .iter()
+                .partition(|&&x| !crate::kernel::subs::mentions_var(x, k, pool));
             // δ_{k j} with j free of k and in range: substitute k := j.
             for (pos, &f) in dep.iter().enumerate() {
                 if let Some(j) = delta_partner(f, k, pool) {
@@ -649,9 +651,9 @@ fn delta_partner(f: ExprId, k: ExprId, pool: &ExprPool) -> Option<ExprId> {
         }
         _ => None,
     })?;
-    if a == k && !mentions(b, k, pool) {
+    if a == k && !crate::kernel::subs::mentions_var(b, k, pool) {
         Some(b)
-    } else if b == k && !mentions(a, k, pool) {
+    } else if b == k && !crate::kernel::subs::mentions_var(a, k, pool) {
         Some(a)
     } else {
         None
@@ -676,8 +678,8 @@ pub fn laplacian_indexed(
 ) -> Result<ExprId, PdeError> {
     let probe = pool.symbol("j", Domain::Integer);
     let j = if symbols_of(u, pool).contains(&probe)
-        || mentions(lo, probe, pool)
-        || mentions(hi, probe, pool)
+        || crate::kernel::subs::mentions_var(lo, probe, pool)
+        || crate::kernel::subs::mentions_var(hi, probe, pool)
     {
         fresh_index(probe, &[u, lo, hi], pool)
     } else {
