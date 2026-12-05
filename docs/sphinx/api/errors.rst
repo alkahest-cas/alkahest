@@ -51,7 +51,8 @@ Refusals: ``E-CAD-001``, ``E-LINALG-010``, ``E-MAT-004``, ``E-SOS-002``,
 ``E-ANSATZ-003``, ``E-SMT-003``, ``E-INT-001``, ``E-BUDGET-001..003``,
 ``E-ASYMPT-004``, ``E-ODE-011``, ``E-ODE-044``, ``E-EVAL-012``.
 
-Verdicts: ``E-INT-004`` (proven non-elementary), ``E-MAT-003`` (proven
+Verdicts: ``E-INT-004`` (proven non-elementary), ``E-INT-005`` (proven
+divergent), ``E-MAT-003`` (proven
 singular), ``E-EVAL-009`` (undefined at this point), ``E-TRANSFORM-004`` and
 ``E-TRANSFORM-013`` (the rule's own hypothesis is refuted — no transform of
 this shape exists), ``E-ODE-041`` (an irregular singular point has no Frobenius
@@ -101,6 +102,7 @@ Exception subclasses
    - ``E-INT-002`` — division by zero during integration
    - ``E-INT-003`` — unsupported extension degree
    - ``E-INT-004`` — provably non-elementary antiderivative (Liouville's theorem)
+   - ``E-INT-005`` — the definite integral provably diverges
 
 .. exception:: MatrixError
 

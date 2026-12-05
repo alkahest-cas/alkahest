@@ -1,4 +1,4 @@
-"""Integrator routing: exact rewrites keep the caller's standing.
+"""Integrator routing: exact rewrites keep the caller's standing; divergence is a verdict.
 
 * ``exp(c·log u) = u**c`` and ``log(exp u) = u`` are identities, so an integrand
   spelled with them must integrate exactly as its normal form does.  The
@@ -6,6 +6,8 @@
   the passes that run only on the caller's integrand (pre-normalisation, the
   radical-pair and sine substitutions, the composite special-function pass),
   so every case below came back ``E-INT-001`` while its normal form solved.
+* A definite integral that provably diverges is reported as ``E-INT-005``,
+  not as ``E-INT-001`` ("no method could decide it — try an equivalent form").
 
 Antiderivatives are checked by central differences, never by their spelling.
 """
@@ -57,3 +59,13 @@ def test_log_exp_spelling_reaches_the_radical_pair(P):
     f = ak.asin(ak.sqrt(ak.log(ak.exp(x))) - ak.sqrt(x + 1))
     F = ak.integrate(f, x).value
     _check_antiderivative(F, f, x, {}, xs=(0.21, 0.55, 1.3))
+
+
+def test_a_proved_divergence_is_e_int_005(P):
+    x = P.symbol("x")
+    pos = P.pos_infinity()
+    with pytest.raises(ak.IntegrationError) as excinfo:
+        ak.integrate(1 / x**2, x, P.integer(-1) * pos, pos)
+    assert excinfo.value.code == "E-INT-005"
+    assert "diverges" in str(excinfo.value)
+    assert "principal value" in (excinfo.value.remediation or "")

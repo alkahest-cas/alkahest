@@ -89,6 +89,9 @@ pub const REGISTRY: &[ErrorSpec] = &[
     ErrorSpec { code: "E-INT-002", class: "IntegrationError", cause: Cause::Domain,      remediation: None },
     ErrorSpec { code: "E-INT-003", class: "IntegrationError", cause: Cause::Unsupported, remediation: Some("v1.1 supports sqrt(P(x)) only; higher-degree radicals planned for v2.0") },
     ErrorSpec { code: "E-INT-004", class: "IntegrationError", cause: Cause::Domain,      remediation: Some("no elementary antiderivative exists; use a numeric integrator or elliptic-integral library") },
+    // 005: a definite integral that provably diverges (a pole on the contour, too little
+    // decay at infinity). Carried on `NotImplemented` behind a marker, like E-BUDGET-*.
+    ErrorSpec { code: "E-INT-005", class: "IntegrationError", cause: Cause::Domain,      remediation: Some("the integral diverges, so it has no value; a Cauchy principal value, where one exists, is a different quantity — check the bounds against the integrand's poles and its decay at infinity") },
     // E-MAT — MatrixError
     ErrorSpec { code: "E-MAT-001", class: "MatrixError", cause: Cause::UserInput, remediation: Some("check that row/column counts agree") },
     ErrorSpec { code: "E-MAT-002", class: "MatrixError", cause: Cause::UserInput, remediation: Some("use pseudo-inverse for rectangular matrices") },

@@ -1,5 +1,5 @@
 use super::ctx::{IntegrateCtx, IntegrateOptions, Role, RootSumUse};
-use super::route::RouteOutcome;
+use super::route::{RouteOutcome, Stop};
 use crate::calculus::trig_pole::Side;
 /// Symbolic integration — rule-based Risch subset.
 ///
@@ -52,12 +52,20 @@ pub enum IntegrationError {
 /// "not implemented" strings; stripped from [`Display`].
 const BUDGET_MARKER: &str = "[[budget]]";
 
+/// Prefix for [`IntegrationError::NotImplemented`] messages that report a
+/// *proved* divergence of a definite integral (`E-INT-005`).  Like
+/// [`BUDGET_MARKER`], a carrier on the frozen enum: stripped from [`Display`],
+/// read by `code()` and `remediation()`.
+const DIVERGENT_MARKER: &str = "[[divergent]]";
+
 impl fmt::Display for IntegrationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             IntegrationError::NotImplemented(msg) => {
                 if let Some(rest) = msg.strip_prefix(BUDGET_MARKER) {
                     write!(f, "integrate: {rest}")
+                } else if let Some(rest) = msg.strip_prefix(DIVERGENT_MARKER) {
+                    write!(f, "integrate: the integral diverges: {rest}")
                 } else {
                     write!(f, "integrate: not implemented: {msg}")
                 }
@@ -87,6 +95,17 @@ impl From<crate::budget::BudgetError> for IntegrationError {
 }
 
 impl IntegrationError {
+    /// A proved divergence (`E-INT-005`), carried as a marked `NotImplemented`.
+    pub(crate) fn divergent(reason: String) -> Self {
+        IntegrationError::NotImplemented(format!("{DIVERGENT_MARKER}{reason}"))
+    }
+
+    /// `true` when this error reports that the definite integral provably
+    /// diverges (`E-INT-005`) rather than that no method could decide it.
+    pub fn is_divergent(&self) -> bool {
+        matches!(self, IntegrationError::NotImplemented(msg) if msg.starts_with(DIVERGENT_MARKER))
+    }
+
     /// `true` when this error encodes a budget/cancellation trip rather than a
     /// genuine "outside the Risch subset" decline.
     pub fn is_budget(&self) -> bool {
@@ -129,6 +148,13 @@ impl IntegrationError {
                 _ => None,
             };
         }
+        if self.is_divergent() {
+            return Some(
+                "the integral diverges, so it has no value; a Cauchy principal value, where one \
+                 exists, is a different quantity — check the bounds against the integrand's \
+                 poles and its decay at infinity",
+            );
+        }
         match self {
             IntegrationError::NotImplemented(_) => Some(
                 "no integration method here could decide this integrand (rule engine, Risch \
@@ -158,6 +184,9 @@ impl crate::errors::AlkahestError for IntegrationError {
     fn code(&self) -> &'static str {
         if let Some(code) = self.budget_code() {
             return code;
+        }
+        if self.is_divergent() {
+            return "E-INT-005";
         }
         match self {
             IntegrationError::NotImplemented(_) => "E-INT-001",
@@ -4407,9 +4436,7 @@ pub(crate) fn integrate_definite_in(
                 return Ok(DerivedExpr::with_log(value, log));
             }
             LineIntegral::Divergent(reason) => {
-                return Err(IntegrationError::NotImplemented(format!(
-                    "divergent integral: {reason}"
-                )));
+                return Err(FtcFailure::Divergent(reason).into());
             }
             // Not a rational function, or a shape the residue route does not
             // cover: fall through to the ordinary fundamental-theorem path,
@@ -4432,17 +4459,78 @@ pub(crate) fn integrate_definite_in(
                     log.push(RewriteStep::simple("residue_theorem_jordan", expr, value));
                     return Ok(DerivedExpr::with_log(value, log));
                 }
+                let also = |msg: String| {
+                    format!("{msg} (the residue-theorem route did not apply: {reason})")
+                };
                 return definite_via_ftc(ctx, expr, var, lower, upper, pool).map_err(|e| match e {
-                    IntegrationError::NotImplemented(msg) => IntegrationError::NotImplemented(
-                        format!("{msg} (the residue-theorem route did not apply: {reason})"),
-                    ),
-                    other => other,
+                    FtcFailure::DomainHole(msg)
+                    | FtcFailure::Other(IntegrationError::NotImplemented(msg)) => {
+                        IntegrationError::NotImplemented(also(msg))
+                    }
+                    other => other.into(),
                 });
             }
         }
     }
 
-    definite_via_ftc(ctx, expr, var, lower, upper, pool)
+    definite_via_ftc(ctx, expr, var, lower, upper, pool).map_err(IntegrationError::from)
+}
+
+/// Why `F(b) − F(a)` is not the integral: what [`antiderivative_jump_on`] saw.
+enum Jump {
+    /// `F` is undefined across part of the interval where the integrand is an
+    /// ordinary function — often a principal-branch antiderivative whose real
+    /// form exists (the definite path's first attempt keeps principal logs).
+    DomainHole(String),
+    /// `F` jumps inside the interval.
+    Discontinuity(String),
+}
+
+impl Jump {
+    fn failure(self) -> FtcFailure {
+        match self {
+            Jump::DomainHole(r) => FtcFailure::DomainHole(r),
+            Jump::Discontinuity(r) => FtcFailure::Other(IntegrationError::NotImplemented(r)),
+        }
+    }
+}
+
+/// A refusal of the definite path that says nothing more specific.
+fn declined(msg: String) -> FtcFailure {
+    FtcFailure::Other(IntegrationError::NotImplemented(msg))
+}
+
+/// Why the definite path produced no value.
+enum FtcFailure {
+    /// The antiderivative found has a domain hole on the interval: retried once
+    /// with real-valued logarithms (see [`definite_via_ftc`]).
+    DomainHole(String),
+    /// The integral provably diverges (`E-INT-005`).
+    Divergent(String),
+    /// The caller's budget ran out.
+    Budget(Stop),
+    /// Any other refusal or verdict, as the public error.
+    Other(IntegrationError),
+}
+
+impl From<IntegrationError> for FtcFailure {
+    fn from(e: IntegrationError) -> Self {
+        match Stop::from_error(&e) {
+            Some(stop) => FtcFailure::Budget(stop),
+            None => FtcFailure::Other(e),
+        }
+    }
+}
+
+impl From<FtcFailure> for IntegrationError {
+    fn from(f: FtcFailure) -> Self {
+        match f {
+            FtcFailure::DomainHole(r) => IntegrationError::NotImplemented(r),
+            FtcFailure::Divergent(r) => IntegrationError::divergent(r),
+            FtcFailure::Budget(stop) => stop.into(),
+            FtcFailure::Other(e) => e,
+        }
+    }
 }
 
 /// The fundamental-theorem path of [`integrate_definite`]: antiderivative,
@@ -4462,16 +4550,34 @@ fn definite_via_ftc(
     lower: ExprId,
     upper: ExprId,
     pool: &ExprPool,
-) -> Result<DerivedExpr<ExprId>, IntegrationError> {
-    let first = ctx.scoped(
-        |c| c.options.principal_logs = true,
+) -> Result<DerivedExpr<ExprId>, FtcFailure> {
+    retry_on_domain_hole(
+        ctx,
+        |ctx| {
+            ctx.scoped(
+                |c| c.options.principal_logs = true,
+                |ctx| definite_via_ftc_once(ctx, expr, var, lower, upper, pool),
+            )
+        },
         |ctx| definite_via_ftc_once(ctx, expr, var, lower, upper, pool),
-    );
-    match first {
-        Err(IntegrationError::NotImplemented(msg)) if msg.contains("undefined across") => {
-            definite_via_ftc_once(ctx, expr, var, lower, upper, pool)
-                .map_err(|_| IntegrationError::NotImplemented(msg))
-        }
+    )
+}
+
+/// `first`, and `second` only when `first` was refused for a domain hole.
+fn retry_on_domain_hole<T>(
+    ctx: &mut IntegrateCtx,
+    first: impl FnOnce(&mut IntegrateCtx) -> Result<T, FtcFailure>,
+    second: impl FnOnce(&mut IntegrateCtx) -> Result<T, FtcFailure>,
+) -> Result<T, FtcFailure> {
+    match first(ctx) {
+        Err(FtcFailure::DomainHole(msg)) => match second(ctx) {
+            Ok(v) => Ok(v),
+            // A trip in the second attempt is a trip, not the first attempt's
+            // refusal.
+            Err(stop @ FtcFailure::Budget(_)) => Err(stop),
+            // Otherwise the first attempt's diagnosis explains the refusal.
+            Err(_) => Err(FtcFailure::DomainHole(msg)),
+        },
         other => other,
     }
 }
@@ -4483,7 +4589,7 @@ fn definite_via_ftc_once(
     lower: ExprId,
     upper: ExprId,
     pool: &ExprPool,
-) -> Result<DerivedExpr<ExprId>, IntegrationError> {
+) -> Result<DerivedExpr<ExprId>, FtcFailure> {
     // The pole scans look at the integrand with its `var`-free summands and
     // factors removed: a constant adds no pole, and a *non-real* constant made
     // every check below blind. `∫_{-1}^{2} (1/x + tanh(i)) dx` came back finite
@@ -4491,7 +4597,7 @@ fn definite_via_ftc_once(
     // scans evaluate in `f64` and got `NaN` for `tanh(i)` at every sample.
     let scan = pole_scan_form(expr, var, pool);
     if let Some(reason) = interior_singularity(scan, var, lower, upper, pool) {
-        return Err(IntegrationError::NotImplemented(reason));
+        return Err(declined(reason));
     }
 
     // The exact check above only sees rational integrands.  `1/cos(x)^2` on
@@ -4500,7 +4606,7 @@ fn definite_via_ftc_once(
     // *negative* number for an integrand that is positive everywhere and whose
     // integral diverges.  Confirm blow-up numerically instead.
     if let Some(reason) = numeric_interior_singularity(scan, var, lower, upper, pool) {
-        return Err(IntegrationError::NotImplemented(reason));
+        return Err(declined(reason));
     }
 
     // Both checks above bind only `var`, so a free *parameter* in the integrand
@@ -4510,7 +4616,7 @@ fn definite_via_ftc_once(
     // held for all parameter values, when for some of them the integral
     // diverges.
     if let Some(reason) = parametric_interior_singularity(scan, var, lower, upper, pool) {
-        return Err(IntegrationError::NotImplemented(reason));
+        return Err(declined(reason));
     }
 
     // The raw antiderivative: the interval is split at substitution poles
@@ -4530,7 +4636,7 @@ fn definite_via_ftc_once(
     // channel and would be read as exact. `∫_0^1 dx/√(1 − sin²x/4)` came back
     // 2e-9 away from `F(1 | 1/4)` that way. Refuse instead.
     if let Some(c) = float_lifted_constant(f, expr, pool) {
-        return Err(IntegrationError::NotImplemented(format!(
+        return Err(declined(format!(
             "the antiderivative found, {}, carries the floating-point constant {} (a binary \
              fraction lifted from an f64 computation, not an exact value), so F(b) - F(a) \
              would only approximate the integral while presenting itself as exact; declining",
@@ -4565,19 +4671,19 @@ fn definite_via_ftc_once(
         // Weierstrass substitution manufactures exactly that: every
         // `∫ dx/(a + b·cos x)` picks up a `tan(x/2)`, which jumps at `x = π`.
         let mut branch_correction: Option<ExprId> = None;
-        if let Some(reason) = antiderivative_jump(f, expr, var, lower, upper, pool) {
+        if let Some(jump) = antiderivative_jump(f, expr, var, lower, upper, pool) {
             // Jeffrey's repair: every jump of an `atan` term is a branch
             // crossing of exactly `±π` times its coefficient, so the integral
             // is `F(b) − F(a)` minus the crossings — exact, whatever the
             // crossing points are.
             let (Some(a), Some(b)) = numeric_bounds else {
-                return Err(IntegrationError::NotImplemented(reason));
+                return Err(jump.failure());
             };
             let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
             match super::continuity::definite_jump_correction(f, expr, var, lo, hi, pool) {
                 Some(c) if a <= b => branch_correction = Some(c),
                 Some(c) => branch_correction = Some(pool.mul(vec![pool.integer(-1_i32), c])),
-                None => return Err(IntegrationError::NotImplemented(reason)),
+                None => return Err(jump.failure()),
             }
         }
         // `antiderivative_jump` samples `F` where it is real. Where the integrand is
@@ -4590,7 +4696,7 @@ fn definite_via_ftc_once(
             if let Some(reason) =
                 super::branch_check::complex_antiderivative_jump(f, expr, var, lo, hi, pool)
             {
-                return Err(IntegrationError::NotImplemented(reason));
+                return Err(declined(reason));
             }
         }
 
@@ -4625,7 +4731,7 @@ fn definite_via_ftc_once(
                     (b, a, pool.mul(vec![pool.integer(-1_i32), value]))
                 };
                 if !super::continuity::quadrature_agrees(expr, var, lo, hi, oriented, pool) {
-                    return Err(IntegrationError::NotImplemented(format!(
+                    return Err(declined(format!(
                         "the antiderivative {} jumps inside [{lo}, {hi}], and the value \
                          corrected for its branch crossings, {}, does not agree with \
                          quadrature of the integrand; declining",
@@ -4656,16 +4762,16 @@ fn definite_via_ftc_once(
             let nudge = (q - p) * 1e-9;
             let (sp, sq) = (p + nudge, q - nudge);
             let mut piece_correction = None;
-            if let Some(reason) = antiderivative_jump_on(f, expr, var, sp, sq, pool) {
+            if let Some(jump) = antiderivative_jump_on(f, expr, var, sp, sq, pool) {
                 match super::continuity::definite_jump_correction(f, expr, var, sp, sq, pool) {
                     Some(c) => piece_correction = Some(c),
-                    None => return Err(IntegrationError::NotImplemented(reason)),
+                    None => return Err(jump.failure()),
                 }
             }
             if let Some(reason) =
                 super::branch_check::complex_antiderivative_jump(f, expr, var, sp, sq, pool)
             {
-                return Err(IntegrationError::NotImplemented(reason));
+                return Err(declined(reason));
             }
             let at_q = eval_bound(f, var, q_e, Some(Side::Below), pool)?;
             let at_p = eval_bound(f, var, p_e, Some(Side::Above), pool)?;
@@ -4677,7 +4783,7 @@ fn definite_via_ftc_once(
                 )
                 .value;
                 if !super::continuity::quadrature_agrees(expr, var, p, q, value, pool) {
-                    return Err(IntegrationError::NotImplemented(format!(
+                    return Err(declined(format!(
                         "the antiderivative {} jumps inside [{p}, {q}], and the value \
                          corrected for its branch crossings does not agree with quadrature \
                          of the integrand; declining",
@@ -4717,7 +4823,7 @@ fn definite_via_ftc_once(
     //    rejects. The `non_real_closed_form` gate below could not catch it
     //    because it only ran for two finite bounds.
     if mentions_var(simplified.value, var, pool) {
-        return Err(IntegrationError::NotImplemented(format!(
+        return Err(declined(format!(
             "the fundamental-theorem difference F(b) - F(a) = {} still depends on {}, so the \
              endpoint values were not established; declining rather than returning it",
             pool.display(simplified.value),
@@ -4725,7 +4831,7 @@ fn definite_via_ftc_once(
         )));
     }
     if expr_is_non_finite(simplified.value, pool) {
-        return Err(IntegrationError::NotImplemented(format!(
+        return Err(declined(format!(
             "the fundamental-theorem difference F(b) - F(a) = {} is not finite (it contains ∞ \
              or an unresolved pole), so the integral diverges or converges only as a principal \
              value over [{}, {}]",
@@ -4743,7 +4849,7 @@ fn definite_via_ftc_once(
         && !has_non_real_constant_part(expr, var, pool)
     {
         if let Some(reason) = non_real_closed_form(simplified.value, pool) {
-            return Err(IntegrationError::NotImplemented(format!(
+            return Err(declined(format!(
                 "improper integral: the fundamental-theorem difference F(b) - F(a) = {} {reason}, \
                  so the antiderivative is not real and finite across [{}, {}] and the FTC does \
                  not apply (the integral diverges, or converges only as a principal value)",
@@ -5198,7 +5304,7 @@ fn antiderivative_jump(
     lower: ExprId,
     upper: ExprId,
     pool: &ExprPool,
-) -> Option<String> {
+) -> Option<Jump> {
     if !free_parameters(f, var, pool).is_empty()
         || !free_parameters(integrand, var, pool).is_empty()
     {
@@ -5218,7 +5324,7 @@ fn antiderivative_jump_on(
     lo: f64,
     hi: f64,
     pool: &ExprPool,
-) -> Option<String> {
+) -> Option<Jump> {
     if !free_parameters(f, var, pool).is_empty()
         || !free_parameters(integrand, var, pool).is_empty()
     {
@@ -5233,7 +5339,7 @@ fn antiderivative_jump_on(
     // makes every ratio below undecidable, which is exactly how this class used
     // to escape.
     if let Some(reason) = antiderivative_domain_hole(f, integrand, var, lo, hi, pool) {
-        return Some(reason);
+        return Some(Jump::DomainHole(reason));
     }
 
     // Both expressions are sampled hundreds of times: compile each once (same
@@ -5244,7 +5350,7 @@ fn antiderivative_jump_on(
     let at_f = |t: f64| f_sampler.eval(t).filter(|v| v.is_finite());
     let at_g = |t: f64| integrand_sampler.eval(t).filter(|v| v.is_finite());
     let (at, best) = jump_scan(&at_f, &at_g, lo, hi)?;
-    Some(format!(
+    Some(Jump::Discontinuity(format!(
         "improper application of the fundamental theorem: the antiderivative {} is \
          discontinuous at {} ≈ {}, strictly inside [{}, {}] (its increment there exceeds \
          the integrand's own bound by a factor of {:.3e}, and grows as the bracket \
@@ -5256,7 +5362,7 @@ fn antiderivative_jump_on(
         lo,
         hi,
         best,
-    ))
+    )))
 }
 
 /// The jump scan of [`antiderivative_jump_on`] over sampled functions: `big_f`
@@ -7204,6 +7310,51 @@ mod tests {
             .expect("no budget")
             .expect("u1 = u0² closes it");
         assert!(verify_antiderivative(r, f, u0, &pool));
+    }
+
+    /// The definite path's second attempt (after a domain hole) reports a
+    /// budget trip as a trip; it used to be replaced by the first attempt's
+    /// `E-INT-001` refusal.
+    #[test]
+    fn a_trip_in_the_second_definite_attempt_is_a_trip() {
+        let mut ctx = IntegrateCtx::detached();
+        let hole = |_: &mut IntegrateCtx| -> Result<(), FtcFailure> {
+            Err(FtcFailure::DomainHole("hole".into()))
+        };
+        let r = retry_on_domain_hole(&mut ctx, hole, |_| {
+            Err(FtcFailure::from(IntegrationError::from(
+                crate::budget::BudgetError::Cancelled,
+            )))
+        });
+        let e = IntegrationError::from(r.unwrap_err());
+        assert_eq!(e.budget_code(), Some("E-BUDGET-003"), "{e}");
+        let r = retry_on_domain_hole(&mut ctx, hole, |_| Err(declined("other".into())));
+        assert_eq!(
+            IntegrationError::from(r.unwrap_err()),
+            IntegrationError::NotImplemented("hole".into())
+        );
+    }
+
+    /// A proved divergence carries its own code and remediation, not
+    /// `E-INT-001`'s "try an equivalent form".
+    #[test]
+    fn a_proved_divergence_is_e_int_005() {
+        use crate::errors::AlkahestError;
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        let f = pool.pow(x, pool.integer(-2_i32));
+        let ninf = pool.mul(vec![pool.integer(-1_i32), pool.pos_infinity()]);
+        let e = integrate_definite(f, x, ninf, pool.pos_infinity(), &pool)
+            .expect_err("∫ x⁻² over ℝ diverges");
+        assert!(e.is_divergent(), "{e}");
+        assert_eq!(e.code(), "E-INT-005");
+        assert!(!e.is_budget());
+        assert!(
+            e.to_string()
+                .starts_with("integrate: the integral diverges: "),
+            "{e}"
+        );
+        assert!(e.remediation().unwrap().contains("principal value"));
     }
 
     /// The route order is semantic (verification strength, ownership, cost of
