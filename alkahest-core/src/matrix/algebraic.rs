@@ -486,7 +486,7 @@ fn eigenvalue_field(a: &[Vec<Rational>], lambda: ExprId, pool: &ExprPool) -> Opt
         let at = poly_expr(&c, lambda, pool);
         if matches!(
             crate::matrix::zero_test::zero_status(pool, at),
-            crate::matrix::zero_test::ZeroStatus::NonZero
+            crate::matrix::zero_test::ZeroStatus::ProvedNonzero
         ) {
             continue;
         }

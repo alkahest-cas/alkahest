@@ -709,7 +709,7 @@ impl SolveCtx<'_> {
 /// True for a non-zero literal, and for any **closed** expression (no free
 /// symbols) the zero test can certify non-zero — `−2√(−1)`, the eigenvalue gap
 /// of a rotation.  For an expression that *does* mention a free symbol,
-/// `ZeroStatus::NonZero` means only "not identically zero as a function", which
+/// `ZeroStatus::ProvedNonzero` means only "not identically zero as a function", which
 /// is not the same claim and must not be read as one: `ζ² − 1` is not
 /// identically zero and still vanishes at `ζ = 1`.
 pub(crate) fn is_settled_nonzero(e: ExprId, pool: &ExprPool) -> bool {

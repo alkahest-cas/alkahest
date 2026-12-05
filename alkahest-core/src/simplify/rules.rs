@@ -690,7 +690,8 @@ impl RewriteRule for SqrtInteger {
             _ => None,
         })?;
         let n = as_integer(arg, pool)?;
-        if n <= 0 {
+        // `√0 = 0`; a negative radicand is left alone (`√(−4) = 2i`).
+        if n < 0 {
             return None;
         }
         let n_u = n.to_u64()?;
@@ -2724,6 +2725,18 @@ mod tests {
         let expr = pool.func("sqrt", vec![four]);
         let (result, _) = SqrtInteger.apply(expr, &pool).unwrap();
         assert_eq!(result, pool.integer(2_i32));
+    }
+
+    /// `√0` is `0`. It used to stay `√0`, so a residual that collapsed to
+    /// `√0` (the `det P` of a symbolic eigenbasis at `a = b`) was not even
+    /// recognised by `is_zero`.
+    #[test]
+    fn sqrt_zero_is_zero() {
+        let pool = p();
+        let zero = pool.integer(0_i32);
+        let e = pool.func("sqrt", vec![zero]);
+        assert_eq!(SqrtInteger.apply(e, &pool).map(|r| r.0), Some(zero));
+        assert_eq!(crate::simplify::simplify(e, &pool).value, zero);
     }
 
     #[test]

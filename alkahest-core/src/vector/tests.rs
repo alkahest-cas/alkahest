@@ -97,12 +97,12 @@ fn assert_zero_scalar(
     what: &str,
 ) -> bool {
     match zero_status(pool, e) {
-        ZeroStatus::Zero => return true,
-        ZeroStatus::NonZero => panic!(
+        ZeroStatus::ProvedZero => return true,
+        ZeroStatus::ProvedNonzero => panic!(
             "{what}: `{}` is provably *not* identically zero — the identity is false",
             pool.display(e)
         ),
-        ZeroStatus::Unknown => {}
+        ZeroStatus::Unknown | ZeroStatus::ProbablyZero => {}
     }
     for binding in env {
         let v = ev(e, binding, pool);
