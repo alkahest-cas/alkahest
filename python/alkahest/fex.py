@@ -1298,7 +1298,9 @@ class _ControllerOptions:
 class _Controller:
     """One search controller: a categorical distribution per slot (softmax of
     ``logits``) trained by Adam (moments ``m1``, ``m2``, step ``t``), and the
-    restart bookkeeping (``best`` reward so far, epochs ``since`` it improved)."""
+    restart bookkeeping (``best`` reward so far, epochs ``since`` it improved),
+    and its own moving-average reward baseline ``ewma`` (the ``"ewma"`` and
+    ``"mean"`` baselines): controllers are independent."""
 
     logits: list[np.ndarray]
     m1: list[np.ndarray]
@@ -1306,6 +1308,7 @@ class _Controller:
     t: int = 0
     best: float = 0.0
     since: int = 0
+    ewma: float | None = None
 
     @classmethod
     def fresh(cls, logits: list[np.ndarray]) -> _Controller:
@@ -1316,7 +1319,8 @@ class _Controller:
         )
 
     def restart(self, logits: list[np.ndarray]) -> None:
-        """Start again from ``logits`` with fresh optimiser state."""
+        """Start again from ``logits`` with fresh optimiser state (the reward
+        baseline is kept: it tracks the problem's reward scale)."""
         self.logits = logits
         self.m1 = [np.zeros(len(z)) for z in logits]
         self.m2 = [np.zeros(len(z)) for z in logits]
@@ -1359,11 +1363,9 @@ class _Controller:
         es: np.ndarray,
         pq: list[tuple[float, np.ndarray]],
         opts: _ControllerOptions,
-        ewma: float | None,
-    ) -> float | None:
+    ) -> None:
         """One risk-seeking policy-gradient step (plus the priority-queue and
-        entropy terms) from the batch ``es`` and its ``losses``; returns the
-        updated moving-average baseline."""
+        entropy terms) from the batch ``es`` and its ``losses``."""
         rewards = np.where(np.isfinite(losses), 1.0 / (1.0 + np.sqrt(np.abs(losses))), 0.0)
         order = np.argsort(-rewards)
         nb = len(es)
@@ -1373,13 +1375,13 @@ class _Controller:
             base, chosen, norm = q, order[:nq], nq
         elif opts.baseline == "ewma":
             d = opts.baseline_decay
-            ewma = q if ewma is None else d * ewma + (1 - d) * q
-            base, chosen, norm = ewma, order[:nq], nq
+            self.ewma = q if self.ewma is None else d * self.ewma + (1 - d) * q
+            base, chosen, norm = self.ewma, order[:nq], nq
         else:
             mean = float(rewards.mean())
             d = opts.baseline_decay
-            ewma = mean if ewma is None else d * ewma + (1 - d) * mean
-            base, chosen, norm = ewma, order, nb
+            self.ewma = mean if self.ewma is None else d * self.ewma + (1 - d) * mean
+            base, chosen, norm = self.ewma, order, nb
         n_slots = len(opts.arities)
         grads = [np.zeros(k) for k in opts.arities]
         for idx in chosen:
@@ -1415,7 +1417,6 @@ class _Controller:
             self.best, self.since = top, 0
         else:
             self.since += 1
-        return ewma
 
 
 def search(
@@ -1581,7 +1582,6 @@ def search(
 
     step = 0
     stall, n_seen = 0, len(cache)
-    ewma: float | None = None
     for step in range(epochs):
         stage = stages[min(step // curriculum, len(stages) - 1)] if curriculum else None
         masks = _combine(hard, stage)
@@ -1600,7 +1600,7 @@ def search(
             keys = keys_all[off : off + len(es)]
             off += len(es)
             losses = np.array([cache[k].loss for k in keys])
-            ewma = mem.update(losses, probs, es, list(pq.values()), opts, ewma)
+            mem.update(losses, probs, es, list(pq.values()), opts)
         if restart_patience is not None:
             lead = max(members, key=lambda m: m.best)
             for mem in members:

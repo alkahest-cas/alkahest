@@ -304,6 +304,31 @@ def test_slot_ops_restrict_every_sample():
         assert names[3] == "id"
 
 
+def test_population_controllers_keep_their_own_baseline():
+    # "population independent controllers": with a moving-average baseline,
+    # each controller averages its own batch rewards.  The baseline used to
+    # be one value shared by the whole population.
+    opts = fex._ControllerOptions(
+        arities=[2, 3],
+        lr=0.05,
+        greedy=0.1,
+        random_steps=0,
+        percentile=0.5,
+        baseline="ewma",
+        baseline_decay=0.9,
+        entropy_weight=0.0,
+        pqt_weight=1.0,
+    )
+    init = [np.zeros(2), np.zeros(3)]
+    a, b = fex._Controller.fresh(init), fex._Controller.fresh(init)
+    es = np.array([[0, 0], [1, 2], [0, 1], [1, 0]])
+    probs = [np.full(2, 0.5), np.full(3, 1 / 3)]
+    a.update(np.zeros(4), probs, es, [], opts)  # every reward 1
+    b.update(np.full(4, 1e4), probs, es, [], opts)  # every reward 1/101
+    assert a.ewma == 1.0
+    assert b.ewma == pytest.approx(1 / 101)
+
+
 @pytest.mark.parametrize(
     "opts",
     [
