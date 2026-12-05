@@ -3763,7 +3763,11 @@ fn route_exp_log_normal(
         return RouteOutcome::Declined("already in exp/log normal form".into());
     }
     match integrate_in(ctx, Role::Rewrite, normal, var, pool).into() {
-        RouteOutcome::Solved(r) if verify_antiderivative(r.value, expr, var, pool) => {
+        // The parametric gate: the normal form may have been closed with free
+        // parameters (`1/(k² + m²)`), which the `var`-only grid cannot bind.
+        RouteOutcome::Solved(r)
+            if verify_antiderivative_status_parametric(r.value, expr, var, pool).is_some() =>
+        {
             let mut log = DerivationLog::new();
             log.push(RewriteStep::simple("exp_log_normalisation", expr, normal));
             RouteOutcome::Solved(DerivedExpr::with_log(r.value, log.merge(r.log)))
@@ -7159,6 +7163,21 @@ mod tests {
 
     fn p() -> ExprPool {
         ExprPool::new()
+    }
+
+    /// An exact exp/log rewrite of the caller's integrand reaches the routes
+    /// that run only on the caller's integrand, and a parametric answer for
+    /// the normal form is accepted for the original spelling.
+    #[test]
+    fn an_exp_log_rewrite_keeps_the_caller_standing() {
+        let pool = p();
+        let k = pool.symbol("k", Domain::Real);
+        let m = pool.symbol("m", Domain::Real);
+        let two = pool.integer(2_i32);
+        let k2 = pool.func("exp", vec![pool.mul(vec![two, pool.func("log", vec![k])])]);
+        let f = pool.pow(pool.add(vec![k2, pool.pow(m, two)]), pool.integer(-1_i32));
+        let r = integrate(f, k, &pool).expect("1/(exp(2·log k) + m²) integrates");
+        assert!(verify_antiderivative_status_parametric(r.value, f, k, &pool).is_some());
     }
 
     /// The route order is semantic (verification strength, ownership, cost of
