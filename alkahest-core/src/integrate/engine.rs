@@ -6508,15 +6508,17 @@ fn substitution_pole_points(
 /// finite value, so it must not be used as an endpoint in the FTC subtraction.
 /// Merge, in every product, the powers of one base with rational exponents
 /// (`sqrt(b)` read as `b^{1/2}`): `b^p·b^q → b^{p+q}`.  Exact on the principal
-/// branch wherever `b ≠ 0`, since both sides are `exp((p+q)·Log b)`; a literal
-/// `0` base is left alone.
+/// branch wherever `b ≠ 0`, since both sides are `exp((p+q)·Log b)`.  Only
+/// non-numeric bases that occur more than once in one product are touched;
+/// every other factor keeps its spelling.
 fn merge_like_powers(e: ExprId, pool: &ExprPool) -> ExprId {
     match pool.get(e) {
-        ExprData::Mul(args) => {
-            let args: Vec<ExprId> = args.iter().map(|&a| merge_like_powers(a, pool)).collect();
-            let mut powers: Vec<(ExprId, rug::Rational)> = Vec::new();
+        ExprData::Mul(orig) => {
+            let args: Vec<ExprId> = orig.iter().map(|&a| merge_like_powers(a, pool)).collect();
+            // (base, summed exponent, the original factors) in first-seen order.
+            let mut groups: Vec<(ExprId, rug::Rational, Vec<ExprId>)> = Vec::new();
             let mut rest = Vec::new();
-            for a in args {
+            for &a in &args {
                 let (base, exp) = match pool.get(a) {
                     ExprData::Pow { base, exp } => match pool.get(exp) {
                         ExprData::Integer(n) => (base, rug::Rational::from(n.0.clone())),
@@ -6531,18 +6533,30 @@ fn merge_like_powers(e: ExprId, pool: &ExprPool) -> ExprId {
                     }
                     _ => (a, rug::Rational::from(1)),
                 };
-                // A literal `0` base is never nonzero: `0^{-1/2}·√0` is a pole
-                // artifact, not `1`.
-                if matches!(pool.get(base), ExprData::Integer(z) if z.0 == 0) {
+                // Numeric bases are left as written (`√2·2⁻¹ᐟ²` is a spelling
+                // choice, not a removable singularity), and a literal `0`
+                // base is never nonzero: `0^{-1/2}·√0` is a pole artifact.
+                if matches!(pool.get(base), ExprData::Integer(_) | ExprData::Rational(_)) {
                     rest.push(a);
                     continue;
                 }
-                match powers.iter_mut().find(|(b, _)| *b == base) {
-                    Some(slot) => slot.1 += exp,
-                    None => powers.push((base, exp)),
+                match groups.iter_mut().find(|(b, _, _)| *b == base) {
+                    Some(slot) => {
+                        slot.1 += exp;
+                        slot.2.push(a);
+                    }
+                    None => groups.push((base, exp, vec![a])),
                 }
             }
-            for (b, q) in powers {
+            if groups.iter().all(|(_, _, f)| f.len() == 1) {
+                // Nothing to merge here: keep the product as written.
+                return if args == orig { e } else { pool.mul(args) };
+            }
+            for (b, q, factors) in groups {
+                if factors.len() == 1 {
+                    rest.extend(factors);
+                    continue;
+                }
                 if q == 0 {
                     continue;
                 }
@@ -6555,7 +6569,14 @@ fn merge_like_powers(e: ExprId, pool: &ExprPool) -> ExprId {
             }
             pool.mul(rest)
         }
-        ExprData::Add(args) => pool.add(args.iter().map(|&a| merge_like_powers(a, pool)).collect()),
+        ExprData::Add(orig) => {
+            let args: Vec<ExprId> = orig.iter().map(|&a| merge_like_powers(a, pool)).collect();
+            if args == orig {
+                e
+            } else {
+                pool.add(args)
+            }
+        }
         _ => e,
     }
 }
