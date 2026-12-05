@@ -56,6 +56,7 @@ use crate::deriv::log::SideCondition;
 use crate::kernel::{ExprId, ExprPool};
 use crate::simplify::zero::{zero_test, ZeroStatus};
 
+use super::classify::Linearity;
 use super::error::PdeError;
 use super::jet::{decode_unknown, JetSpace};
 use super::problem::{PdeCondition, PdeProblem};
@@ -279,7 +280,7 @@ pub static TIERS: &[Tier] = &[
         description: "linear second order in two variables: ODE in one variable, factored \
                       symbol (d'Alembert), exponential shift, Laplace cascade, canonical form; \
                       d'Alembert's formula for Cauchy data",
-        applies: |c| c.order == 2 && c.indep.len() == 2 && !c.nonlinear,
+        applies: |c| c.order == 2 && c.indep.len() == 2 && c.linearity == Some(Linearity::Linear),
         solve: second_order_tier::solve,
     },
     Tier {
@@ -346,8 +347,9 @@ pub struct Ctx<'a> {
     /// The quadrature policy of the tier being run.
     pub(crate) quad: Quadrature,
     pub(crate) failures: Vec<String>,
-    /// The equation is not linear (M6 tiers).
-    pub(crate) nonlinear: bool,
+    /// The equation's linearity; `None` when classification failed (then
+    /// neither the linear nor the nonlinear tiers apply).
+    pub(crate) linearity: Option<Linearity>,
     /// The arbitrary-function prefix requested in the options.
     pub(crate) prefix: String,
 }
@@ -393,6 +395,14 @@ impl<'a> Ctx<'a> {
         for &pi in &p {
             taken.insert(symbol_name(pi, pool).unwrap_or_default());
         }
+        let mut failures = Vec::new();
+        let linearity = match crate::pde::classify_pde(problem.equations()[0], unknown, pool) {
+            Ok(info) => Some(info.linearity),
+            Err(e) => {
+                failures.push(format!("classification failed: {e}"));
+                None
+            }
+        };
         let mut ctx = Ctx {
             problem,
             unknown,
@@ -405,10 +415,8 @@ impl<'a> Ctx<'a> {
             affine: None,
             names: FreshNames::new(taken, &opts.function_prefix),
             quad: Quadrature::standard(),
-            failures: Vec::new(),
-            nonlinear: crate::pde::classify_pde(problem.equations()[0], unknown, pool)
-                .map(|i| i.linearity != crate::pde::Linearity::Linear)
-                .unwrap_or(false),
+            failures,
+            linearity,
             prefix: opts.function_prefix.clone(),
         };
         if order == 1 {
@@ -449,6 +457,11 @@ impl<'a> Ctx<'a> {
 
     pub(crate) fn fresh_internal(&mut self, pool: &ExprPool) -> ExprId {
         self.names.symbol("__pde_s", pool)
+    }
+
+    /// The equation is known to be nonlinear (the M6 tiers).
+    pub(crate) fn nonlinear(&self) -> bool {
+        self.linearity.is_some_and(|l| l != Linearity::Linear)
     }
 
     pub(crate) fn fail(&mut self, why: String) {
@@ -582,7 +595,7 @@ fn run(
     }
     if out.is_empty() {
         if applicable == 0 {
-            return Err(PdeError::PdsolveUnsupported(match &opts.hint {
+            let mut msg = match &opts.hint {
                 Some(h) => format!("the hint {h:?} does not apply to this equation"),
                 None => format!(
                     "no method applies to this order-{} equation (first-order methods, linear \
@@ -590,7 +603,13 @@ fn run(
                      variables)",
                     ctx.order
                 ),
-            }));
+            };
+            if ctx.linearity.is_none() {
+                // Its linearity is unknown, so neither the linear nor the
+                // nonlinear methods were tried.
+                msg.push_str(&format!("; {}", ctx.failures.join("; ")));
+            }
+            return Err(PdeError::PdsolveUnsupported(msg));
         }
         if let Some(e) = cauchy_err {
             return Err(e);
