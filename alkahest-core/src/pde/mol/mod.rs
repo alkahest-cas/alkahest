@@ -168,9 +168,10 @@ pub enum MolError {
     Integration(String),
     /// An argument does not match the program (wrong state length, ...).
     BadArgument(String),
-    /// The algebraic constraints are singular in the algebraic variables:
-    /// the DAE has differentiation index > 1, and the BDF integrator takes
-    /// index 1 only.
+    /// The algebraic constraints are singular in the algebraic variables at
+    /// the state reached (the block `∂g/∂z` has no LU factorisation): the
+    /// DAE has differentiation index > 1 there, or its index-1 structure
+    /// breaks down at that state.  The BDF integrator takes index 1 only.
     DaeIndex(String),
 }
 
