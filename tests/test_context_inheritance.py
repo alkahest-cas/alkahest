@@ -100,7 +100,12 @@ def test_parallel_batch_map_carries_the_context_into_workers():
             certificate_required(),
             ak.active_assumptions() is a,
             ak.active_pool() is p,
-            str(ak.simplify(ak.sqrt(x**2)).value),
+            # Needs both the assumption (x > 0) and a certificate: the
+            # `abs_of_positive` step is certified with an explicit `0 < x`
+            # binder. (`sqrt(x**2)` used to serve, but its certificate was the
+            # unchecked `Real.sqrt (x ^ 2) = x := by ring_nf; simp`, false
+            # without the hypothesis, and is now withheld.)
+            str(ak.simplify(ak.abs(x)).value),
         )
 
     with ak.context(pool=p, assumptions=a, require_certificate=True):
