@@ -74,7 +74,8 @@ relation `u·u⁻¹ = 1`, whose condition the checker decides.
 The normal form treats `g(u)` as an opaque atom, so the checker only needs a
 function's **derivative**. Any function defined as the integral of an
 elementary one therefore costs one constructor, one rule in `D` and one
-`HasDerivAt` lemma. Mathlib v4.36 defines none of the functions marked
+`HasDerivAt` lemma (and one entry in the table of the
+[`alkahest_check` tactic](./lean-tactic.md)). Mathlib v4.36 defines none of the functions marked
 "Alkahest-defined" below, so `Alkahest/Kernel/Special.lean` defines each by its textbook integral and proves
 its derivative from Mathlib's fundamental theorem of calculus. Certificates
 that mention them state their theorems about **exactly these definitions**:
@@ -150,15 +151,16 @@ To accept a kernel certificate you trust:
 
 * Lean's kernel, which type-checks the proof term and evaluates the checker
   when it reduces `decide +kernel`;
-* the Mathlib definitions the statement mentions (`HasDerivAt`, `Real.exp`,
-  `Real.log`, …);
+* the definitions the statement mentions: Mathlib's (`HasDerivAt`, `Real.exp`,
+  `Real.log`, …) and, for special functions, the ones in
+  `Alkahest.Kernel.Special` listed above;
 * the *statement* itself, which you read: the theorem says what it proves in
   ordinary notation.
 
 You do not trust Alkahest, the Rust emitter, the atom table or the cofactors in
 the witness: if any of them is wrong, the checker returns `false` and the
 certificate does not compile. The checker and its soundness theorems
-(`D_hasDerivAt`, `integral_sound`, `ode_sound`, `pde_sound`) are themselves
+(`D_hasDerivAt`, `integral_sound`, `defint_sound`, `ode_sound`, `pde_sound`) are themselves
 proved in Lean, and CI rejects any `sorry`, `admit` or `axiom` in
 `Alkahest.Kernel`.
 
@@ -364,7 +366,7 @@ integrands with interior singularities are not certified at all.
 ### Coverage and cost
 
 Each corpus was run in the default `"auto"` mode and in `"tactic"` mode, which
-is what every release before this one did for definite integrals. "Test
+is what every release before 3.16.0 did for definite integrals. "Test
 suites" means every distinct definite `integrate(f, x, a, b)` call that returns
 a result in the 19 test files that exercise definite integrals, 240 integrals in
 all. Many of them have no possible certificate: improper integrals,

@@ -55,6 +55,55 @@ example (x : ℝ) :
       2 * x * Real.cos (x ^ 2) * Real.cos x - Real.sin (x ^ 2) * Real.sin x := by
   alkahest_check
 
+/-! ## Special functions (`Alkahest.Kernel.Special`), relation-free -/
+
+example (x : ℝ) : HasDerivAt (fun y => Alkahest.Kernel.erf y)
+    (2 / Real.sqrt Real.pi * Real.exp (-x ^ 2)) x := by
+  alkahest_check
+
+example (x : ℝ) : deriv (fun y => Alkahest.Kernel.erfc y) x =
+    -(2 / Real.sqrt Real.pi * Real.exp (-x ^ 2)) := by
+  alkahest_check
+
+example (x : ℝ) : HasDerivAt (fun y => Alkahest.Kernel.erfi y)
+    (2 / Real.sqrt Real.pi * Real.exp (x ^ 2)) x := by
+  alkahest_check
+
+example (x : ℝ) (hx : x ≠ 0) : HasDerivAt (fun y => Alkahest.Kernel.Si y) (Real.sin x / x) x := by
+  alkahest_check
+
+example (x : ℝ) (hx : 0 < x) : HasDerivAt (fun y => Alkahest.Kernel.Ci y) (Real.cos x / x) x := by
+  alkahest_check
+
+example (x : ℝ) (hx : x ≠ 0) :
+    HasDerivAt (fun y => Alkahest.Kernel.Shi y) (Real.sinh x / x) x := by
+  alkahest_check
+
+example (x : ℝ) (hx : 0 < x) :
+    HasDerivAt (fun y => Alkahest.Kernel.Chi y) (Real.cosh x / x) x := by
+  alkahest_check
+
+example (x : ℝ) : HasDerivAt (fun y => Alkahest.Kernel.fresnelS y)
+    (Real.sin (Real.pi * x ^ 2 / 2)) x := by
+  alkahest_check
+
+example (x : ℝ) : HasDerivAt (fun y => Alkahest.Kernel.fresnelC y)
+    (Real.cos (Real.pi * x ^ 2 / 2)) x := by
+  alkahest_check
+
+-- a composition: `Ei (eʸ)` is differentiable everywhere, since `0 < eʸ`
+example (x : ℝ) : HasDerivAt (fun y => Alkahest.Kernel.Ei (Real.exp y))
+    (Real.exp (Real.exp x) / Real.exp x * Real.exp x) x := by
+  alkahest_check
+
+example (x : ℝ) (h0 : 0 < x) (h1 : x - 1 ≠ 0) :
+    HasDerivAt (fun y => Alkahest.Kernel.li y) (Real.log x)⁻¹ x := by
+  alkahest_check
+
+example (x : ℝ) (h0 : x ≠ 0) (h1 : x < 1) :
+    HasDerivAt (fun y => Alkahest.Kernel.dilog y) (-(Real.log (1 - x) / x)) x := by
+  alkahest_check
+
 /-! ## Identities, relation-free -/
 
 example (a b : ℝ) : (a + b) ^ 2 = a ^ 2 + 2 * a * b + b ^ 2 := by
@@ -146,6 +195,26 @@ example (x : ℝ) : True := by
 -- a missing domain hypothesis (log needs `x ≠ 0`)
 example (x : ℝ) : True := by
   fail_if_success have : HasDerivAt (fun y => Real.log y) x⁻¹ x := by alkahest_check
+  trivial
+
+-- `Ci` needs `0 < x`: `x ≠ 0` is not enough
+example (x : ℝ) (hx : x ≠ 0) : True := by
+  fail_if_success
+    have : HasDerivAt (fun y => Alkahest.Kernel.Ci y) (Real.cos x / x) x := by alkahest_check
+  trivial
+
+-- Fresnel `S` is the normalised one
+example (x : ℝ) : True := by
+  fail_if_success
+    have : HasDerivAt (fun y => Alkahest.Kernel.fresnelS y) (Real.sin (x ^ 2)) x := by
+      alkahest_check
+  trivial
+
+-- roots `x ^ (1/q)` are not reified, so a derivative of one is refused
+example (x : ℝ) (hx : 0 < x) : True := by
+  fail_if_success
+    have : HasDerivAt (fun y : ℝ => y ^ ((1 : ℝ) / ((3 : ℕ) : ℝ)))
+        (3 * (x ^ ((1 : ℝ) / ((3 : ℕ) : ℝ))) ^ 2)⁻¹ x := by alkahest_check
   trivial
 
 -- a false identity
