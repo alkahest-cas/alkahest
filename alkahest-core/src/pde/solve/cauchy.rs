@@ -236,15 +236,16 @@ pub(crate) fn impose(
                 .iter()
                 .map(|&xi| on_data(ctx, xi, &data, pool))
                 .collect();
-            let jac: Vec<Vec<ExprId>> = sig
+            // ∂σᵢ/∂(data parameters); a refused derivative is a refusal.
+            let jac: Option<Vec<Vec<ExprId>>> = sig
                 .iter()
-                .map(|&s| {
-                    data.params
-                        .iter()
-                        .map(|&p| d(s, p, pool).unwrap_or(s))
-                        .collect()
-                })
+                .map(|&s| data.params.iter().map(|&p| d(s, p, pool)).collect())
                 .collect();
+            let Some(jac) = jac else {
+                return Err(PdeError::CauchyUnsupported(
+                    "could not differentiate the integrals along the data manifold".into(),
+                ));
+            };
             let j = det(&jac, pool);
             if is_zero(pol, j, pool) {
                 return Err(PdeError::CharacteristicData(format!(
@@ -311,16 +312,18 @@ pub(crate) fn impose(
             let mut side = cand.side_conditions.clone();
             // Non-characteristic: det[ ∂a/∂s ; characteristic direction ].
             if let Some(aff) = &affine {
-                let mut rows: Vec<Vec<ExprId>> = data
+                // ∂(data curve)/∂(parameters); a refused derivative is a
+                // refusal.
+                let rows: Option<Vec<Vec<ExprId>>> = data
                     .params
                     .iter()
-                    .map(|&p| {
-                        data.args
-                            .iter()
-                            .map(|&a| d(a, p, pool).unwrap_or(a))
-                            .collect()
-                    })
+                    .map(|&p| data.args.iter().map(|&a| d(a, p, pool)).collect())
                     .collect();
+                let Some(mut rows) = rows else {
+                    return Err(PdeError::CauchyUnsupported(
+                        "could not differentiate the data curve".into(),
+                    ));
+                };
                 rows.push(
                     aff.a
                         .iter()
