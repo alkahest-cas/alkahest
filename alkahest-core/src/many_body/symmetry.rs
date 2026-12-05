@@ -564,10 +564,10 @@ impl<'a> Relator<'a> {
             return None;
         }
         let minus = pool.add(vec![a, pool.mul(vec![pool.integer(-1), b])]);
-        if zero_status(pool, minus) == ZeroStatus::Zero {
+        if zero_status(pool, minus) == ZeroStatus::ProvedZero {
             return Some((1, "zero-test"));
         }
-        if zero_status(pool, pool.add(vec![a, b])) == ZeroStatus::Zero {
+        if zero_status(pool, pool.add(vec![a, b])) == ZeroStatus::ProvedZero {
             return Some((-1, "zero-test"));
         }
         None
@@ -637,7 +637,7 @@ fn check_swap(
             // The other claim holds too iff ψ ≡ 0.
             let other = try_refute(-(s as i32));
             let both = other.status == ClaimStatus::Undecided
-                && zero_status(pool, psi) == ZeroStatus::Zero;
+                && zero_status(pool, psi) == ZeroStatus::ProvedZero;
             let (sym, anti, sign) = match (s, both) {
                 (_, true) => (proved(None), proved(None), SwapSign::Zero),
                 (1, false) => (proved(None), other, SwapSign::Plus),

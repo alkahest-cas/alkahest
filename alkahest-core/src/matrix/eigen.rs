@@ -1289,12 +1289,12 @@ fn kernel_2x2_column_basis(
     if singular == KnownSingular::No {
         match zero_test::zero_status(pool, det) {
             // Generically invertible: the same verdict `rank` pivots on.
-            zero_test::ZeroStatus::NonZero => return Some(Vec::new()),
+            zero_test::ZeroStatus::ProvedNonzero => return Some(Vec::new()),
             // Provably singular: the perpendicular below really is the kernel.
-            zero_test::ZeroStatus::Zero => {}
+            zero_test::ZeroStatus::ProvedZero => {}
             // Undecided. Hand it to the general Gaussian path, which refuses
             // with `E-LINALG-010` rather than picking one of the two answers.
-            zero_test::ZeroStatus::Unknown => return None,
+            zero_test::ZeroStatus::Unknown | zero_test::ZeroStatus::ProbablyZero => return None,
         }
     }
     let neg_one = pool.integer(-1_i32);
@@ -1332,10 +1332,10 @@ fn row_is_nonvanishing(pool: &ExprPool, x: ExprId, y: ExprId) -> Option<bool> {
         zero_test::zero_status(pool, x),
         zero_test::zero_status(pool, y),
     ];
-    if statuses.contains(&ZeroStatus::NonZero) {
+    if statuses.contains(&ZeroStatus::ProvedNonzero) {
         return Some(true);
     }
-    if statuses.iter().all(|s| *s == ZeroStatus::Zero) {
+    if statuses.iter().all(|s| *s == ZeroStatus::ProvedZero) {
         return Some(false);
     }
     None
@@ -1829,14 +1829,16 @@ fn gauss_nullspace_expr(m: &Matrix, pool: &ExprPool) -> Result<Vec<Vec<ExprId>>,
         for rr in r_at..rows {
             let e = simplify(a[rr][c], pool).value;
             match zero_test::zero_status(pool, e) {
-                zero_test::ZeroStatus::NonZero => {
+                zero_test::ZeroStatus::ProvedNonzero => {
                     prow = Some((rr, e));
                     break;
                 }
-                zero_test::ZeroStatus::Zero => a[rr][c] = pool.integer(0_i32),
+                zero_test::ZeroStatus::ProvedZero => a[rr][c] = pool.integer(0_i32),
                 // Keep the *first* undecided entry: it is the one a caller has
                 // to make decidable, and it is deterministic.
-                zero_test::ZeroStatus::Unknown => undecided = undecided.or(Some(e)),
+                zero_test::ZeroStatus::Unknown | zero_test::ZeroStatus::ProbablyZero => {
+                    undecided = undecided.or(Some(e))
+                }
             }
         }
         if let (None, Some(e)) = (prow, undecided) {

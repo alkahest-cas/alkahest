@@ -319,10 +319,10 @@ impl Quaternion {
     fn nonzero_norm_squared(&self, pool: &ExprPool) -> Result<ExprId, QuaternionError> {
         let n2 = self.norm_squared(pool);
         match zero_status(pool, n2) {
-            ZeroStatus::NonZero => Ok(n2),
+            ZeroStatus::ProvedNonzero => Ok(n2),
             status => Err(QuaternionError::ZeroNorm {
                 norm_squared: pool.display(n2).to_string(),
-                proven_zero: status == ZeroStatus::Zero,
+                proven_zero: status == ZeroStatus::ProvedZero,
             }),
         }
     }
@@ -442,7 +442,7 @@ impl Quaternion {
     ) -> Result<Self, QuaternionError> {
         let n2 = crate::vector::norm_squared(axis, pool);
         let unit = match zero_status(pool, n2) {
-            ZeroStatus::NonZero => {
+            ZeroStatus::ProvedNonzero => {
                 let one = pool.integer(1_i32);
                 if n2 == one {
                     *axis
@@ -455,7 +455,7 @@ impl Quaternion {
             status => {
                 return Err(QuaternionError::ZeroNorm {
                     norm_squared: pool.display(n2).to_string(),
-                    proven_zero: status == ZeroStatus::Zero,
+                    proven_zero: status == ZeroStatus::ProvedZero,
                 })
             }
         };
@@ -491,7 +491,7 @@ impl Quaternion {
     pub fn to_axis_angle(&self, pool: &ExprPool) -> Result<([ExprId; 3], ExprId), QuaternionError> {
         let v = self.vector_part();
         let n2 = crate::vector::norm_squared(&v, pool);
-        if zero_status(pool, n2) != ZeroStatus::NonZero {
+        if zero_status(pool, n2) != ZeroStatus::ProvedNonzero {
             return Err(QuaternionError::UndefinedAxis {
                 quaternion: format!(
                     "{} + {}i + {}j + {}k",
