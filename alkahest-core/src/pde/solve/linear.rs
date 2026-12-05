@@ -103,7 +103,7 @@ pub(crate) fn solve_linear(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
     }
     let c = simp(div(aff.c, aff.a[k0], pool), pool);
     let field = VectorField::new(ctx.indep.clone(), a.clone(), pool);
-    let mut search = IntegralSearch::new(&field, ctx.taken.clone(), pol);
+    let mut search = IntegralSearch::new(&field, ctx.names.taken().clone(), pol);
     search.run(n - 1, pool);
     let integrals = search.found.clone();
     let mut steps = vec![format!(
@@ -130,7 +130,7 @@ pub(crate) fn solve_linear(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
     // inversion of the integrals is needed (they may be unevaluated
     // integrals that cannot be inverted).
     if is_zero(pol, c, pool) {
-        let fname = ctx.arb.fresh_name();
+        let fname = ctx.names.function_name();
         let fapp = pool.func(fname.clone(), integrals.clone());
         let mut st = steps.clone();
         st.push("homogeneous: u is constant along characteristics".into());
@@ -177,7 +177,7 @@ pub(crate) fn solve_linear(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
         }
         let back: HashMap<ExprId, ExprId> =
             ks.iter().copied().zip(integrals.iter().copied()).collect();
-        let fname = ctx.arb.fresh_name();
+        let fname = ctx.names.function_name();
         let fapp = pool.func(fname.clone(), integrals.clone());
         // Quadrature when the reduced ODE does not involve u.
         let linear_in_u = d(rhs, ctx.w, pool).filter(|&al| !contains(al, ctx.w, pool));
@@ -312,7 +312,7 @@ pub(crate) fn solve_quasilinear(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate
         .collect();
     comps.push(simp(div(aff.c, aff.a[k0], pool), pool));
     let field = VectorField::new(vars, comps, pool);
-    let mut search = IntegralSearch::new(&field, ctx.taken.clone(), pol);
+    let mut search = IntegralSearch::new(&field, ctx.names.taken().clone(), pol);
     search.run(n, pool);
     let integrals = search.found.clone();
     let mut steps = vec!["Lagrange's method: first integrals of dxᵢ/aᵢ = du/c".to_string()];
@@ -334,7 +334,7 @@ pub(crate) fn solve_quasilinear(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate
         affine: Some(aff.clone()),
     };
     if with_u.len() == 1 {
-        let fname = ctx.arb.fresh_name();
+        let fname = ctx.names.function_name();
         let fapp = pool.func(fname.clone(), free.clone());
         let rel = sub(with_u[0], fapp, pool);
         // Explicit when u isolates.
@@ -371,7 +371,7 @@ pub(crate) fn solve_quasilinear(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate
             general: Some(general),
         });
     } else {
-        let fapp = ctx.arb.fresh(integrals.clone(), pool);
+        let fapp = ctx.names.function(integrals.clone(), pool);
         let mut st = steps.clone();
         st.push(format!(
             "implicit general solution {} = 0",
