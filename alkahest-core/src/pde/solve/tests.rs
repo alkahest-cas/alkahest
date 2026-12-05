@@ -275,3 +275,26 @@ fn every_tier_answers_with_f1() {
         );
     }
 }
+
+#[test]
+fn unclassifiable_equation_is_not_treated_as_linear() {
+    // `re` has no derivative rule, so classify_pde fails.  The equation is
+    // of unknown linearity: no tier applies (it used to count as linear and
+    // went to the linear second-order tier).
+    let f = fx();
+    let p = &f.pool;
+    let dxx = crate::diff::diff_impl::diff(dd(&f, f.x), f.x, p)
+        .unwrap()
+        .value;
+    let dyy = crate::diff::diff_impl::diff(dd(&f, f.y), f.y, p)
+        .unwrap()
+        .value;
+    let eq = p.add(vec![
+        dxx,
+        p.mul(vec![p.integer(-1), dyy]),
+        p.func("re", vec![dd(&f, f.x)]),
+    ]);
+    let e = solve(&f, eq).unwrap_err();
+    assert_eq!(e.code(), "E-PDE-050", "{e}");
+    assert!(e.to_string().contains("classification failed"), "{e}");
+}
