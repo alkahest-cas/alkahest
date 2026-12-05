@@ -54,6 +54,7 @@
 //!     `WeakNormalizer`, `RdeNormalDenominator`).
 //!   - SymPy `sympy/integrals/rde.py` (`bound_degree`, `spde`, `no_cancel_*`).
 
+use crate::integrate::linear_q;
 use rug::Rational;
 
 use super::number_field::{KElem, KPoly, NumberField};
@@ -245,72 +246,6 @@ fn polys_equal(a: &QPoly, b: &QPoly) -> bool {
 // ---------------------------------------------------------------------------
 // Exact linear system solver over ℚ
 // ---------------------------------------------------------------------------
-
-/// Solve `mat · x = rhs` over ℚ by Gauss–Jordan elimination.
-///
-/// Returns a particular solution (free variables set to 0), or `None` if the
-/// system is inconsistent.  `mat` is `rows × cols`.
-fn solve_linear_system(
-    mut mat: Vec<Vec<Rational>>,
-    mut rhs: Vec<Rational>,
-    cols: usize,
-) -> Option<Vec<Rational>> {
-    let rows = mat.len();
-    let mut pivot_row_of_col: Vec<Option<usize>> = vec![None; cols];
-    let mut row = 0usize;
-
-    for col in 0..cols {
-        if row >= rows {
-            break;
-        }
-        // Find a pivot in this column at or below `row`.
-        let Some(sel) = (row..rows).find(|&r| mat[r][col] != 0) else {
-            continue;
-        };
-        mat.swap(row, sel);
-        rhs.swap(row, sel);
-
-        // Normalise the pivot row.
-        let piv = mat[row][col].clone();
-        for cell in mat[row][col..cols].iter_mut() {
-            *cell /= piv.clone();
-        }
-        rhs[row] /= piv.clone();
-
-        // Eliminate the column from every other row.
-        let pivot_row = mat[row].clone();
-        let pivot_rhs = rhs[row].clone();
-        for r in 0..rows {
-            if r != row && mat[r][col] != 0 {
-                let factor = mat[r][col].clone();
-                for (cell, pv) in mat[r][col..cols]
-                    .iter_mut()
-                    .zip(pivot_row[col..cols].iter())
-                {
-                    *cell -= factor.clone() * pv.clone();
-                }
-                rhs[r] -= factor.clone() * pivot_rhs.clone();
-            }
-        }
-        pivot_row_of_col[col] = Some(row);
-        row += 1;
-    }
-
-    // Consistency: an all-zero row in `mat` with nonzero `rhs` has no solution.
-    for r in 0..rows {
-        if mat[r].iter().all(|v| *v == 0) && rhs[r] != 0 {
-            return None;
-        }
-    }
-
-    let mut x = vec![Rational::from(0); cols];
-    for (col, pr) in pivot_row_of_col.iter().enumerate() {
-        if let Some(pr) = pr {
-            x[col] = rhs[*pr].clone();
-        }
-    }
-    Some(x)
-}
 
 // ---------------------------------------------------------------------------
 // Rational RDE solver
@@ -605,10 +540,10 @@ pub fn solve_rational_rde_checked(f: &QPoly, c_num: &QPoly, c_den: &QPoly) -> Rd
     }
     let rhs: Vec<Rational> = (0..n_rows).map(|d| coeff(&target, d as i64)).collect();
 
-    // `solve_linear_system` returns `None` **only** for an inconsistent system
-    // (free variables are set to zero, so rank deficiency is not a refusal).
-    // With both bounds proved complete, that is a non-existence proof.
-    let Some(solution) = solve_linear_system(mat, rhs, cols) else {
+    // `None` **only** for an inconsistent system (free variables are set to
+    // zero, so rank deficiency is not a refusal).  With both bounds proved
+    // complete, that is a non-existence proof.
+    let Some(solution) = linear_q::solve(mat, rhs, cols, linear_q::never).solution() else {
         return RdeOutcome::NoRationalSolution;
     };
     let n_poly = trim(solution);
@@ -1007,7 +942,7 @@ pub fn solve_rational_rde_generalized_checked(
 
     // Inconsistent system ⇒ no `N` of the bounded shape ⇒ (both bounds being
     // complete) no rational solution at all.
-    let Some(solution) = solve_linear_system(mat, rhs, cols) else {
+    let Some(solution) = linear_q::solve(mat, rhs, cols, linear_q::never).solution() else {
         return RdeOutcome::NoRationalSolution;
     };
     let n_poly = trim(solution);

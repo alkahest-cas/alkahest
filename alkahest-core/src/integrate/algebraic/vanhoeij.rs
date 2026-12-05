@@ -34,6 +34,7 @@
 //! such as the nodal cubic `y² = x³ + x²` (`{1, y/x}`), and curves singular only
 //! at an irrational place such as `y² = (x²−2)²·(x+3)` (`{1, y/(x²−2)}`).
 
+use crate::integrate::linear_q;
 use rug::{Integer, Rational};
 use std::collections::BTreeMap;
 
@@ -177,7 +178,7 @@ fn try_enlarge(
             rhs.push(r);
         }
     }
-    let a = gauss_solve(matrix, rhs, d)?;
+    let a = linear_q::solve(matrix, rhs, d, linear_q::never).solution()?;
 
     // candidate = (Σ aᵢ bᵢ + bd) · 1/(x−α).
     let mut num = bd.clone();
@@ -327,7 +328,7 @@ fn try_enlarge_algebraic(
             }
         }
     }
-    let a = gauss_solve(matrix, rhs, ncols)?;
+    let a = linear_q::solve(matrix, rhs, ncols, linear_q::never).solution()?;
 
     // candidate = (Σ aᵢ(x) bᵢ + bd) · 1/q(x), with aᵢ = Σ_{l<m} a[i·m+l] xˡ.
     let mut num = bd.clone();
@@ -720,58 +721,6 @@ fn rat_pow(c: &Rational, e: u32) -> Rational {
         acc *= c;
     }
     acc
-}
-
-/// Solve `M·a = rhs` over `ℚ` for `ncols` unknowns; particular solution (free
-/// vars 0) or `None` if inconsistent.
-fn gauss_solve(
-    mut m: Vec<Vec<Rational>>,
-    mut b: Vec<Rational>,
-    ncols: usize,
-) -> Option<Vec<Rational>> {
-    let nrows = m.len();
-    let mut pivot_of_col = vec![None; ncols];
-    let mut row = 0usize;
-    for col in 0..ncols {
-        if row >= nrows {
-            break;
-        }
-        let Some(sel) = (row..nrows).find(|&r| m[r][col] != 0) else {
-            continue;
-        };
-        m.swap(row, sel);
-        b.swap(row, sel);
-        let piv = m[row][col].clone();
-        for v in m[row].iter_mut() {
-            *v /= &piv;
-        }
-        b[row] /= &piv;
-        let pr = m[row].clone();
-        let pb = b[row].clone();
-        for r in 0..nrows {
-            if r != row && m[r][col] != 0 {
-                let f = m[r][col].clone();
-                for (dst, pv) in m[r].iter_mut().zip(pr.iter()) {
-                    *dst -= f.clone() * pv;
-                }
-                b[r] -= f * &pb;
-            }
-        }
-        pivot_of_col[col] = Some(row);
-        row += 1;
-    }
-    for r in 0..nrows {
-        if m[r].iter().all(|v| *v == 0) && b[r] != 0 {
-            return None; // inconsistent
-        }
-    }
-    let mut x = vec![Rational::from(0); ncols];
-    for (col, pr) in pivot_of_col.iter().enumerate() {
-        if let Some(r) = pr {
-            x[col] = b[*r].clone();
-        }
-    }
-    Some(x)
 }
 
 #[cfg(test)]
