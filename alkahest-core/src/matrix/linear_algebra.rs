@@ -1879,14 +1879,26 @@ pub(crate) fn matrix_exponential_with(
     // gate as the Putzer route.
     if let Ok((p, d)) = eigen::diagonalize_inner(m, pool, false, report) {
         let exp_d = diagonal_matrix_exp(&d, pool)?;
-        let inv_p = matrix_inverse_with(&p, pool, report)
+        // `P⁻¹` is this answer's business, not a separate inverse call's: its
+        // own report keeps a refusal behind a failed inverse out of this
+        // call's channels, and its `det P ≠ 0` becomes a hypothesis of the
+        // exponential — on `det P = 0` the formula `P·e^D·P⁻¹` has no value.
+        let mut inverse = MatrixReport::default();
+        let inv_p = matrix_inverse_with(&p, pool, &mut inverse)
             .map_err(|_| LinearAlgebraError::SingularTransform)?;
+        let det_p: Vec<ExprId> = inverse
+            .take_inverse_conditions()
+            .into_iter()
+            .filter(|&det| !zero_test::settled_nonzero(det, pool))
+            .collect();
         let candidate = p
             .mul(&exp_d, pool)
             .map_err(|_| LinearAlgebraError::KernelFailed)?
             .mul(&inv_p, pool)
             .map_err(|_| LinearAlgebraError::KernelFailed)?;
-        return gated(m, real_form_entries(candidate, pool), pool, report);
+        let out = gated(m, real_form_entries(candidate, pool), pool, report)?;
+        report.set_exp_conditions(det_p);
+        return Ok(out);
     }
 
     let lambdas = match spectrum_with_multiplicity(m, pool, report) {
@@ -3219,6 +3231,48 @@ mod tests {
             &[&[0, 0, 1], &[0, 0, 0], &[0, 0, 0]],
             &[&[1.0, 0.0, 1.0], &[0.0, 1.0, 0.0], &[0.0, 0.0, 1.0]],
         );
+    }
+
+    /// `exp([[1,a],[0,2]])` is computed as `P·e^D·P⁻¹` with `det P` a multiple
+    /// of `a`. The hypothesis `det P ≠ 0` used to be recorded in the *inverse*
+    /// channel only, so the exponential reported no conditions at all.
+    #[test]
+    fn diagonalisable_exp_states_the_eigenvector_determinant() {
+        let p = pool();
+        let a = p.symbol("a", Domain::Real);
+        let m = Matrix::new(vec![
+            vec![p.integer(1_i32), a],
+            vec![p.integer(0_i32), p.integer(2_i32)],
+        ])
+        .unwrap();
+        let _ = crate::matrix::take_matrix_inverse_side_conditions();
+        matrix_exponential(&m, &p).expect("exp of a diagonalisable matrix");
+        let conds = crate::matrix::take_matrix_exp_side_conditions();
+        assert!(
+            conds
+                .iter()
+                .any(|c| matches!(c, crate::deriv::SideCondition::NonZero(e)
+                if crate::poly::collect_free_vars(*e, &p).contains(&a))),
+            "det P ≠ 0 was not reported: {conds:?}"
+        );
+        assert!(
+            crate::matrix::take_matrix_inverse_side_conditions().is_empty(),
+            "the exponential's inverse leaked into the inverse channel"
+        );
+    }
+
+    /// A constant `det P` (here `√33`-valued) is a proven non-zero number, not
+    /// a hypothesis: nothing is reported for a rational matrix.
+    #[test]
+    fn diagonalisable_exp_of_a_rational_matrix_states_nothing() {
+        let p = pool();
+        let m = Matrix::new(vec![
+            vec![p.integer(1_i32), p.integer(2_i32)],
+            vec![p.integer(3_i32), p.integer(4_i32)],
+        ])
+        .unwrap();
+        matrix_exponential(&m, &p).expect("exp");
+        assert!(crate::matrix::take_matrix_exp_side_conditions().is_empty());
     }
 
     #[test]

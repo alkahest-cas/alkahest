@@ -255,6 +255,11 @@ pub(crate) fn record_refusal(
 /// confluence by construction), so this is the only honest signal available on
 /// that path.
 ///
+/// The diagonalisable route (`P·e^D·P⁻¹`) reports here too: the determinant of
+/// the eigenvector matrix `P` when it is not a settled non-zero number —
+/// `exp([[1,a],[0,2]])` is built from a `P` with `det P` a multiple of `a`, and
+/// rests on `a ≠ 0`.
+///
 /// # Why out of band
 ///
 /// [`matrix_exponential`](crate::matrix::matrix_exponential) returns a bare
