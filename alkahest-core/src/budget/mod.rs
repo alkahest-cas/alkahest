@@ -150,6 +150,8 @@ impl Budget {
 }
 
 struct Frame {
+    /// Identifies the frame to the [`BudgetGuard`] that pushed it.
+    id: u64,
     start: Instant,
     wall: Option<Duration>,
     max_steps: Option<u64>,
@@ -178,15 +180,36 @@ thread_local! {
 /// Not [`Send`]: the stack it pops from is thread-local, so a guard created
 /// on one thread must not be dropped from another.
 pub struct BudgetGuard {
+    /// The frame this guard pushed, which is the one it pops.
+    id: u64,
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl Drop for BudgetGuard {
     fn drop(&mut self) {
         STACK.with(|s| {
-            s.borrow_mut().pop();
+            let mut stack = s.borrow_mut();
+            // Guards are normally dropped innermost-first, so this is the top
+            // frame. A guard moved into a struct or dropped out of order still
+            // removes *its own* frame: popping the top would end some other
+            // block's budget early and leave this one in force after its scope.
+            if let Some(i) = stack.iter().rposition(|f| f.id == self.id) {
+                stack.remove(i);
+            }
         });
     }
+}
+
+/// Source of [`Frame::id`]s; per thread, like the stack.
+fn next_frame_id() -> u64 {
+    thread_local! {
+        static NEXT: Cell<u64> = const { Cell::new(0) };
+    }
+    NEXT.with(|n| {
+        let id = n.get();
+        n.set(id + 1);
+        id
+    })
 }
 
 /// Push `budget` onto the current thread's active-budget stack.
@@ -217,7 +240,9 @@ pub fn enter_with_memory(budget: Budget, max_bytes: Option<u64>) -> BudgetGuard 
     if max_bytes.is_some() {
         memory::install();
     }
+    let id = next_frame_id();
     let frame = Frame {
+        id,
         start: Instant::now(),
         wall: budget.wall,
         max_steps: budget.max_steps,
@@ -228,6 +253,7 @@ pub fn enter_with_memory(budget: Budget, max_bytes: Option<u64>) -> BudgetGuard 
     };
     STACK.with(|s| s.borrow_mut().push(frame));
     BudgetGuard {
+        id,
         _not_send: std::marker::PhantomData,
     }
 }
@@ -1075,6 +1101,20 @@ impl AlkahestError for BudgetTrip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A guard pops the frame it pushed. Popping the top instead ended the
+    /// inner block's budget when the *outer* guard was dropped first, and left
+    /// the outer budget in force after its own scope had ended.
+    #[test]
+    fn a_guard_dropped_out_of_order_removes_its_own_frame() {
+        let outer = enter(Budget::new().with_seed(1));
+        let inner = enter(Budget::new().with_seed(2));
+        drop(outer);
+        assert_eq!(seed(), Some(2), "the inner block lost its budget");
+        drop(inner);
+        assert!(!is_active(), "a frame outlived its guard");
+    }
+
     use std::sync::{Mutex, MutexGuard};
 
     /// The growth term tightens the guard only for growth observed across one
