@@ -329,6 +329,35 @@ def test_population_controllers_keep_their_own_baseline():
     assert b.ewma == pytest.approx(1 / 101)
 
 
+def test_stall_counter_restarts_when_a_curriculum_stage_opens():
+    # One skeleton in the whole restricted space: it is found at once and
+    # nothing new appears afterwards.  With curriculum=3 the second stage
+    # opens at epoch 3, and the stall window (4 epochs) is counted from
+    # there: the search stops after epoch 6.  The counter used to carry over
+    # from the first stage and stopped the search two epochs into the second.
+    d = 3
+    rng = _rng(5)
+    tpl = fex.Template("depth2_sub", dim=d)
+    res = fex.search(
+        tpl,
+        _poisson(d),
+        fex.sample_box(150, d, rng=rng),
+        fex.sample_box_boundary(60, d, rng=rng),
+        epochs=40,
+        batch=6,
+        pool_size=2,
+        finetune_iters=20,
+        finetune_restarts=2,
+        score_iters=6,
+        curriculum=3,
+        stall_epochs=4,
+        slot_ops={"leaf": ["sq"], "unary": ["id"], "binary": ["+"]},
+        rng=rng,
+    )
+    assert res.unique_skeletons == 1
+    assert res.epochs == 3 + 4
+
+
 @pytest.mark.parametrize(
     "opts",
     [

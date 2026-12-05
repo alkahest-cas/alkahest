@@ -1581,9 +1581,18 @@ def search(
         push_pq(score(es0), es0)
 
     step = 0
+    stage_index = -1
     stall, n_seen = 0, len(cache)
     for step in range(epochs):
-        stage = stages[min(step // curriculum, len(stages) - 1)] if curriculum else None
+        stage = None
+        if curriculum:
+            si = min(step // curriculum, len(stages) - 1)
+            stage = stages[si]
+            if si != stage_index:
+                # A curriculum stage opens new skeletons: count a stall from
+                # here, not from the stage before.
+                stage_index = si
+                stall, n_seen = 0, len(cache)
         masks = _combine(hard, stage)
         samples = [(mem, *mem.sample(rng, step, batch, masks, opts)) for mem in members]
         all_es = np.concatenate([x[2] for x in samples])
