@@ -15,7 +15,8 @@ use crate::kernel::{Domain, ExprId, ExprPool};
 
 use super::error::PdeError;
 use super::jet::JetSpace;
-use super::solve::util::{contains, d, is_number, is_zero, isolate, simp};
+use super::solve::util::standard::{is_zero, isolate};
+use super::solve::util::{contains, d, is_number, simp};
 use super::symmetry::{Jets, Reducer};
 
 fn minus(a: ExprId, b: ExprId, pool: &ExprPool) -> ExprId {

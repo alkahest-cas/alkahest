@@ -32,7 +32,8 @@ use crate::kernel::{Domain, ExprData, ExprId, ExprPool};
 use crate::poly::multipoly::MultiPoly;
 
 use super::jet::push_children;
-use super::solve::util::{contains, d, is_number, is_zero, isolate, simp};
+use super::solve::util::standard::{is_zero, isolate};
+use super::solve::util::{contains, d, is_number, simp};
 
 /// A multi-index over [`DetSys::vars`].
 pub(crate) type Alpha = Vec<u32>;
@@ -1044,7 +1045,7 @@ impl DetSys {
                 b[j] -= 1;
                 Self::lin_add(&mut out, (a.0, b), c, pool);
             } else {
-                let i = super::solve::util::integrate(c, z, pool)?;
+                let i = super::solve::util::standard::integrate(c, z, pool)?;
                 let back = d(i, z, pool)?;
                 if !is_zero(
                     pool.add(vec![back, pool.mul(vec![pool.integer(-1), c])]),

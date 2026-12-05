@@ -26,11 +26,16 @@ use crate::kernel::{ExprData, ExprId, ExprPool};
 use super::util::*;
 
 /// `(q₀, q₁, q₂)` of a quadratic in `y`; `None` otherwise or when `q₂ = 0`.
-fn quadratic(ratio: ExprId, y: ExprId, pool: &ExprPool) -> Option<(ExprId, ExprId, ExprId)> {
+fn quadratic(
+    pol: &Quadrature,
+    ratio: ExprId,
+    y: ExprId,
+    pool: &ExprPool,
+) -> Option<(ExprId, ExprId, ExprId)> {
     let r = crate::simplify::engine::simplify_expanded(ratio, pool).value;
     let d1 = d(r, y, pool)?;
     let d2 = d(d1, y, pool)?;
-    if contains(d2, y, pool) || is_zero(d2, pool) {
+    if contains(d2, y, pool) || is_zero(pol, d2, pool) {
         return None;
     }
     let q2 = simp(pool.mul(vec![pool.rational(1, 2), d2]), pool);
@@ -189,12 +194,16 @@ fn coefficient_equations(
 /// Solve the equations for the unknowns (sequential isolation); every
 /// solution is returned as a substitution map.
 fn solve_equations(
+    pol: &Quadrature,
     eqs: Vec<ExprId>,
     unknowns: &[ExprId],
     pool: &ExprPool,
     depth: usize,
 ) -> Vec<std::collections::HashMap<ExprId, ExprId>> {
-    let eqs: Vec<ExprId> = eqs.into_iter().filter(|&e| !is_zero(e, pool)).collect();
+    let eqs: Vec<ExprId> = eqs
+        .into_iter()
+        .filter(|&e| !is_zero(pol, e, pool))
+        .collect();
     let pending: Vec<ExprId> = unknowns
         .iter()
         .copied()
@@ -220,7 +229,7 @@ fn solve_equations(
         }
         let u = present[0];
         let mut out = Vec::new();
-        for val in isolate(e, u, pool).into_iter().take(3) {
+        for val in isolate(pol, e, u, pool).into_iter().take(3) {
             if unknowns.iter().any(|&w| contains(val, w, pool)) {
                 continue;
             }
@@ -230,7 +239,7 @@ fn solve_equations(
                 .map(|&x| simp(subs1(x, u, val, pool), pool))
                 .collect();
             let others: Vec<ExprId> = unknowns.iter().copied().filter(|&w| w != u).collect();
-            for mut m in solve_equations(rest, &others, pool, depth + 1) {
+            for mut m in solve_equations(pol, rest, &others, pool, depth + 1) {
                 let v = simp(subs_map(val, &m, pool), pool);
                 m.insert(u, v);
                 out.push(m);
@@ -246,7 +255,7 @@ fn solve_equations(
             .map(|&e| simp(subs1(e, c0, zero, pool), pool))
             .collect();
         let others: Vec<ExprId> = unknowns.iter().copied().filter(|&w| w != c0).collect();
-        return solve_equations(eqs2, &others, pool, depth + 1)
+        return solve_equations(pol, eqs2, &others, pool, depth + 1)
             .into_iter()
             .map(|mut m| {
                 m.insert(c0, zero);
@@ -260,6 +269,7 @@ fn solve_equations(
 /// Particular solutions of `y′ = q₀ + q₁ y + q₂ y²` of the shape
 /// `c₁ h + c₀`.
 fn particular_solutions(
+    pol: &Quadrature,
     q: (ExprId, ExprId, ExprId),
     x: ExprId,
     y: ExprId,
@@ -306,7 +316,7 @@ fn particular_solutions(
     );
     let push_exp = |l: ExprId, set: &mut BTreeSet<ExprId>| {
         let l = simp(l, pool);
-        if !contains(l, x, pool) && !is_zero(l, pool) {
+        if !contains(l, x, pool) && !is_zero(pol, l, pool) {
             set.insert(simp(pool.func("exp", vec![pool.mul(vec![l, x])]), pool));
         }
     };
@@ -339,7 +349,7 @@ fn particular_solutions(
         let Some(eqs) = coefficient_equations(res, &[c1, c0], x, pool) else {
             continue;
         };
-        for m in solve_equations(eqs, &[c1, c0], pool, 0) {
+        for m in solve_equations(pol, eqs, &[c1, c0], pool, 0) {
             let mut m = m;
             m.entry(c1).or_insert(pool.integer(0));
             m.entry(c0).or_insert(pool.integer(0));
@@ -348,7 +358,8 @@ fn particular_solutions(
                 continue;
             }
             let Some(dc) = d(cand, x, pool) else { continue };
-            if is_zero(sub(dc, subs1(rhs, y, cand, pool), pool), pool) && !out.contains(&cand) {
+            if is_zero(pol, sub(dc, subs1(rhs, y, cand, pool), pool), pool) && !out.contains(&cand)
+            {
                 out.push(cand);
             }
         }
@@ -377,6 +388,7 @@ fn particular_solutions(
 ///
 /// is a first integral.  Candidates only: the caller checks `V ξ ≡ 0`.
 fn linear_reduction_integrals(
+    pol: &Quadrature,
     q: (ExprId, ExprId, ExprId),
     x: ExprId,
     y: ExprId,
@@ -430,7 +442,7 @@ fn linear_reduction_integrals(
         let mut m = HashMap::new();
         m.insert(c1, zero);
         m.insert(c2, zero);
-        if !is_zero(subs_map(wx, &m, pool), pool) {
+        if !is_zero(pol, subs_map(wx, &m, pool), pool) {
             continue;
         }
         let (Some(w1p), Some(w2p)) = (d(w1, x, pool), d(w2, x, pool)) else {
@@ -450,19 +462,20 @@ fn linear_reduction_integrals(
 /// equation with a particular solution of the shapes above, or (when none is
 /// found) through its linearisation ([`linear_reduction_integrals`]).
 pub(crate) fn riccati_integrals(
+    pol: &Quadrature,
     ratio: ExprId,
     x: ExprId,
     y: ExprId,
     pool: &ExprPool,
 ) -> Vec<ExprId> {
-    let Some(q) = quadratic(ratio, y, pool) else {
+    let Some(q) = quadratic(pol, ratio, y, pool) else {
         return Vec::new();
     };
     let (_, q1, q2) = q;
     let mut out = Vec::new();
-    let yps = particular_solutions(q, x, y, pool);
+    let yps = particular_solutions(pol, q, x, y, pool);
     if yps.is_empty() {
-        out.extend(linear_reduction_integrals(q, x, y, pool));
+        out.extend(linear_reduction_integrals(pol, q, x, y, pool));
     }
     for yp in yps {
         let p = simp(
@@ -473,7 +486,7 @@ pub(crate) fn riccati_integrals(
             let ip = if unev {
                 unevaluated(p, x, pool)
             } else {
-                quad(p, x, pool)
+                quad(pol, p, x, pool)
             };
             let Some(ip) = ip else { continue };
             let e = simp(pool.func("exp", vec![ip]), pool);
@@ -481,7 +494,7 @@ pub(crate) fn riccati_integrals(
             let iq = if unev {
                 unevaluated(integrand, x, pool)
             } else {
-                quad(integrand, x, pool)
+                quad(pol, integrand, x, pool)
             };
             let Some(iq) = iq else { continue };
             let v = recip(sub(y, yp, pool), pool);
@@ -505,6 +518,7 @@ mod tests {
     #[ignore]
     fn debug_riccati() {
         let pool = ExprPool::new();
+        let pol = Quadrature::standard();
         let mut syms = std::collections::HashMap::new();
         syms.insert("x".to_string(), pool.symbol("x", Domain::Real));
         syms.insert("y".to_string(), pool.symbol("y", Domain::Real));
@@ -516,12 +530,12 @@ mod tests {
             let r = crate::parse::parse(src, &pool, &mut syms).unwrap();
             let x = pool.symbol("x", Domain::Real);
             let y = pool.symbol("y", Domain::Real);
-            let q = quadratic(r, y, &pool).unwrap();
+            let q = quadratic(&pol, r, y, &pool).unwrap();
             eprintln!("q = {:?}", show(&pool, &[q.0, q.1, q.2]));
             eprintln!("e0 = {:?}", show(&pool, &power_exponents(q.0, x, &pool)));
             eprintln!(
                 "yp = {:?}",
-                show(&pool, &particular_solutions(q, x, y, &pool))
+                show(&pool, &particular_solutions(&pol, q, x, y, &pool))
             );
             let mut taken = names_in(&[r], &pool);
             let c1 = fresh_symbol("__pde_r", &mut taken, &pool);
@@ -544,7 +558,10 @@ mod tests {
             eprintln!("res = {}", pool.display(res));
             if let Some(eqs) = coefficient_equations(res, &[c1, c0], x, &pool) {
                 eprintln!("eqs = {:?}", show(&pool, &eqs));
-                eprintln!("sols = {}", solve_equations(eqs, &[c1, c0], &pool, 0).len());
+                eprintln!(
+                    "sols = {}",
+                    solve_equations(&pol, eqs, &[c1, c0], &pool, 0).len()
+                );
             }
         }
     }
@@ -552,6 +569,7 @@ mod tests {
     #[test]
     fn handbook_riccati_particular_solutions() {
         let pool = ExprPool::new();
+        let pol = Quadrature::standard();
         let mut syms = std::collections::HashMap::new();
         let x = pool.symbol("x", Domain::Real);
         let y = pool.symbol("y", Domain::Real);
@@ -559,8 +577,8 @@ mod tests {
         syms.insert("y".to_string(), y);
         // y' = y² − 2/x² has y_p = −1/x (and 2/x).
         let r = crate::parse::parse("y^2 - 2/x^2", &pool, &mut syms).unwrap();
-        let q = quadratic(r, y, &pool).unwrap();
-        assert!(!particular_solutions(q, x, y, &pool).is_empty());
-        assert!(!riccati_integrals(r, x, y, &pool).is_empty());
+        let q = quadratic(&pol, r, y, &pool).unwrap();
+        assert!(!particular_solutions(&pol, q, x, y, &pool).is_empty());
+        assert!(!riccati_integrals(&pol, r, x, y, &pool).is_empty());
     }
 }

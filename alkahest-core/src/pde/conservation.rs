@@ -28,7 +28,8 @@ use crate::simplify::zero::{zero_test, ZeroStatus};
 
 use super::detsys::{atom_sym, Alpha, DetSys, Lin};
 use super::error::PdeError;
-use super::solve::util::{contains, d, is_zero, simp};
+use super::solve::util::standard::is_zero;
+use super::solve::util::{contains, d, simp};
 use super::symmetry::{parameters_of, rank_key, split_by_jets, Jets, Reducer};
 
 /// A conservation law `Σ_i D_{x_i} Φ^i = Λ·F`.
@@ -402,7 +403,7 @@ fn invert_divergence(target: ExprId, jets: &Jets, pool: &ExprPool) -> Option<Vec
                 return None;
             }
             let x = jets.indep[0];
-            let i = super::solve::util::integrate(r, x, pool)?;
+            let i = super::solve::util::standard::integrate(r, x, pool)?;
             comps[0].push(i);
             r = simp(
                 pool.add(vec![r, pool.mul(vec![pool.integer(-1), d(i, x, pool)?])]),
@@ -423,7 +424,7 @@ fn invert_divergence(target: ExprId, jets: &Jets, pool: &ExprPool) -> Option<Vec
         let mut lower = k.clone();
         lower[i] -= 1;
         let w = jets.jet(&lower, pool);
-        let pint = super::solve::util::integrate(a, w, pool)?;
+        let pint = super::solve::util::standard::integrate(a, w, pool)?;
         // Exactness of the antiderivative in w.
         let back = d(pint, w, pool)?;
         if !is_zero(

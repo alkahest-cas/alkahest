@@ -14,8 +14,10 @@ use super::{tidy, Candidate, Ctx, PdeSolutionKind};
 
 /// Indices of the variables, simplest coefficient first (a number before a
 /// symbol before an expression).
-fn order_by_simplicity(a: &[ExprId], pool: &ExprPool) -> Vec<usize> {
-    let mut idx: Vec<usize> = (0..a.len()).filter(|&i| !is_zero(a[i], pool)).collect();
+fn order_by_simplicity(pol: &Quadrature, a: &[ExprId], pool: &ExprPool) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..a.len())
+        .filter(|&i| !is_zero(pol, a[i], pool))
+        .collect();
     idx.sort_by_key(|&i| (if is_number(a[i], pool) { 0 } else { 1 }, pool.depth(a[i])));
     idx
 }
@@ -23,6 +25,7 @@ fn order_by_simplicity(a: &[ExprId], pool: &ExprPool) -> Vec<usize> {
 /// `zⱼ = Zⱼ(z_k, K)` for every `j ≠ k` from `ξₘ(z) = Kₘ`, by sequential
 /// isolation.
 fn invert_integrals(
+    pol: &Quadrature,
     integrals: &[ExprId],
     ks: &[ExprId],
     vars: &[ExprId],
@@ -54,7 +57,7 @@ fn invert_integrals(
                 continue;
             }
             let v = present[0];
-            let Some(val) = isolate_one(e, v, pool) else {
+            let Some(val) = isolate_one(pol, e, v, pool) else {
                 continue;
             };
             for e2 in eqs.iter_mut() {
@@ -79,11 +82,12 @@ fn invert_integrals(
 /// Linear and semilinear equations: the coefficient ratios `aᵢ/a_k` do not
 /// involve `u`.
 pub(crate) fn solve_linear(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
+    let pol = &ctx.quad.clone();
     let Some(aff) = ctx.affine.clone() else {
         return Vec::new();
     };
     let n = ctx.indep.len();
-    let order = order_by_simplicity(&aff.a, pool);
+    let order = order_by_simplicity(pol, &aff.a, pool);
     let Some(&k0) = order.first() else {
         return Vec::new();
     };
@@ -99,7 +103,7 @@ pub(crate) fn solve_linear(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
     }
     let c = simp(div(aff.c, aff.a[k0], pool), pool);
     let field = VectorField::new(ctx.indep.clone(), a.clone(), pool);
-    let mut search = IntegralSearch::new(&field, ctx.taken.clone());
+    let mut search = IntegralSearch::new(&field, ctx.taken.clone(), pol);
     search.run(n - 1, pool);
     let integrals = search.found.clone();
     let mut steps = vec![format!(
@@ -125,7 +129,7 @@ pub(crate) fn solve_linear(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
     // Homogeneous: u is constant along characteristics, u = F1(ξ₁, …).  No
     // inversion of the integrals is needed (they may be unevaluated
     // integrals that cannot be inverted).
-    if is_zero(c, pool) {
+    if is_zero(pol, c, pool) {
         let fname = ctx.arb.fresh_name();
         let fapp = pool.func(fname.clone(), integrals.clone());
         let mut st = steps.clone();
@@ -147,7 +151,7 @@ pub(crate) fn solve_linear(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
     }
     for &k in &order {
         let ks: Vec<ExprId> = (0..n - 1).map(|_| ctx.fresh_internal(pool)).collect();
-        let Some(inv) = invert_integrals(&integrals, &ks, &ctx.indep, k, pool) else {
+        let Some(inv) = invert_integrals(pol, &integrals, &ks, &ctx.indep, k, pool) else {
             continue;
         };
         let zk = ctx.indep[k];
@@ -191,7 +195,7 @@ pub(crate) fn solve_linear(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
                     if unev {
                         unevaluated(e, zk, pool)
                     } else {
-                        quad(e, zk, pool)
+                        quad(pol, e, zk, pool)
                     }
                 };
                 let Some(ia) = q(al) else { continue };
@@ -253,7 +257,7 @@ pub(crate) fn solve_linear(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
                 }
                 SolutionForm::Implicit(g) => {
                     // ξₙ(z, u) = C1 from the relation.
-                    let Some(cv) = isolate_one(g, c1, pool) else {
+                    let Some(cv) = isolate_one(pol, g, c1, pool) else {
                         continue;
                     };
                     let xi_n = simp(subs_map(cv, &back, pool), pool);
@@ -290,11 +294,12 @@ pub(crate) fn solve_linear(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
 /// Quasilinear equations by Lagrange's method: `n` independent first
 /// integrals of `dxᵢ/aᵢ = du/c`.
 pub(crate) fn solve_quasilinear(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
+    let pol = &ctx.quad.clone();
     let Some(aff) = ctx.affine.clone() else {
         return Vec::new();
     };
     let n = ctx.indep.len();
-    let order = order_by_simplicity(&aff.a, pool);
+    let order = order_by_simplicity(pol, &aff.a, pool);
     let Some(&k0) = order.first() else {
         return Vec::new();
     };
@@ -307,7 +312,7 @@ pub(crate) fn solve_quasilinear(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate
         .collect();
     comps.push(simp(div(aff.c, aff.a[k0], pool), pool));
     let field = VectorField::new(vars, comps, pool);
-    let mut search = IntegralSearch::new(&field, ctx.taken.clone());
+    let mut search = IntegralSearch::new(&field, ctx.taken.clone(), pol);
     search.run(n, pool);
     let integrals = search.found.clone();
     let mut steps = vec!["Lagrange's method: first integrals of dxᵢ/aᵢ = du/c".to_string()];
@@ -333,7 +338,7 @@ pub(crate) fn solve_quasilinear(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate
         let fapp = pool.func(fname.clone(), free.clone());
         let rel = sub(with_u[0], fapp, pool);
         // Explicit when u isolates.
-        for cand in isolate(rel, ctx.w, pool) {
+        for cand in isolate(pol, rel, ctx.w, pool) {
             let mut st = steps.clone();
             st.push(format!(
                 "{} = {} solved for u",
