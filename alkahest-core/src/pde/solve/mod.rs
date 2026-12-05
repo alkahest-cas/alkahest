@@ -22,8 +22,10 @@
 //! # Extension points (later milestones)
 //!
 //! * **A new method is a new [`Tier`] row** in [`TIERS`]: a name (it becomes a
-//!   valid `hint`), the milestone that owns it, an `applies` predicate over
-//!   [`Ctx`] and a `solve` function returning candidates.  Order in the
+//!   valid `hint`), the milestone that owns it, whether its candidates
+//!   still need the Cauchy data imposed by the dispatcher or already meet it
+//!   (the private `DataHandling`), an `applies` predicate over [`Ctx`] and a
+//!   `solve` function returning candidates.  Order in the
 //!   table is preference order.  M2 (second order in two variables), M4
 //!   (separation of variables) and M6 (nonlinear reductions) add rows; the
 //!   first-order rows below are guarded by `ctx.order == 1`.
@@ -54,20 +56,23 @@ use crate::deriv::log::SideCondition;
 use crate::kernel::{ExprId, ExprPool};
 use crate::simplify::zero::{zero_test, ZeroStatus};
 
+use super::classify::Linearity;
 use super::error::PdeError;
 use super::jet::{decode_unknown, JetSpace};
-use super::problem::{ArbitraryFunctions, PdeCondition, PdeProblem};
+use super::problem::{PdeCondition, PdeProblem};
 use super::verify::{verify_pde_solution, PdeVerification, ResidualCheck, VerificationStatus};
 
 pub(crate) mod cauchy;
 pub(crate) mod integrals;
 pub(crate) mod linear;
 pub(crate) mod m6;
+pub(crate) mod names;
 pub(crate) mod nonlinear;
 pub(crate) mod riccati;
 pub(crate) mod second_order_tier;
 pub(crate) mod util;
 
+use names::FreshNames;
 use util::*;
 
 /// What a [`PdeSolution`] is.
@@ -185,14 +190,26 @@ pub(crate) struct Candidate {
     pub general: Option<cauchy::GeneralForm>,
 }
 
+/// How a tier treats the problem's side conditions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DataHandling {
+    /// The tier returns general solutions; the dispatcher fits them to the
+    /// Cauchy data ([`cauchy::impose`]).
+    NeedsImpose,
+    /// The tier's candidates already satisfy the data (d'Alembert's
+    /// formula); they go straight to verification.
+    FittedByTier,
+}
+
 /// One solving method.  See the module docs, "Extension points".
 pub struct Tier {
     /// The tier's name; also its `hint`.
     pub name: &'static str,
-    /// The milestone that owns it.
+    /// The milestone that owns it (informational).
     pub milestone: &'static str,
     /// One-line description.
     pub description: &'static str,
+    data: DataHandling,
     applies: fn(&Ctx) -> bool,
     solve: fn(&mut Ctx, &ExprPool) -> Vec<Candidate>,
 }
@@ -202,6 +219,7 @@ pub static TIERS: &[Tier] = &[
     Tier {
         name: "first_order_linear",
         milestone: "M1",
+        data: DataHandling::NeedsImpose,
         description:
             "linear / semilinear: characteristic coordinates + dsolve along characteristics",
         applies: |c| c.order == 1 && c.affine.is_some(),
@@ -210,6 +228,7 @@ pub static TIERS: &[Tier] = &[
     Tier {
         name: "first_order_quasilinear",
         milestone: "M1",
+        data: DataHandling::NeedsImpose,
         description: "quasilinear: Lagrange's method, implicit general solution Φ(ξ₁, …, ξₙ) = 0",
         applies: |c| c.order == 1 && c.affine.is_some(),
         solve: linear::solve_quasilinear,
@@ -217,6 +236,7 @@ pub static TIERS: &[Tier] = &[
     Tier {
         name: "clairaut",
         milestone: "M1",
+        data: DataHandling::NeedsImpose,
         description: "Clairaut u = Σ xᵢpᵢ + f(p): complete and singular integrals",
         applies: |c| c.order == 1 && c.affine.is_none(),
         solve: nonlinear::solve_clairaut,
@@ -224,6 +244,7 @@ pub static TIERS: &[Tier] = &[
     Tier {
         name: "standard_f_p",
         milestone: "M1",
+        data: DataHandling::NeedsImpose,
         description: "f(p₁, …, pₙ) = 0: complete integral u = Σ aᵢxᵢ + b",
         applies: |c| c.order == 1 && c.affine.is_none(),
         solve: nonlinear::solve_f_p,
@@ -231,6 +252,7 @@ pub static TIERS: &[Tier] = &[
     Tier {
         name: "standard_f_up",
         milestone: "M1",
+        data: DataHandling::NeedsImpose,
         description: "f(u, p, q) = 0: complete integral through u = U(x + a y)",
         applies: |c| c.order == 1 && c.affine.is_none() && c.indep.len() == 2,
         solve: nonlinear::solve_f_up,
@@ -238,6 +260,7 @@ pub static TIERS: &[Tier] = &[
     Tier {
         name: "separable",
         milestone: "M1",
+        data: DataHandling::NeedsImpose,
         description: "additively separable Σ fᵢ(xᵢ, pᵢ) = 0 (Hamilton–Jacobi)",
         applies: |c| c.order == 1 && c.affine.is_none(),
         solve: nonlinear::solve_separable,
@@ -245,6 +268,7 @@ pub static TIERS: &[Tier] = &[
     Tier {
         name: "charpit",
         milestone: "M1",
+        data: DataHandling::NeedsImpose,
         description: "Lagrange–Charpit: first integral of Charpit's system, then du = p dx + q dy",
         applies: |c| c.order == 1 && c.affine.is_none() && c.indep.len() == 2,
         solve: nonlinear::solve_charpit,
@@ -252,15 +276,17 @@ pub static TIERS: &[Tier] = &[
     Tier {
         name: "second_order",
         milestone: "M2",
+        data: DataHandling::FittedByTier,
         description: "linear second order in two variables: ODE in one variable, factored \
                       symbol (d'Alembert), exponential shift, Laplace cascade, canonical form; \
                       d'Alembert's formula for Cauchy data",
-        applies: |c| c.order == 2 && c.indep.len() == 2 && !c.nonlinear,
+        applies: |c| c.order == 2 && c.indep.len() == 2 && c.linearity == Some(Linearity::Linear),
         solve: second_order_tier::solve,
     },
     Tier {
         name: "cole_hopf",
         milestone: "M6",
+        data: DataHandling::NeedsImpose,
         description: "Burgers u_t + a u u_x = nu u_xx: Cole-Hopf from heat solutions (fronts)",
         applies: |c| c.order == 2 && m6::applies_nonlinear(c),
         solve: m6::solve_cole_hopf,
@@ -268,6 +294,7 @@ pub static TIERS: &[Tier] = &[
     Tier {
         name: "traveling_wave",
         milestone: "M6",
+        data: DataHandling::NeedsImpose,
         description:
             "u = F(x - ct): exact integration + dsolve, separatrices, tanh/sech/tan expansions",
         applies: |c| c.order >= 2 && m6::applies_nonlinear(c),
@@ -276,6 +303,7 @@ pub static TIERS: &[Tier] = &[
     Tier {
         name: "similarity",
         milestone: "M6",
+        data: DataHandling::NeedsImpose,
         description: "invariant solutions under Lie point symmetries (and exact combinations)",
         applies: |c| c.order >= 2 && m6::applies_nonlinear(c),
         solve: m6::solve_similarity,
@@ -313,11 +341,15 @@ pub struct Ctx<'a> {
     /// The equation in jets.
     pub(crate) f: ExprId,
     pub(crate) affine: Option<Affine>,
-    pub(crate) taken: HashSet<String>,
-    pub(crate) arb: ArbitraryFunctions,
+    /// Fresh constants, internal symbols and arbitrary functions; the
+    /// dispatcher rolls it back between tiers.
+    pub(crate) names: FreshNames,
+    /// The quadrature policy of the tier being run.
+    pub(crate) quad: Quadrature,
     pub(crate) failures: Vec<String>,
-    /// The equation is not linear (M6 tiers).
-    pub(crate) nonlinear: bool,
+    /// The equation's linearity; `None` when classification failed (then
+    /// neither the linear nor the nonlinear tiers apply).
+    pub(crate) linearity: Option<Linearity>,
     /// The arbitrary-function prefix requested in the options.
     pub(crate) prefix: String,
 }
@@ -363,7 +395,14 @@ impl<'a> Ctx<'a> {
         for &pi in &p {
             taken.insert(symbol_name(pi, pool).unwrap_or_default());
         }
-        let arb = ArbitraryFunctions::new(&opts.function_prefix).avoiding(&all, pool);
+        let mut failures = Vec::new();
+        let linearity = match crate::pde::classify_pde(problem.equations()[0], unknown, pool) {
+            Ok(info) => Some(info.linearity),
+            Err(e) => {
+                failures.push(format!("classification failed: {e}"));
+                None
+            }
+        };
         let mut ctx = Ctx {
             problem,
             unknown,
@@ -374,12 +413,10 @@ impl<'a> Ctx<'a> {
             p,
             f,
             affine: None,
-            taken,
-            arb,
-            failures: Vec::new(),
-            nonlinear: crate::pde::classify_pde(problem.equations()[0], unknown, pool)
-                .map(|i| i.linearity != crate::pde::Linearity::Linear)
-                .unwrap_or(false),
+            names: FreshNames::new(taken, &opts.function_prefix),
+            quad: Quadrature::standard(),
+            failures,
+            linearity,
             prefix: opts.function_prefix.clone(),
         };
         if order == 1 {
@@ -400,7 +437,7 @@ impl<'a> Ctx<'a> {
         let zero = pool.integer(0);
         let m = self.p.iter().map(|&pi| (pi, zero)).collect();
         let b = simp(subs_map(self.f, &m, pool), pool);
-        if a.iter().all(|&ai| is_zero(ai, pool)) {
+        if a.iter().all(|&ai| is_zero(&self.quad, ai, pool)) {
             return None;
         }
         Some(Affine {
@@ -415,11 +452,16 @@ impl<'a> Ctx<'a> {
     }
 
     pub(crate) fn fresh_constant(&mut self, pool: &ExprPool) -> ExprId {
-        fresh_symbol("C", &mut self.taken, pool)
+        self.names.symbol("C", pool)
     }
 
     pub(crate) fn fresh_internal(&mut self, pool: &ExprPool) -> ExprId {
-        fresh_symbol("__pde_s", &mut self.taken, pool)
+        self.names.symbol("__pde_s", pool)
+    }
+
+    /// The equation is known to be nonlinear (the M6 tiers).
+    pub(crate) fn nonlinear(&self) -> bool {
+        self.linearity.is_some_and(|l| l != Linearity::Linear)
     }
 
     pub(crate) fn fail(&mut self, why: String) {
@@ -492,28 +534,31 @@ fn run(
         }
         applicable += 1;
         let mut got = false;
+        // Every tier, and each pass of it, starts from the same names: its
+        // answer is written with F1 / C1 whatever earlier tiers tried.
+        let mark = ctx.names.checkpoint();
         // Pass 0 with the special-function quadratures; pass 1, only when
         // they were used and nothing verified, without them (an unevaluated
         // integral that verifies beats a closed form the zero test cannot
         // confirm).
+        let mut used_special = false;
         for pass in 0..2 {
-            let _guard = if pass == 1 {
-                if got || !util::special_quadrature_used() || crate::budget::tripped().is_some() {
+            ctx.quad = if pass == 0 {
+                Quadrature::standard()
+            } else {
+                if got || !used_special || crate::budget::tripped().is_some() {
                     break;
                 }
-                Some(util::WithoutSpecialQuadrature::new())
-            } else {
-                util::reset_special_quadrature_used();
-                None
+                Quadrature::without_special()
             };
+            ctx.names.rollback(mark);
             let cands = (tier.solve)(&mut ctx, pool);
             if cands.is_empty() {
                 ctx.fail(format!("{}: no candidate", tier.name));
             }
             let mut expanded: Vec<Candidate> = Vec::new();
             for cand in cands {
-                // M2 candidates already satisfy their Cauchy data (d'Alembert).
-                if has_data && tier.milestone != "M2" {
+                if has_data && tier.data == DataHandling::NeedsImpose {
                     match cauchy::impose(&mut ctx, cand, pool) {
                         Ok(cs) => expanded.extend(cs),
                         Err(e) => {
@@ -538,14 +583,19 @@ fn run(
                     Err(why) => ctx.fail(format!("{}: {why}", tier.name)),
                 }
             }
+            // Whether this pass (its tier, data fitting and verification)
+            // used what pass 1 switches off.
+            used_special = ctx.quad.take_used();
         }
+        ctx.names.rollback(mark);
+        ctx.quad = Quadrature::standard();
         if got && !all {
             break;
         }
     }
     if out.is_empty() {
         if applicable == 0 {
-            return Err(PdeError::PdsolveUnsupported(match &opts.hint {
+            let mut msg = match &opts.hint {
                 Some(h) => format!("the hint {h:?} does not apply to this equation"),
                 None => format!(
                     "no method applies to this order-{} equation (first-order methods, linear \
@@ -553,7 +603,13 @@ fn run(
                      variables)",
                     ctx.order
                 ),
-            }));
+            };
+            if ctx.linearity.is_none() {
+                // Its linearity is unknown, so neither the linear nor the
+                // nonlinear methods were tried.
+                msg.push_str(&format!("; {}", ctx.failures.join("; ")));
+            }
+            return Err(PdeError::PdsolveUnsupported(msg));
         }
         if let Some(e) = cauchy_err {
             return Err(e);
@@ -581,7 +637,7 @@ fn finalize(
         }
     };
     let (verification, mut side) = if cand.implicit {
-        verify_implicit(ctx, value, cand.kind, pool)
+        verify_implicit(ctx, value, pool)
             .ok_or_else(|| format!("{} is not a relation in u", shown()))?
     } else {
         let v = verify_pde_solution(ctx.problem, &[value], pool).map_err(|e| e.to_string())?;
@@ -766,7 +822,6 @@ fn exp_of_log(arg: ExprId, pool: &ExprPool) -> Option<ExprId> {
 fn verify_implicit(
     ctx: &Ctx,
     relation: ExprId,
-    kind: PdeSolutionKind,
     pool: &ExprPool,
 ) -> Option<(PdeVerification, Vec<SideCondition>)> {
     let g = simp(ctx.space.to_jets(relation, pool).ok()?, pool);
@@ -774,7 +829,7 @@ fn verify_implicit(
         return None;
     }
     let gw = d(g, ctx.w, pool)?;
-    if is_zero(gw, pool) {
+    if is_zero(&ctx.quad, gw, pool) {
         return None;
     }
     let mut m = std::collections::HashMap::new();
@@ -830,7 +885,6 @@ fn verify_implicit(
         VerificationStatus::NumericallyChecked => VerificationStatus::Unverified,
         s => s,
     };
-    let _ = kind;
     let mut arbitrary: Vec<String> = Vec::new();
     collect_arbitrary(relation, ctx, pool, &mut arbitrary);
     Some((
@@ -880,7 +934,7 @@ fn implicit_condition_residual(
     let g = simp(ctx.space.to_jets(relation, pool).ok()?, pool);
     let mut m = std::collections::HashMap::new();
     let mut tmp = Vec::new();
-    let mut taken = ctx.taken.clone();
+    let mut taken = ctx.names.taken().clone();
     for &x in &ctx.indep {
         let t = fresh_symbol("__pde_tmp", &mut taken, pool);
         tmp.push(t);
