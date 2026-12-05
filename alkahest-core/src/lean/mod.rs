@@ -71,24 +71,63 @@ fn contains_admission(src: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Tactic lookup table
+// Rule table: what a plain rewrite step recorded under a rule name may emit
 // ---------------------------------------------------------------------------
 
-fn rule_to_tactic(rule_name: &str) -> &'static str {
-    match rule_name {
+/// What the certificate emitter may do with a plain (non-differentiation)
+/// rewrite step, by the rule name recorded in the derivation log.
+///
+/// A rule with no entry is [`RuleKind::Withheld`]: a tactic is a claim that
+/// Lean closes the goal, and a rule nobody has checked against Lean/Mathlib
+/// has no such claim behind it. (The default used to be the tactic
+/// `by ring_nf; simp`, which emitted unchecked certificates for every rule
+/// added without an entry.) `every_simplify_rule_has_an_explicit_kind`
+/// fails when a simplifier rule is added without one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuleKind {
+    /// The step is closed by this tactic.
+    Tactic(&'static str),
+    /// No certificate for the step; the reason says why (read by the tests;
+    /// the emitter needs only the verdict).
+    #[allow(dead_code)]
+    Withheld(&'static str),
+}
+
+use RuleKind::{Tactic, Withheld};
+
+/// The rewrite holds only under a positivity hypothesis; the bare-symbol cases
+/// are upgraded by [`positivity_certificate`], anything else is withheld.
+const WITHHELD_NEEDS_POSITIVITY: &str = "needs a positivity hypothesis the step does not carry";
+/// Integration rules record `integrand ↦ antiderivative`, not an equality.
+const WITHHELD_NOT_AN_EQUALITY: &str = "the step is not an equality";
+/// No single Lean tactic closes the identity as the pool prints it.
+const WITHHELD_NO_TACTIC: &str = "no Lean tactic is recorded for this identity";
+/// `ring_nf; simp` was checked against Lean/Mathlib and does not close it.
+const WITHHELD_TACTIC_FAILS: &str = "the generic tactic was checked and does not close it";
+/// The rewrite assumes a domain condition the goal `before = after` omits.
+const WITHHELD_NEEDS_SIDE_CONDITION: &str = "holds only under a side condition the goal omits";
+/// The rewrite is not an identity over the reals.
+const WITHHELD_NOT_OVER_REALS: &str = "not an identity over the real numbers";
+/// The rule has no entry in [`rule_kind_entry`], or no tactic has been checked
+/// for it.
+const WITHHELD_UNLISTED: &str = "no Lean tactic has been checked for this rule";
+
+/// The explicit entry for `rule_name`, or `None` when the table has none.
+fn rule_kind_entry(rule_name: &str) -> Option<RuleKind> {
+    Some(match rule_name {
         // `const_fold` folds constant arithmetic, but in a differentiation log it
         // can also reorder a symbolic atom past the folded coefficient (e.g.
         // `x*2*sin(x²)*-1 = x*sin(x²)*-2`). `ring` closes both the pure-numeric
         // folds and these symbolic reorderings.
-        "const_fold" => "by ring",
-        "add_zero" => "by simp [add_zero]",
-        "mul_one" => "by simp [mul_one]",
-        "mul_zero" => "by simp [mul_zero]",
-        "pow_one" => "by simp [pow_one]",
-        "pow_zero" => "by simp [pow_zero]",
-        "sin_neg" => "by simp [Real.sin_neg]",
-        "cos_neg" => "by simp [Real.cos_neg]",
-        "log_of_exp" => "by simp [Real.log_exp]",
+        "const_fold" => Tactic("by ring"),
+        "add_zero" => Tactic("by simp [add_zero]"),
+        "mul_one" => Tactic("by simp [mul_one]"),
+        "mul_zero" => Tactic("by simp [mul_zero]"),
+        "pow_one" => Tactic("by simp [pow_one]"),
+        "pow_zero" => Tactic("by simp [pow_zero]"),
+        "sin_neg" => Tactic("by simp [Real.sin_neg]"),
+        "cos_neg" => Tactic("by simp [Real.cos_neg]"),
+        "log_of_exp" => Tactic("by simp [Real.log_exp]"),
         // These need a positivity hypothesis on the free variable(s). When the
         // recorded side conditions are simple (bare symbols), [`emit_step_wrt`]
         // upgrades the goal with explicit `(x : ℝ) (hx : 0 < x)` binders and
@@ -98,54 +137,54 @@ fn rule_to_tactic(rule_name: &str) -> &'static str {
         // factors than [`positivity_tactic`] has a chained lemma for); such
         // steps are withheld via [`step_is_certifiable`] rather than emitting
         // a failing `positivity`.
-        "exp_of_log" => "by sorry",
+        "exp_of_log" => Withheld(WITHHELD_NEEDS_POSITIVITY),
         // `abs_of_positive` (`abs(x) = x` under `x > 0`) is upgraded to a
         // `abs_of_pos` certificate by `positivity_certificate` for the bare-
         // symbol case; anything else must be withheld, so the table default
-        // is a withheld `sorry` rather than the (non-compiling) generic
-        // fallback.
-        "abs_of_positive" => "by sorry",
-        "log_of_product" | "log_of_product_positive" => "by sorry",
+        // is withheld rather than the (non-compiling) generic
+        // tactic.
+        "abs_of_positive" => Withheld(WITHHELD_NEEDS_POSITIVITY),
+        "log_of_product" | "log_of_product_positive" => Withheld(WITHHELD_NEEDS_POSITIVITY),
         // `sum_of_logs` (`log a + log b + … = log(a·b·…)`) is only sound with a
         // positivity hypothesis on every argument. [`emit_step_wrt`] upgrades the
         // two-factor case to an explicit-binder `Real.log_mul` certificate via
         // [`positivity_certificate`]; anything it can't upgrade (compound
         // arguments, or three-plus factors [`positivity_tactic`] has no chained
-        // lemma for) must be withheld, so the table default is a withheld `sorry`.
-        "sum_of_logs" => "by sorry",
+        // lemma for) must be withheld.
+        "sum_of_logs" => Withheld(WITHHELD_NEEDS_POSITIVITY),
         // `log(x·y⁻¹) = log x − log y` is only sound with `x > 0`, `y > 0`.
         // [`emit_step_wrt`] upgrades the two-symbol case to an explicit-binder
         // certificate via [`positivity_certificate`]/[`positivity_tactic`];
-        // anything it can't upgrade must be withheld, so the table default is a
-        // withheld `sorry` rather than the (non-compiling) `ring_nf; simp`.
-        "log_of_quotient" => "by sorry",
+        // anything it can't upgrade must be withheld rather than given the
+        // (non-compiling) `ring_nf; simp`.
+        "log_of_quotient" => Withheld(WITHHELD_NEEDS_POSITIVITY),
         // `exp a · exp b · … = exp(a + b + …)` is unconditionally valid; fold the
         // product of exponentials back with `Real.exp_add` (applied right-to-left,
         // repeatedly for ≥ 3 factors).
-        "product_of_exps" => "by simp only [← Real.exp_add]",
-        "log_of_pow" => "by simp [Real.log_pow]",
+        "product_of_exps" => Tactic("by simp only [← Real.exp_add]"),
+        "log_of_pow" => Tactic("by simp [Real.log_pow]"),
         // Both spellings, because which one the goal prints is decided by the
         // pool's commutative canonicalisation (children sorted by raw
         // `ExprId`), i.e. by what else happened to be interned first — the
         // same input certifies in a fresh pool and printed `cos x ^ 2 +
         // sin x ^ 2` in a warm one, where `rw [Real.sin_sq_add_cos_sq]` alone
         // found no instance of its pattern.
-        "sin_sq_plus_cos_sq" => "by simp [Real.sin_sq_add_cos_sq, Real.cos_sq_add_sin_sq]",
-        "power_rule" | "constant_rule" | "sum_rule" | "constant_multiple_rule" => "by ring",
+        "sin_sq_plus_cos_sq" => Tactic("by simp [Real.sin_sq_add_cos_sq, Real.cos_sq_add_sin_sq]"),
+        "power_rule" | "constant_rule" | "sum_rule" | "constant_multiple_rule" => Tactic("by ring"),
         // Integration rules must not be emitted as bare `integrand = F` equalities
         // (that claim is false). They are filtered out by [`step_is_certifiable`].
-        "int_sin" | "int_cos" | "int_exp" | "log_rule" => "by sorry",
-        "collect_add_terms" | "collect_mul_factors" => "by ring",
-        "flatten_mul" | "flatten_add" | "canonical_order" => "by ring",
-        "expand_mul" | "expand_polynomial" => "by ring",
+        "int_sin" | "int_cos" | "int_exp" | "log_rule" => Withheld(WITHHELD_NOT_AN_EQUALITY),
+        "collect_add_terms" | "collect_mul_factors" => Tactic("by ring"),
+        "flatten_mul" | "flatten_add" | "canonical_order" => Tactic("by ring"),
+        "expand_mul" | "expand_polynomial" => Tactic("by ring"),
         // `tan_eq_sin_div_cos` yields `/`; Alkahest stores the reciprocal product.
-        "tan_expand" => "by rw [Real.tan_eq_sin_div_cos, div_eq_mul_inv]",
+        "tan_expand" => Tactic("by rw [Real.tan_eq_sin_div_cos, div_eq_mul_inv]"),
         // `−1·(a + b) = −a + −b` is a ring identity; the generic
         // `ring_nf; simp` fallback fails on it ("no goals" after `ring_nf`).
-        "distribute_neg_over_add" => "by ring",
+        "distribute_neg_over_add" => Tactic("by ring"),
         // `c·F·(s₁+…) + … = Σ` collected: distributivity plus like-term
         // collection, a commutative-ring identity (F15).
-        "collect_through_sum" => "by ring",
+        "collect_through_sum" => Tactic("by ring"),
         // G4 special values, radical powers and the exact zero-sum test have
         // no single Lean tactic (the zero test is a rational normal form over
         // `exp`-atoms and radical relations); withheld rather than emitting
@@ -157,7 +196,7 @@ fn rule_to_tactic(rule_name: &str) -> &'static str {
         | "pow_of_product_cancel"
         | "sqrt_literal_product"
         | "exp_product_cancel"
-        | "odd_even_symmetry" => "by sorry",
+        | "odd_even_symmetry" => Withheld(WITHHELD_NO_TACTIC),
         // Identities `simplify_trig`, `simplify_log_exp` and the
         // `simplify_full` domain passes apply, for which the generic
         // `ring_nf; simp` fallback was checked against Lean 4 / Mathlib and
@@ -177,8 +216,41 @@ fn rule_to_tactic(rule_name: &str) -> &'static str {
         | "exp_of_log_nonzero"
         | "sqrt_denest"
         | "pythagorean_rational"
-        | "zero_radical" => "by sorry",
-        _ => "by ring_nf; simp",
+        | "zero_radical" => Withheld(WITHHELD_TACTIC_FAILS),
+        // Rules no one has checked a tactic for. Each used to fall through to
+        // the generic `by ring_nf; simp` — a certificate emitted on the
+        // assumption that Lean closes it.
+        "collect_exp"
+        | "expand_pow"
+        | "exp_pow"
+        | "mul_folds"
+        | "primitive_simplify"
+        | "pythagorean_multi_angle"
+        | "sqrt_integer" => Withheld(WITHHELD_UNLISTED),
+        // `√(u^(2k)) = u^k` holds only for `u` real (`k` even) or `u ≥ 0`, a
+        // side condition the plain goal does not state.
+        "sqrt_of_even_power" => Withheld(WITHHELD_NEEDS_SIDE_CONDITION),
+        // Certified, shape by shape, by `sin_double_angle_certificate` before
+        // the table is consulted; the table itself has nothing to add.
+        "sin_double_angle" => Withheld(WITHHELD_TACTIC_FAILS),
+        // Non-commutative rewrites (`crate::algebra::noncommutative`): the
+        // emitter prints goals over `ℝ`, where they do not mean the same.
+        "pauli_algebra" | "clifford_orthogonal" => Withheld(WITHHELD_NOT_OVER_REALS),
+        _ => return None,
+    })
+}
+
+/// [`rule_kind_entry`], withheld when the rule has no entry.
+fn rule_kind(rule_name: &str) -> RuleKind {
+    rule_kind_entry(rule_name).unwrap_or(Withheld(WITHHELD_UNLISTED))
+}
+
+/// The tactic for a plain rewrite step under `rule_name`, `None` when it is
+/// withheld.
+fn rule_to_tactic(rule_name: &str) -> Option<&'static str> {
+    match rule_kind(rule_name) {
+        Tactic(t) => Some(t),
+        Withheld(_) => None,
     }
 }
 
@@ -1528,12 +1600,7 @@ fn plain_step_certificate(step: &RewriteStep, pool: &ExprPool) -> Option<(Option
             };
         }
     }
-    let tactic = rule_to_tactic(step.rule_name);
-    if tactic.contains("sorry") {
-        None
-    } else {
-        Some((None, tactic.to_string()))
-    }
+    rule_to_tactic(step.rule_name).map(|t| (None, t.to_string()))
 }
 
 /// Whether this step can be emitted as a Lean `example` expected to typecheck
@@ -4570,11 +4637,115 @@ mod tests {
         ));
     }
 
+    /// Every rule the simplifier can record has an explicit [`RuleKind`]: a
+    /// rule added without one is withheld by default (it used to get the
+    /// unchecked tactic `by ring_nf; simp`), and this test makes the omission
+    /// a failure rather than a silent narrowing.
+    #[test]
+    fn every_simplify_rule_has_an_explicit_kind() {
+        use std::collections::BTreeSet;
+        let mut names: BTreeSet<&'static str> = BTreeSet::new();
+        // Every rule set the simplifier assembles…
+        let sets = [
+            crate::simplify::engine::rules_for_config(
+                &crate::simplify::engine::SimplifyConfig::default(),
+            ),
+            crate::simplify::engine::rules_for_config(&crate::simplify::engine::SimplifyConfig {
+                expand: true,
+                ..Default::default()
+            }),
+            crate::simplify::rulesets::trig_rules(),
+            crate::simplify::rulesets::trig_normal_form_rules(),
+            crate::simplify::rulesets::log_exp_rules(),
+            crate::simplify::rulesets::log_exp_rules_safe(),
+            crate::simplify::special_values::special_value_rules(),
+            crate::algebra::noncommutative::pauli_product_rules(),
+            crate::algebra::noncommutative::clifford_orthogonal_rules(),
+        ];
+        for set in &sets {
+            names.extend(set.iter().map(|r| r.name()));
+        }
+        // …and every `RewriteRule` impl, assembled into a set or not.
+        for src in [
+            include_str!("../simplify/rules.rs"),
+            include_str!("../simplify/rules/reference.rs"),
+            include_str!("../simplify/rulesets.rs"),
+            include_str!("../simplify/special_values.rs"),
+            include_str!("../simplify/zero.rs"),
+            include_str!("../simplify/full.rs"),
+            include_str!("../algebra/noncommutative.rs"),
+        ] {
+            let marker = "fn name(&self) -> &'static str {";
+            for (at, _) in src.match_indices(marker) {
+                let rest = src[at + marker.len()..].trim_start();
+                if let Some(lit) = rest.strip_prefix('"') {
+                    let end = lit.find('"').unwrap();
+                    names.insert(Box::leak(lit[..end].to_string().into_boxed_str()));
+                }
+            }
+        }
+        assert!(names.len() > 40, "{names:?}");
+        let missing: Vec<_> = names
+            .iter()
+            .filter(|n| rule_kind_entry(n).is_none())
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "simplify rules with no entry in lean::rule_kind_entry: {missing:?}"
+        );
+        // Each withheld entry says why.
+        for n in &names {
+            if let Some(Withheld(reason)) = rule_kind_entry(n) {
+                assert!(!reason.is_empty(), "{n}");
+            }
+        }
+    }
+
+    /// The rules that used to fall through to the unchecked `by ring_nf;
+    /// simp` now withhold: `√(x⁴) = x²` (which also rests on `x` real),
+    /// `√4 = 2`, `Γ(1) = 1` each emitted a certificate no one had checked.
+    #[test]
+    fn formerly_defaulted_rules_withhold_their_certificates() {
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        let cases = [
+            (
+                "sqrt_of_even_power",
+                pool.func("sqrt", vec![pool.pow(x, pool.integer(4))]),
+            ),
+            (
+                "sqrt_integer",
+                pool.mul(vec![pool.func("sqrt", vec![pool.integer(4)]), x]),
+            ),
+            (
+                "primitive_simplify",
+                pool.add(vec![pool.func("gamma", vec![pool.integer(1)]), x]),
+            ),
+        ];
+        for (rule, e) in cases {
+            let derived = crate::simplify::simplify(e, &pool);
+            assert!(
+                derived.log.steps().iter().any(|s| s.rule_name == rule),
+                "{rule} did not fire"
+            );
+            assert_eq!(emit_lean_expr(&derived, &pool), "", "{rule}");
+        }
+    }
+
+    /// A rule name with no entry is withheld, not given a tactic.
+    #[test]
+    fn unlisted_rule_is_withheld() {
+        assert_eq!(rule_kind("no_such_rule"), Withheld(WITHHELD_UNLISTED));
+        assert_eq!(rule_to_tactic("no_such_rule"), None);
+        assert_eq!(rule_to_tactic("sqrt_of_even_power"), None);
+        assert_eq!(rule_to_tactic("add_zero"), Some("by simp [add_zero]"));
+    }
+
     /// `collect_through_sum` (F15) is a ring identity: `ring` closes it, and
     /// the generic `ring_nf; simp` fallback fails with "no goals".
     #[test]
     fn collect_through_sum_certifies_with_ring() {
-        assert_eq!(rule_to_tactic("collect_through_sum"), "by ring");
+        assert_eq!(rule_to_tactic("collect_through_sum"), Some("by ring"));
     }
 
     #[test]
