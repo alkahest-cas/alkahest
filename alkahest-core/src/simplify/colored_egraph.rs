@@ -11,7 +11,7 @@
 
 use crate::deriv::log::{DerivationLog, DerivedExpr, RewriteStep, SideCondition};
 use crate::kernel::{ExprData, ExprId, ExprPool};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 // ---------------------------------------------------------------------------
 // Colors and union-find
@@ -83,8 +83,10 @@ pub struct ColoredEgraph {
     root: ColorUnionFind,
     /// Layer 1: merges valid only under declared assumptions (if any).
     context: ColorUnionFind,
-    /// All expression nodes reachable from the input.
-    nodes: HashSet<ExprId>,
+    /// All expression nodes reachable from the input, in id order so that
+    /// saturation (and so the representative each union picks, and the log)
+    /// is the same on every run.
+    nodes: BTreeSet<ExprId>,
 }
 
 impl ColoredEgraph {
@@ -96,7 +98,7 @@ impl ColoredEgraph {
     /// The parameter is retained because it is part of the released signature and
     /// because gating merges inside the union-find would need it.
     pub fn from_expr(expr: ExprId, pool: &ExprPool, _assumptions: &[SideCondition]) -> Self {
-        let mut nodes = HashSet::new();
+        let mut nodes = BTreeSet::new();
         collect_nodes(expr, pool, &mut nodes);
         let mut root = ColorUnionFind::default();
         let mut context = ColorUnionFind::default();
@@ -142,20 +144,46 @@ impl ColoredEgraph {
 
     /// Rebuild `expr` with children canonicalized under `color`.
     pub fn rebuild(&mut self, expr: ExprId, pool: &ExprPool, color: ColorId) -> ExprId {
-        self.rebuild_rec(expr, pool, color, &mut HashSet::new())
+        let mut memo = HashMap::new();
+        self.rebuild_rec(expr, pool, color, &mut HashSet::new(), &mut memo)
     }
 
+    /// `memo` maps a canonical id to its rebuilt form for this rebuild (the
+    /// union-find does not change during one), so each e-class is rebuilt once
+    /// however many paths reach it — without it the walk is exponential on a
+    /// DAG. A class reached again while it is being rebuilt (a cycle through
+    /// a merge) is returned as is and not memoised.
     fn rebuild_rec(
         &mut self,
         expr: ExprId,
         pool: &ExprPool,
         color: ColorId,
         visiting: &mut HashSet<ExprId>,
+        memo: &mut HashMap<ExprId, ExprId>,
     ) -> ExprId {
         let canon = self.find(expr, color);
+        if let Some(&done) = memo.get(&canon) {
+            return done;
+        }
         if !visiting.insert(canon) {
             return canon;
         }
+        let out = super::stack::with_stack_segment(|_| {
+            self.rebuild_node(canon, pool, color, visiting, memo)
+        });
+        visiting.remove(&canon);
+        memo.insert(canon, out);
+        out
+    }
+
+    fn rebuild_node(
+        &mut self,
+        canon: ExprId,
+        pool: &ExprPool,
+        color: ColorId,
+        visiting: &mut HashSet<ExprId>,
+        memo: &mut HashMap<ExprId, ExprId>,
+    ) -> ExprId {
         let out = match pool.get(canon) {
             ExprData::Integer(_)
             | ExprData::Rational(_)
@@ -164,7 +192,7 @@ impl ColoredEgraph {
             ExprData::Add(args) => {
                 let mut children: Vec<ExprId> = args
                     .iter()
-                    .map(|&a| self.rebuild_rec(a, pool, color, visiting))
+                    .map(|&a| self.rebuild_rec(a, pool, color, visiting, memo))
                     .collect();
                 children.sort_by_key(|id| self.find(*id, color).0);
                 if children.is_empty() {
@@ -178,7 +206,7 @@ impl ColoredEgraph {
             ExprData::Mul(args) => {
                 let mut children: Vec<ExprId> = args
                     .iter()
-                    .map(|&a| self.rebuild_rec(a, pool, color, visiting))
+                    .map(|&a| self.rebuild_rec(a, pool, color, visiting, memo))
                     .collect();
                 children.sort_by_key(|id| self.find(*id, color).0);
                 if children.is_empty() {
@@ -190,14 +218,14 @@ impl ColoredEgraph {
                 }
             }
             ExprData::Pow { base, exp } => {
-                let b = self.rebuild_rec(base, pool, color, visiting);
-                let e = self.rebuild_rec(exp, pool, color, visiting);
+                let b = self.rebuild_rec(base, pool, color, visiting, memo);
+                let e = self.rebuild_rec(exp, pool, color, visiting, memo);
                 pool.pow(b, e)
             }
             ExprData::Func { name, args } => {
                 let rebuilt: Vec<ExprId> = args
                     .iter()
-                    .map(|&a| self.rebuild_rec(a, pool, color, visiting))
+                    .map(|&a| self.rebuild_rec(a, pool, color, visiting, memo))
                     .collect();
                 pool.func(&name, rebuilt)
             }
@@ -206,58 +234,70 @@ impl ColoredEgraph {
                     .iter()
                     .map(|&(c, v)| {
                         (
-                            self.rebuild_rec(c, pool, color, visiting),
-                            self.rebuild_rec(v, pool, color, visiting),
+                            self.rebuild_rec(c, pool, color, visiting, memo),
+                            self.rebuild_rec(v, pool, color, visiting, memo),
                         )
                     })
                     .collect();
-                let def = self.rebuild_rec(default, pool, color, visiting);
+                let def = self.rebuild_rec(default, pool, color, visiting, memo);
                 pool.piecewise(branches, def)
             }
             ExprData::Predicate { kind, args } => {
                 let rebuilt: Vec<ExprId> = args
                     .iter()
-                    .map(|&a| self.rebuild_rec(a, pool, color, visiting))
+                    .map(|&a| self.rebuild_rec(a, pool, color, visiting, memo))
                     .collect();
                 pool.predicate(kind.clone(), rebuilt)
             }
             ExprData::Forall { var, body } => pool.forall(
-                self.rebuild_rec(var, pool, color, visiting),
-                self.rebuild_rec(body, pool, color, visiting),
+                self.rebuild_rec(var, pool, color, visiting, memo),
+                self.rebuild_rec(body, pool, color, visiting, memo),
             ),
             ExprData::Exists { var, body } => pool.exists(
-                self.rebuild_rec(var, pool, color, visiting),
-                self.rebuild_rec(body, pool, color, visiting),
+                self.rebuild_rec(var, pool, color, visiting, memo),
+                self.rebuild_rec(body, pool, color, visiting, memo),
             ),
-            ExprData::BigO(arg) => pool.big_o(self.rebuild_rec(arg, pool, color, visiting)),
+            ExprData::BigO(arg) => pool.big_o(self.rebuild_rec(arg, pool, color, visiting, memo)),
             ExprData::RootSum { poly, var, body } => pool.root_sum(
-                self.rebuild_rec(poly, pool, color, visiting),
-                self.rebuild_rec(var, pool, color, visiting),
-                self.rebuild_rec(body, pool, color, visiting),
+                self.rebuild_rec(poly, pool, color, visiting, memo),
+                self.rebuild_rec(var, pool, color, visiting, memo),
+                self.rebuild_rec(body, pool, color, visiting, memo),
             ),
         };
-        visiting.remove(&canon);
         out
     }
 
-    /// Propagate congruence in `color`: if children match, merge parent applications.
+    /// Propagate congruence in `color`: two applications of the same head to
+    /// children that are equal in `color` are merged.
+    ///
+    /// Each round buckets every node by its signature — head plus the
+    /// children's representatives — so a round is linear in the node count
+    /// (it was all pairs); rounds repeat until nothing merges, at most 16.
     fn rebuild_congruence(&mut self, pool: &ExprPool, color: ColorId) {
         const MAX_ROUNDS: usize = 16;
         let nodes: Vec<ExprId> = self.nodes.iter().copied().collect();
         for _ in 0..MAX_ROUNDS {
             let mut changed = false;
+            let mut seen: HashMap<Signature, ExprId> = HashMap::new();
             for &id in &nodes {
-                let rep = self.find(id, color);
-                if let Some(other) = congruent_partner(rep, &nodes, pool, self, color) {
-                    if !self.same(color, rep, other) {
-                        let canon = if rep.0 <= other.0 { rep } else { other };
-                        let other_id = if rep.0 <= other.0 { other } else { rep };
-                        match color {
-                            ROOT_COLOR => self.union_root(canon, other_id),
-                            CONTEXT_COLOR => self.union_context(canon, other_id),
-                            _ => {}
+                let Some(sig) = signature(id, pool, self, color) else {
+                    continue;
+                };
+                match seen.get(&sig) {
+                    Some(&other) => {
+                        let (a, b) = (self.find(id, color), self.find(other, color));
+                        if a != b {
+                            let (canon, other_id) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+                            match color {
+                                ROOT_COLOR => self.union_root(canon, other_id),
+                                CONTEXT_COLOR => self.union_context(canon, other_id),
+                                _ => {}
+                            }
+                            changed = true;
                         }
-                        changed = true;
+                    }
+                    None => {
+                        seen.insert(sig, id);
                     }
                 }
             }
@@ -268,100 +308,43 @@ impl ColoredEgraph {
     }
 }
 
-fn collect_nodes(expr: ExprId, pool: &ExprPool, out: &mut HashSet<ExprId>) {
-    if !out.insert(expr) {
-        return;
-    }
-    match pool.get(expr) {
-        ExprData::Add(args) | ExprData::Mul(args) => {
-            for &a in &args {
-                collect_nodes(a, pool, out);
-            }
-        }
-        ExprData::Pow { base, exp } => {
-            collect_nodes(base, pool, out);
-            collect_nodes(exp, pool, out);
-        }
-        ExprData::Func { args, .. } => {
-            for &a in &args {
-                collect_nodes(a, pool, out);
-            }
-        }
-        ExprData::Piecewise { branches, default } => {
-            for (c, v) in &branches {
-                collect_nodes(*c, pool, out);
-                collect_nodes(*v, pool, out);
-            }
-            collect_nodes(default, pool, out);
-        }
-        ExprData::Predicate { args, .. } => {
-            for a in args {
-                collect_nodes(a, pool, out);
-            }
-        }
-        ExprData::Forall { var, body } | ExprData::Exists { var, body } => {
-            collect_nodes(var, pool, out);
-            collect_nodes(body, pool, out);
-        }
-        ExprData::BigO(arg) => collect_nodes(arg, pool, out),
-        _ => {}
-    }
+/// A node's head with its children replaced by their representatives.
+#[derive(PartialEq, Eq, Hash)]
+enum Signature {
+    Add(Vec<ExprId>),
+    Mul(Vec<ExprId>),
+    Pow(ExprId, ExprId),
+    Func(String, Vec<ExprId>),
 }
 
-/// If another node in `nodes` is congruent to `rep` under `color`, return it.
-fn congruent_partner(
-    rep: ExprId,
-    nodes: &[ExprId],
+/// The congruence signature of `id` in `color`; `None` for a node kind
+/// congruence does not merge (atoms are interned, so equal atoms are already
+/// one node).
+fn signature(
+    id: ExprId,
     pool: &ExprPool,
     eg: &mut ColoredEgraph,
     color: ColorId,
-) -> Option<ExprId> {
-    let data = pool.get(rep);
-    for &other in nodes {
-        if other == rep {
-            continue;
+) -> Option<Signature> {
+    let data = pool.get(id);
+    let mut reps =
+        |xs: &[ExprId]| -> Vec<ExprId> { xs.iter().map(|&x| eg.find(x, color)).collect() };
+    Some(match data {
+        ExprData::Add(xs) => Signature::Add(reps(&xs)),
+        ExprData::Mul(xs) => Signature::Mul(reps(&xs)),
+        ExprData::Pow { base, exp } => {
+            let r = reps(&[base, exp]);
+            Signature::Pow(r[0], r[1])
         }
-        if eg.find(other, color) == rep {
-            continue;
-        }
-        if congruent_same_op(&data, &pool.get(other), eg, color) {
-            return Some(other);
-        }
-    }
-    None
+        ExprData::Func { name, args } => Signature::Func(name, reps(&args)),
+        _ => return None,
+    })
 }
 
-fn congruent_same_op(a: &ExprData, b: &ExprData, eg: &mut ColoredEgraph, color: ColorId) -> bool {
-    match (a, b) {
-        (ExprData::Add(aa), ExprData::Add(bb)) if aa.len() == bb.len() => {
-            aa.iter().zip(bb).all(|(x, y)| eg.same(color, *x, *y))
-        }
-        (ExprData::Mul(aa), ExprData::Mul(bb)) if aa.len() == bb.len() => {
-            aa.iter().zip(bb).all(|(x, y)| eg.same(color, *x, *y))
-        }
-        (ExprData::Pow { base: ab, exp: ae }, ExprData::Pow { base: bb, exp: be }) => {
-            eg.same(color, *ab, *bb) && eg.same(color, *ae, *be)
-        }
-        (ExprData::Func { name: na, args: aa }, ExprData::Func { name: nb, args: bb })
-            if na == nb && aa.len() == bb.len() =>
-        {
-            aa.iter().zip(bb).all(|(x, y)| eg.same(color, *x, *y))
-        }
-        (ExprData::Integer(na), ExprData::Integer(nb)) => na.0 == nb.0,
-        (
-            ExprData::Symbol {
-                name: na,
-                domain: da,
-                commutative: ca,
-            },
-            ExprData::Symbol {
-                name: nb,
-                domain: db,
-                commutative: cb,
-            },
-        ) => na == nb && da == db && ca == cb,
-        _ => false,
-    }
+fn collect_nodes(expr: ExprId, pool: &ExprPool, out: &mut BTreeSet<ExprId>) {
+    crate::kernel::subs::for_each_node(expr, pool, |id, _| {
+        out.insert(id);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -685,10 +668,41 @@ pub(crate) fn apply_colored_if_needed(
     pool: &ExprPool,
     assumptions: &[SideCondition],
 ) -> DerivedExpr<ExprId> {
-    if assumptions.is_empty() {
+    if assumptions.is_empty() || !has_conditional_head(expr, pool) {
         return DerivedExpr::new(expr);
     }
     simplify_colored(expr, pool, assumptions)
+}
+
+/// Whether some node of `expr` has the head of a [`default_conditional_rules`]
+/// rule: `sqrt`, `abs`, `log`, `exp`, `b^0`, a two-factor product with a
+/// reciprocal, or a sum of logarithms. Without one no rule can fire, and the
+/// pass (which runs after every `simplify` of an expression mentioning a
+/// `Positive` or `NonZero` symbol) would only rebuild the input.
+fn has_conditional_head(expr: ExprId, pool: &ExprPool) -> bool {
+    let mut found = false;
+    crate::kernel::subs::for_each_node(expr, pool, |_, d| {
+        if found {
+            return;
+        }
+        found = match d {
+            ExprData::Func { name, args } => {
+                args.len() == 1 && matches!(name.as_str(), "sqrt" | "abs" | "log" | "exp")
+            }
+            ExprData::Pow { exp, .. } => is_int_n(*exp, 0, pool),
+            ExprData::Mul(xs) => {
+                xs.len() == 2
+                    && xs.iter().any(|&x| {
+                        matches!(pool.get(x), ExprData::Pow { exp, .. } if is_int_n(exp, -1, pool))
+                    })
+            }
+            ExprData::Add(xs) => {
+                xs.len() >= 2 && xs.iter().all(|&x| func_arg("log", x, pool).is_some())
+            }
+            _ => false,
+        };
+    });
+    found
 }
 
 // ---------------------------------------------------------------------------

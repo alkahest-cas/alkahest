@@ -1908,87 +1908,6 @@ impl Rng {
     }
 }
 
-/// Memoised rigorous ball evaluation (the shared [`IntervalEval`] walks the
-/// expression as a tree).
-fn ball_eval(
-    expr: ExprId,
-    pool: &ExprPool,
-    bind: &HashMap<ExprId, ArbBall>,
-    prec: u32,
-) -> Option<ArbBall> {
-    fn go(
-        e: ExprId,
-        pool: &ExprPool,
-        bind: &HashMap<ExprId, ArbBall>,
-        prec: u32,
-        memo: &mut HashMap<ExprId, Option<ArbBall>>,
-        reg: &crate::primitive::PrimitiveRegistry,
-        depth: u32,
-    ) -> Option<ArbBall> {
-        if let Some(v) = memo.get(&e) {
-            return v.clone();
-        }
-        if depth > 2000 {
-            return None;
-        }
-        let v = match pool.get(e) {
-            ExprData::Integer(n) => Some(ArbBall::from_integer(&n.0, prec)),
-            ExprData::Rational(r) => Some(ArbBall::from_rational(&r.0, prec)),
-            ExprData::Symbol { .. } => match bind.get(&e) {
-                Some(b) => Some(b.clone()),
-                None if crate::eval::symbols::is_real_constant(e, pool) => {
-                    IntervalEval::new(prec).eval(e, pool)
-                }
-                None => None,
-            },
-            ExprData::Add(a) => {
-                let mut acc = ArbBall::from_f64(0.0, prec);
-                for x in a {
-                    acc = acc + go(x, pool, bind, prec, memo, reg, depth + 1)?;
-                }
-                Some(acc)
-            }
-            ExprData::Mul(a) => {
-                let mut acc = ArbBall::from_f64(1.0, prec);
-                for x in a {
-                    acc = acc * go(x, pool, bind, prec, memo, reg, depth + 1)?;
-                }
-                Some(acc)
-            }
-            ExprData::Pow { base, exp } => {
-                let b = go(base, pool, bind, prec, memo, reg, depth + 1)?;
-                match integer_literal(exp, pool) {
-                    Some(n) => Some(b.powi(n)),
-                    None => {
-                        let x = go(exp, pool, bind, prec, memo, reg, depth + 1)?;
-                        Some(b.pow_f(&x))
-                    }
-                }
-            }
-            ExprData::Func { name, args } if !args.is_empty() => {
-                let mut vals = Vec::with_capacity(args.len());
-                for x in args {
-                    vals.push(go(x, pool, bind, prec, memo, reg, depth + 1)?);
-                }
-                reg.numeric_ball(&name, &vals)
-            }
-            _ => {
-                // Piecewise and friends: the shared evaluator.
-                let mut ev = IntervalEval::new(prec);
-                for (k, v) in bind {
-                    ev.bind(*k, v.clone());
-                }
-                ev.eval(e, pool)
-            }
-        };
-        memo.insert(e, v.clone());
-        v
-    }
-    let reg = crate::primitive::builtin();
-    let mut memo = HashMap::new();
-    go(expr, pool, bind, prec, &mut memo, reg, 0)
-}
-
 fn excludes_zero(b: &ArbBall) -> bool {
     b.lo() > 0 || b.hi() < 0
 }
@@ -1997,29 +1916,26 @@ fn tiny(b: &ArbBall) -> bool {
     b.contains(0.0) && b.rad_f64() < 1e-30 && b.mid_f64().abs() < 1e-30
 }
 
-/// Does the sample point satisfy every assumption fact and predicate?
+/// Does the sample point (the bindings of `ev`) satisfy every assumption fact
+/// and predicate?
 fn admissible(
     pool: &ExprPool,
-    bind: &HashMap<ExprId, ArbBall>,
+    ev: &IntervalEval,
     assumptions: Option<&super::assumptions::AssumptionContext>,
 ) -> bool {
     let Some(ctx) = assumptions else {
         return true;
     };
+    let positive = |e: ExprId| ev.eval(e, pool).is_some_and(|b| b.lo() > 0);
+    let nonzero = |e: ExprId| ev.eval(e, pool).is_some_and(|b| excludes_zero(&b));
     for f in ctx.facts() {
         let ok = match f {
-            SideCondition::Positive(e) => {
-                ball_eval(*e, pool, bind, 128).is_some_and(|b| b.lo() > 0)
-            }
-            SideCondition::NonZero(e) => {
-                ball_eval(*e, pool, bind, 128).is_some_and(|b| excludes_zero(&b))
-            }
+            SideCondition::Positive(e) => positive(*e),
+            SideCondition::NonZero(e) => nonzero(*e),
             SideCondition::InDomain(e, d) => match d {
-                Domain::Positive => ball_eval(*e, pool, bind, 128).is_some_and(|b| b.lo() > 0),
-                Domain::NonNegative => ball_eval(*e, pool, bind, 128).is_some_and(|b| b.lo() >= 0),
-                Domain::NonZero => {
-                    ball_eval(*e, pool, bind, 128).is_some_and(|b| excludes_zero(&b))
-                }
+                Domain::Positive => positive(*e),
+                Domain::NonNegative => ev.eval(*e, pool).is_some_and(|b| b.lo() >= 0),
+                Domain::NonZero => nonzero(*e),
                 Domain::Real | Domain::Complex => true,
                 Domain::Integer => false,
             },
@@ -2029,10 +1945,6 @@ fn admissible(
         }
     }
     for &p in ctx.predicates() {
-        let mut ev = IntervalEval::new(128);
-        for (k, v) in bind {
-            ev.bind(*k, v.clone());
-        }
         match ev.eval(p, pool) {
             Some(b) if b.contains(1.0) && !b.contains(0.0) => {}
             _ => return false,
@@ -2186,19 +2098,19 @@ fn numeric_test(
             desc.push(format!("{}={}", pool.display(s), v));
             point.insert(s, v);
         }
-        let ball_at = |prec: u32| -> HashMap<ExprId, ArbBall> {
-            point
-                .iter()
-                .map(|(k, v)| (*k, ArbBall::from_rational(v, prec)))
-                .collect()
+        let ball_at = |prec: u32| -> IntervalEval {
+            let mut ev = IntervalEval::new(prec);
+            for (k, v) in &point {
+                ev.bind(*k, ArbBall::from_rational(v, prec));
+            }
+            ev
         };
         if !admissible(pool, &ball_at(256), assumptions) {
             continue;
         }
         let mut last = None;
         for &prec in sampling.precisions {
-            let b = ball_at(prec);
-            let Some(val) = ball_eval(expr, pool, &b, prec) else {
+            let Some(val) = ball_at(prec).eval(expr, pool) else {
                 break;
             };
             if excludes_zero(&val) {
