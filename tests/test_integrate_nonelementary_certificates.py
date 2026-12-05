@@ -202,3 +202,32 @@ def test_no_certificate_for_anything_with_a_pullback_to_a_solved_integral():
                 if _code(shape) == "E-INT-004":
                     bad.append(shape)
     assert not bad, f"false non-elementarity certificates: {bad}"
+
+
+# ---------------------------------------------------------------------------
+# One algebraic number, two spellings (√8 = 2√2, 4^(1/4) = √2)
+# ---------------------------------------------------------------------------
+
+# Each is `c·(1 + 2x²)·exp(x²)` with `c` algebraic, so `F = c·x·exp(x²)`.  The
+# exp-tower route built "ℚ(√2, √8)" as `ℚ[t]/(t⁴ − 20t² + 36)`, which is
+# `(t² − 2)(t² − 18)` — not a field, and one in which `√8 ≠ 2√2` — and then read
+# its solver's failure as a proof.
+_ONE_NUMBER_TWO_SPELLINGS = [
+    "(sqrt(2)+sqrt(8)*x^2)*exp(x^2)",
+    "(sqrt(3)+sqrt(12)*x^2)*exp(x^2)",
+    "(1+(4^(1/4))^2*x^2)*exp(x^2)",
+    "(4^(1/4)+(4^(1/4))^3*x^2)*exp(x^2)",
+]
+
+
+@pytest.mark.parametrize("src", _ONE_NUMBER_TWO_SPELLINGS)
+def test_no_certificate_over_a_reducible_number_field(src):
+    _verify(src, (-1.3, -0.6, 0.4, 1.1, 1.7))
+
+
+@pytest.mark.parametrize(
+    "src",
+    ["(sqrt(2)+sqrt(8)*x)*exp(x^2)", "(sqrt(2)+sqrt(3)*x)*exp(x^2)"],
+)
+def test_certificates_over_the_corrected_field_survive(src):
+    assert _code(src) == "E-INT-004"

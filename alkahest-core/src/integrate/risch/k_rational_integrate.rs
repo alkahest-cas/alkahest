@@ -456,6 +456,7 @@ mod tests {
         let ext = AlgebraicExtension::SingleSqrt {
             d: 2,
             sqrt_expr: crate::kernel::ExprId(0), // unused by the arithmetic path
+            aliases: Vec::new(),
         };
         (field, ext)
     }

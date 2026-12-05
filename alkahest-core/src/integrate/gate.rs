@@ -907,6 +907,82 @@ pub fn eval_at(expr: ExprId, var: ExprId, x: f64, pool: &ExprPool) -> Option<f64
 }
 
 // ---------------------------------------------------------------------------
+// The routes' internal numeric screen
+// ---------------------------------------------------------------------------
+
+/// The one numeric `d/dx F = f` screen for integration routes that verify their
+/// own candidate before returning it (the tower, radical-substitution,
+/// pull-back, exp-of-algebraic and genus-0 routes).
+///
+/// Each of those routes used to carry a private copy of this loop with its own
+/// grid, its own reading of a non-finite value and its own four-function `f64`
+/// evaluator, and the copies had diverged from the engine gate
+/// ([`super::engine::verify_antiderivative_status`]): positive-only grids, a
+/// NaN comparison that *passed* (`(a − b).abs() > tol` is false for NaN), and a
+/// `continue` on "`F′` is not finite" that let a candidate with a hole in its
+/// domain through.  This applies the engine's rule instead —
+/// `engine::classify_values`, one sample at a time:
+///
+/// * the grid is two-sided: [`super::engine::GATE_X_SAMPLES`] plus the mirror
+///   image of every point in `extra` (a route's own points, e.g. inside
+///   `|x| < 1`);
+/// * a point where `f` is a finite real and `F′` is not **refutes**;
+/// * a point where `f` is not a finite real, or either side cannot be evaluated,
+///   says nothing;
+/// * NaN never agrees with anything;
+/// * at least `quorum` points must agree.
+///
+/// `d` is `F′` (already differentiated and simplified by the caller, so a
+/// route can reuse it); it is evaluated through the registry-backed
+/// interpreter the engine gate uses.  `f` evaluates the integrand — by the same
+/// interpreter for an expression ([`sampled_antiderivative_check`]), or by the
+/// route's own representation when it has no expression for it.
+pub(crate) fn sampled_derivative_check(
+    d: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+    f: &dyn Fn(f64) -> Option<f64>,
+    extra: &[f64],
+    quorum: usize,
+) -> bool {
+    use super::engine::{classify_values, SampleVerdict, GATE_X_SAMPLES};
+    let mut env = std::collections::HashMap::new();
+    let mut agreed = 0_usize;
+    let mirrored = extra.iter().flat_map(|&x| [x, -x]);
+    for xv in GATE_X_SAMPLES.iter().copied().chain(mirrored) {
+        env.insert(var, xv);
+        let dv = crate::jit::eval_interp(d, &env, pool);
+        match classify_values(dv, f(xv)) {
+            SampleVerdict::Agrees => agreed += 1,
+            SampleVerdict::NoInformation => {}
+            SampleVerdict::Disagrees => return false,
+        }
+    }
+    agreed >= quorum
+}
+
+/// [`sampled_derivative_check`] for a candidate `F` and an integrand given as
+/// an expression: differentiates and simplifies `F` itself.
+pub(crate) fn sampled_antiderivative_check(
+    candidate: ExprId,
+    integrand: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+    extra: &[f64],
+    quorum: usize,
+) -> bool {
+    let Ok(df) = crate::diff::diff(candidate, var, pool) else {
+        return false;
+    };
+    let d = simplify(df.value, pool).value;
+    let f = |xv: f64| {
+        let env: std::collections::HashMap<ExprId, f64> = std::iter::once((var, xv)).collect();
+        crate::jit::eval_interp(integrand, &env, pool)
+    };
+    sampled_derivative_check(d, var, pool, &f, extra, quorum)
+}
+
+// ---------------------------------------------------------------------------
 // Fitting — the *propose* half.  Never a reason to emit.
 // ---------------------------------------------------------------------------
 
@@ -1212,6 +1288,32 @@ mod tests {
         (0..=n)
             .map(|i| lo + (hi - lo) * (i as f64) / (n as f64))
             .collect()
+    }
+
+    /// The routes' shared screen: an integrand undefined for `x < 0` is not
+    /// held against a candidate there (no claim to check), while a candidate
+    /// undefined where the integrand is finite is refuted, and so is a `NaN`.
+    #[test]
+    fn route_screen_reads_non_finite_values_like_the_engine() {
+        let (pool, x) = pool_and_x();
+        let sqrt_x = pool.func("sqrt", vec![x]);
+        let x32 = pool.pow(x, pool.rational(3, 2));
+        let f_ok = pool.mul(vec![pool.rational(2, 3), x32]);
+        assert!(sampled_antiderivative_check(f_ok, sqrt_x, x, &pool, &[], 2));
+        // F = log(x + √(x²)) for 1/x: a hole on x < 0.
+        let abs_x = pool.func("sqrt", vec![pool.pow(x, pool.integer(2_i32))]);
+        let hole = pool.func("log", vec![pool.add(vec![x, abs_x])]);
+        let inv_x = pool.pow(x, pool.integer(-1_i32));
+        assert!(!sampled_antiderivative_check(hole, inv_x, x, &pool, &[], 2));
+        // `F′` given directly as NaN everywhere.
+        let nan = pool.func("sqrt", vec![pool.integer(-1_i32)]);
+        let d = pool.add(vec![x, nan]);
+        let f = |xv: f64| Some(xv);
+        assert!(!sampled_derivative_check(d, x, &pool, &f, &[], 1));
+        // Too few agreeing points is not a pass.
+        let only_far = |xv: f64| (xv > 3.0).then_some(xv);
+        assert!(!sampled_derivative_check(x, x, &pool, &only_far, &[], 2));
+        assert!(sampled_derivative_check(x, x, &pool, &only_far, &[], 1));
     }
 
     /// A candidate undefined on part of the domain the caller handed in is

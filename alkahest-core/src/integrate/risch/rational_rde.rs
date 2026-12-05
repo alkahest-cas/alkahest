@@ -446,6 +446,65 @@ impl RdeOutcome {
     }
 }
 
+/// Outcome of a Risch DE solve with coefficients in a number field `K = ℚ(α)`.
+///
+/// The `K`-coefficient solvers ([`solve_rational_rde_k_outcome`],
+/// [`solve_primitive_top_rde_k_outcome`] and
+/// [`super::poly_rde::solve_poly_rde_k_outcome`]) used to return an `Option`
+/// whose `None` meant any of: *proved no solution*, *a leading coefficient was
+/// not invertible* (so `ℚ[t]/(m)` was not a field), *the substitution check
+/// failed*, or *the budget tripped inside a `NumberField` helper*.  Their
+/// callers read every `None` as the first, and turned it into a
+/// `NonElementary` certificate.  This is the [`RdeOutcome`] fix applied to the
+/// `K` copies, with the budget kept apart so it can be propagated rather than
+/// reported as a decline.
+///
+/// Only [`KRdeOutcome::NoSolution`] may become `NonElementary`, and only when
+/// the caller's `NumberField` is a field, i.e. its modulus is irreducible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KRdeOutcome<T> {
+    /// A solution, verified by exact substitution.
+    Solved(T),
+    /// **Proved** (given that the modulus is irreducible): the bounds used were
+    /// complete and the exact linear conditions over `K` are inconsistent.
+    NoSolution,
+    /// Nothing may be concluded.
+    Declined(RdeDecline),
+    /// The budget tripped inside the solve; the caller propagates it.
+    Stopped(crate::budget::BudgetError),
+}
+
+impl<T> KRdeOutcome<T> {
+    /// The solution, if one was found and verified.
+    pub(crate) fn solution(self) -> Option<T> {
+        match self {
+            KRdeOutcome::Solved(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+/// What a failed `NumberField` step (`kpoly_gcd`, `kpoly_divrem`, `inv`, …)
+/// means.  Those helpers return `None` both when the budget trips and when a
+/// leading coefficient is not invertible — which, in `ℚ[t]/(m)`, happens only
+/// when `m` is reducible.  Neither is a statement about the equation.
+pub(crate) fn k_step_failed<T>() -> KRdeOutcome<T> {
+    match crate::budget::tripped() {
+        Some(e) => KRdeOutcome::Stopped(e),
+        None => KRdeOutcome::Declined(RdeDecline::AlgebraicFieldNotProved),
+    }
+}
+
+/// Unwrap a `NumberField` helper's `Option`, or return [`k_step_failed`].
+macro_rules! k_try {
+    ($e:expr) => {
+        match $e {
+            Some(v) => v,
+            None => return k_step_failed(),
+        }
+    };
+}
+
 /// Cap on the positive-integer residue search in [`resonant_denominator`].
 ///
 /// The search is `O(k_max)` monic GCDs; a caller cannot make it unbounded by
@@ -1010,37 +1069,59 @@ pub fn solve_rational_rde_generalized(
 /// bound is exact and an inconsistent/over-determined system correctly certifies
 /// a non-elementary integral over `K` (the residual simple poles are the Ei/Li
 /// part the exp tower cannot express).
+///
+/// # `None` is not a proof
+///
+/// This two-valued shim collapses *"proved no solution"* with *"declined"* (a
+/// non-invertible coefficient, a failed substitution check, a budget trip).
+/// Use `solve_rational_rde_k_outcome` (crate-private) whenever the answer feeds a
+/// non-elementarity certificate.
 pub fn solve_rational_rde_k(
     field: &NumberField,
     f: &KPoly,
     c_num: &KPoly,
     c_den: &KPoly,
 ) -> Option<(KPoly, KPoly)> {
+    solve_rational_rde_k_outcome(field, f, c_num, c_den).solution()
+}
+
+/// [`solve_rational_rde_k`] with the outcome kept apart: see [`KRdeOutcome`].
+///
+/// [`KRdeOutcome::NoSolution`] is returned only for an inconsistent linear
+/// system built from the complete bounds (`f` a polynomial).  A failed
+/// `NumberField` step, a failed substitution check and a budget trip are not
+/// proofs.
+pub(crate) fn solve_rational_rde_k_outcome(
+    field: &NumberField,
+    f: &KPoly,
+    c_num: &KPoly,
+    c_den: &KPoly,
+) -> KRdeOutcome<(KPoly, KPoly)> {
     let c_num = NumberField::kpoly_trim(c_num.clone());
     let c_den = NumberField::kpoly_trim(c_den.clone());
     let one: KPoly = vec![field.from_int(1)];
 
     // c = 0 → v = 0.
     if c_num.is_empty() {
-        return Some((Vec::new(), one));
+        return KRdeOutcome::Solved((Vec::new(), one));
     }
     if c_den.is_empty() {
-        return None; // division by zero — malformed input
+        return KRdeOutcome::Declined(RdeDecline::MalformedInput);
     }
 
     // Reduce c = C/B to lowest terms with B monic.
-    let g = field.kpoly_gcd(&c_num, &c_den)?;
-    let big_c = field.kpoly_div_exact(&c_num, &g)?;
-    let b_raw = field.kpoly_div_exact(&c_den, &g)?;
+    let g = k_try!(field.kpoly_gcd(&c_num, &c_den));
+    let big_c = k_try!(field.kpoly_div_exact(&c_num, &g));
+    let b_raw = k_try!(field.kpoly_div_exact(&c_den, &g));
     let bd = NumberField::kdeg(&b_raw);
-    let lead_inv = field.inv(&b_raw[bd as usize])?;
+    let lead_inv = k_try!(field.inv(&b_raw[bd as usize]));
     let big_b = field.kpoly_scale(&b_raw, &lead_inv);
     let big_c = field.kpoly_scale(&big_c, &lead_inv);
 
     // Denominator bound for v: E = gcd(B, B'). G = B / E.
     let bprime = field.kpoly_deriv(&big_b);
-    let e_poly = field.kpoly_gcd(&big_b, &bprime)?;
-    let g_poly = field.kpoly_div_exact(&big_b, &e_poly)?;
+    let e_poly = k_try!(field.kpoly_gcd(&big_b, &bprime));
+    let g_poly = k_try!(field.kpoly_div_exact(&big_b, &e_poly));
     let eprime = field.kpoly_deriv(&e_poly);
 
     // Polynomial multipliers of the identity  Σ_j n_j·P_j = C·E,
@@ -1085,7 +1166,13 @@ pub fn solve_rational_rde_k(
         .map(|d| NumberField::kcoeff(&target, d as i64))
         .collect();
 
-    let solution = solve_linear_system_k(field, mat, rhs, cols)?;
+    let solution = match solve_linear_system_k(field, mat, rhs, cols) {
+        LinearK::Solved(x) => x,
+        // Both bounds are complete (`f` is a polynomial), so an inconsistent
+        // system over the field `K` is a non-existence proof.
+        LinearK::Inconsistent => return KRdeOutcome::NoSolution,
+        LinearK::NotAField => return k_step_failed(),
+    };
     let n_poly = NumberField::kpoly_trim(solution);
 
     // Verify (N'E − N E' + f N E)·B == C·E².
@@ -1102,17 +1189,17 @@ pub fn solve_rational_rde_k(
     );
     let rhs_check = field.kpoly_mul(&big_c, &field.kpoly_mul(&e_poly, &e_poly));
     if !NumberField::kpoly_eq(&lhs, &rhs_check) {
-        return None;
+        return KRdeOutcome::Declined(RdeDecline::VerificationFailed);
     }
 
     // Reduce v = N/E to lowest terms.
     if n_poly.is_empty() {
-        return Some((Vec::new(), one));
+        return KRdeOutcome::Solved((Vec::new(), one));
     }
-    let gve = field.kpoly_gcd(&n_poly, &e_poly)?;
-    let num = field.kpoly_div_exact(&n_poly, &gve)?;
-    let den = field.kpoly_monic(&field.kpoly_div_exact(&e_poly, &gve)?)?;
-    Some((num, den))
+    let gve = k_try!(field.kpoly_gcd(&n_poly, &e_poly));
+    let num = k_try!(field.kpoly_div_exact(&n_poly, &gve));
+    let den = k_try!(field.kpoly_monic(&k_try!(field.kpoly_div_exact(&e_poly, &gve))));
+    KRdeOutcome::Solved((num, den))
 }
 
 /// Decide Bronstein eq (18) for the primitive (log) case top coefficient.
@@ -1153,6 +1240,13 @@ pub fn solve_rational_rde_k(
 ///
 /// `c_num/c_den = f_d` and `gd_num/gd_den = b'/b`, all `K`-polynomials in `x`.
 #[allow(clippy::type_complexity)]
+///
+/// # `None` is not a proof
+///
+/// This shim folds declines (a non-invertible coefficient, a failed
+/// substitution check, a budget trip) into the same `None` as the proof.  A
+/// certificate must use `solve_primitive_top_rde_k_outcome` and accept only
+/// `KRdeOutcome::NoSolution` (crate-private).
 pub fn solve_primitive_top_rde_k(
     field: &NumberField,
     c_num: &KPoly,
@@ -1161,14 +1255,28 @@ pub fn solve_primitive_top_rde_k(
     gd_den: &KPoly,
     d: i64,
 ) -> Option<Option<KElem>> {
+    solve_primitive_top_rde_k_outcome(field, c_num, c_den, gd_num, gd_den, d).solution()
+}
+
+/// [`solve_primitive_top_rde_k`] with the outcome kept apart: see
+/// [`KRdeOutcome`].  `Solved(Some(e))`, `Solved(None)` mirror the shim's
+/// `Some(Some(e))` / `Some(None)`; only `NoSolution` proves eq (18) unsolvable.
+pub(crate) fn solve_primitive_top_rde_k_outcome(
+    field: &NumberField,
+    c_num: &KPoly,
+    c_den: &KPoly,
+    gd_num: &KPoly,
+    gd_den: &KPoly,
+    d: i64,
+) -> KRdeOutcome<Option<KElem>> {
     let c_num = NumberField::kpoly_trim(c_num.clone());
     let c_den = NumberField::kpoly_trim(c_den.clone());
     if c_den.is_empty() {
-        return None; // malformed input (division by zero)
+        return KRdeOutcome::Declined(RdeDecline::MalformedInput);
     }
     // f_d = 0 ⇒ trivially solvable with e = 0.
     if c_num.is_empty() {
-        return Some(Some(NumberField::k_zero()));
+        return KRdeOutcome::Solved(Some(NumberField::k_zero()));
     }
 
     let gd_num = NumberField::kpoly_trim(gd_num.clone());
@@ -1178,19 +1286,19 @@ pub fn solve_primitive_top_rde_k(
     let dp1 = field.from_int(d + 1);
     let drift_num = field.kpoly_scale(&gd_num, &dp1);
     if drift_num.is_empty() || gd_den.is_empty() {
-        return Some(None);
+        return KRdeOutcome::Solved(None);
     }
 
     // Put f_d and g_drift over a common denominator Bc (monic).
     //   f_d      = c_num/c_den
     //   g_drift  = drift_num/gd_den
     // Common denominator Bc = lcm(c_den, gd_den); numerators rescaled.
-    let g = field.kpoly_gcd(&c_den, &gd_den)?;
-    let cd_over_g = field.kpoly_div_exact(&c_den, &g)?;
-    let gdd_over_g = field.kpoly_div_exact(&gd_den, &g)?;
+    let g = k_try!(field.kpoly_gcd(&c_den, &gd_den));
+    let cd_over_g = k_try!(field.kpoly_div_exact(&c_den, &g));
+    let gdd_over_g = k_try!(field.kpoly_div_exact(&gd_den, &g));
     let bc_raw = field.kpoly_mul(&c_den, &gdd_over_g); // = lcm(c_den, gd_den)
     let bcd = NumberField::kdeg(&bc_raw);
-    let lead_inv = field.inv(&bc_raw[bcd as usize])?;
+    let lead_inv = k_try!(field.inv(&bc_raw[bcd as usize]));
     let bc = field.kpoly_scale(&bc_raw, &lead_inv);
     // f_d  = (c_num·gdd_over_g)/(Bc·lead)   ⇒ scale numerators by lead_inv too.
     let cf = field.kpoly_scale(&field.kpoly_mul(&c_num, &gdd_over_g), &lead_inv);
@@ -1199,8 +1307,8 @@ pub fn solve_primitive_top_rde_k(
 
     // v_d = N/E with E = gcd(Bc, Bc'),  G = Bc/E.
     let bcp = field.kpoly_deriv(&bc);
-    let e_poly = field.kpoly_gcd(&bc, &bcp)?;
-    let g_poly = field.kpoly_div_exact(&bc, &e_poly)?;
+    let e_poly = k_try!(field.kpoly_gcd(&bc, &bcp));
+    let g_poly = k_try!(field.kpoly_div_exact(&bc, &e_poly));
     let eprime = field.kpoly_deriv(&e_poly);
     let ge = field.kpoly_mul(&g_poly, &e_poly);
     let gep = field.kpoly_mul(&g_poly, &eprime);
@@ -1245,7 +1353,11 @@ pub fn solve_primitive_top_rde_k(
         .map(|deg| NumberField::kcoeff(&target, deg as i64))
         .collect();
 
-    let solution = solve_linear_system_k(field, mat, rhs, cols)?;
+    let solution = match solve_linear_system_k(field, mat, rhs, cols) {
+        LinearK::Solved(x) => x,
+        LinearK::Inconsistent => return KRdeOutcome::NoSolution,
+        LinearK::NotAField => return k_step_failed(),
+    };
 
     // Verify: with N = solution[..n_cols], e = solution[n_cols],
     //   (N'·E − N·E')·Bc  ==  (Cf − e·Cg)·E².
@@ -1262,20 +1374,23 @@ pub fn solve_primitive_top_rde_k(
     let rhs_num = field.kpoly_sub(&cf, &field.kpoly_scale(&cg, &e_val));
     let rhs_check = field.kpoly_mul(&rhs_num, &field.kpoly_mul(&e_poly, &e_poly));
     if !NumberField::kpoly_eq(&lhs, &rhs_check) {
-        return None;
+        return KRdeOutcome::Declined(RdeDecline::VerificationFailed);
     }
 
-    Some(Some(e_val))
+    KRdeOutcome::Solved(Some(e_val))
 }
 
 /// Solve `mat · x = rhs` over a number field `K` by Gauss–Jordan elimination.
-/// Returns a particular solution (free variables 0), or `None` if inconsistent.
+/// Returns a particular solution (free variables 0), [`LinearK::Inconsistent`]
+/// when the system has no solution, or [`LinearK::NotAField`] when a nonzero
+/// pivot was not invertible (the modulus is reducible, or the budget tripped
+/// inside `inv` — the caller tells those apart with [`k_step_failed`]).
 fn solve_linear_system_k(
     field: &NumberField,
     mut mat: Vec<Vec<KElem>>,
     mut rhs: Vec<KElem>,
     cols: usize,
-) -> Option<Vec<KElem>> {
+) -> LinearK {
     let rows = mat.len();
     let mut pivot_row_of_col: Vec<Option<usize>> = vec![None; cols];
     let mut row = 0usize;
@@ -1291,7 +1406,9 @@ fn solve_linear_system_k(
         rhs.swap(row, sel);
 
         // Normalise the pivot row.
-        let piv_inv = field.inv(&mat[row][col])?;
+        let Some(piv_inv) = field.inv(&mat[row][col]) else {
+            return LinearK::NotAField;
+        };
         for cell in mat[row][col..cols].iter_mut() {
             *cell = field.mul(cell, &piv_inv);
         }
@@ -1319,7 +1436,7 @@ fn solve_linear_system_k(
     // Consistency: an all-zero row with nonzero rhs has no solution.
     for r in 0..rows {
         if mat[r].iter().all(NumberField::is_zero) && !NumberField::is_zero(&rhs[r]) {
-            return None;
+            return LinearK::Inconsistent;
         }
     }
 
@@ -1329,7 +1446,14 @@ fn solve_linear_system_k(
             x[col] = rhs[*pr].clone();
         }
     }
-    Some(x)
+    LinearK::Solved(x)
+}
+
+/// Result of [`solve_linear_system_k`].
+enum LinearK {
+    Solved(Vec<KElem>),
+    Inconsistent,
+    NotAField,
 }
 
 // ---------------------------------------------------------------------------

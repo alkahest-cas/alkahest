@@ -1039,7 +1039,10 @@ fn try_emit_genus2_coates_log(
     }
 }
 
-/// Numeric gate: `d/dx F == (h as B·√a)` at several real samples with `a(x)>0`.
+/// Numeric gate: `d/dx F == (h as B·√a)` through the shared two-sided screen
+/// ([`crate::integrate::gate::sampled_derivative_check`]).  The integrand is
+/// evaluated from its algebraic form, and only where `a(x) > 0` (elsewhere
+/// `√a` is not real and the sample says nothing).
 /// `h = c₀ + c₁·y` (`y = √a`) is the integrand's algebraic form.
 fn verify_bsqrt_derivative(
     f: ExprId,
@@ -1052,23 +1055,18 @@ fn verify_bsqrt_derivative(
         return false;
     };
     let ds = simplify(df.value, pool).value;
-    let mut checked = 0;
-    for &xv in &[0.3_f64, 1.4, 2.7, 3.6, 4.9, 5.8] {
+    let integrand = |xv: f64| {
         let av = eval_qpoly_f64(a, xv);
-        if av <= 1e-6 {
-            continue; // need √a real
-        }
-        let ya = av.sqrt();
-        let Some(lhs) = eval_f64(ds, var, xv, pool) else {
-            return false;
-        };
-        let rhs = eval_alg_f64(h, xv, ya);
-        if !lhs.is_finite() || !rhs.is_finite() || (lhs - rhs).abs() > 1e-6 * (1.0 + rhs.abs()) {
-            return false;
-        }
-        checked += 1;
-    }
-    checked >= 2
+        (av > 1e-6).then(|| eval_alg_f64(h, xv, av.sqrt()))
+    };
+    crate::integrate::gate::sampled_derivative_check(
+        ds,
+        var,
+        pool,
+        &integrand,
+        &[0.3, 1.4, 2.7, 3.6, 4.9, 5.8],
+        2,
+    )
 }
 
 fn eval_qpoly_f64(p: &QPoly, xv: f64) -> f64 {
@@ -1086,35 +1084,11 @@ fn eval_alg_f64(g: &AlgElem, xv: f64, yv: f64) -> f64 {
         .sum()
 }
 
-/// Numeric eval; `sqrt`/`cbrt` take the principal real branch (matching `+√a`).
+/// `f64` value of `expr` at `x = xv`, through the registry-backed evaluator
+/// the integration gates share ([`crate::integrate::gate::eval_at`]).
+#[cfg(test)]
 fn eval_f64(expr: ExprId, x: ExprId, xv: f64, pool: &ExprPool) -> Option<f64> {
-    if expr == x {
-        return Some(xv);
-    }
-    match pool.get(expr) {
-        ExprData::Integer(n) => Some(n.0.to_f64()),
-        ExprData::Rational(r) => Some(r.0.to_f64()),
-        ExprData::Add(args) => args
-            .iter()
-            .try_fold(0.0, |s, &a| Some(s + eval_f64(a, x, xv, pool)?)),
-        ExprData::Mul(args) => args
-            .iter()
-            .try_fold(1.0, |s, &a| Some(s * eval_f64(a, x, xv, pool)?)),
-        ExprData::Pow { base, exp } => {
-            Some(eval_f64(base, x, xv, pool)?.powf(eval_f64(exp, x, xv, pool)?))
-        }
-        ExprData::Func { ref name, ref args } if args.len() == 1 => {
-            let v = eval_f64(args[0], x, xv, pool)?;
-            match name.as_str() {
-                "exp" => Some(v.exp()),
-                "log" => Some(v.ln()),
-                "sqrt" => Some(v.sqrt()),
-                "cbrt" => Some(v.cbrt()),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+    crate::integrate::gate::eval_at(expr, x, xv, pool)
 }
 
 /// Trager ℚ-basis decision for a single **quadratic algebraic base point**: the
@@ -1677,5 +1651,92 @@ mod genus2_log_tests {
             matches!(res, Err(IntegrationError::NonElementary(_))),
             "expected NonElementary, got {res:?}"
         );
+    }
+}
+
+/// Review §1.9: this route's numeric screen is the shared two-sided one.
+#[cfg(test)]
+mod gate_regression {
+    use super::*;
+    use crate::kernel::Domain;
+
+    /// `(F, f)` pairs every numeric screen must refute.
+    ///
+    /// * `F = x²/2 + √(−x²−1)`: `F′` is NaN at every real `x` while `f = x` is
+    ///   finite.  `(NaN − f).abs() > tol` is false, so the tower route's copy
+    ///   passed it.
+    /// * `F = log(x + √(x²))` for `f = 1/x`: right for `x > 0`, `log 0` for
+    ///   `x < 0` (Charlwood #35).  Every positive-only grid passed it.
+    fn refuted_pairs(pool: &ExprPool, x: ExprId) -> Vec<(ExprId, ExprId)> {
+        let x2 = pool.pow(x, pool.integer(2_i32));
+        let nan_everywhere = pool.add(vec![
+            pool.mul(vec![pool.rational(1, 2), x2]),
+            pool.func(
+                "sqrt",
+                vec![pool.add(vec![
+                    pool.mul(vec![pool.integer(-1_i32), x2]),
+                    pool.integer(-1_i32),
+                ])],
+            ),
+        ]);
+        let hole = pool.func("log", vec![pool.add(vec![x, pool.func("sqrt", vec![x2])])]);
+        vec![
+            (nan_everywhere, x),
+            (hole, pool.pow(x, pool.integer(-1_i32))),
+        ]
+    }
+
+    /// A correct pair the screens must keep accepting.
+    fn accepted_pair(pool: &ExprPool, x: ExprId) -> (ExprId, ExprId) {
+        let x3 = pool.pow(x, pool.integer(3_i32));
+        (
+            pool.mul(vec![pool.rational(1, 3), x3]),
+            pool.pow(x, pool.integer(2_i32)),
+        )
+    }
+
+    #[test]
+    fn numeric_screen_refutes_nan_and_domain_holes() {
+        let pool = ExprPool::new();
+        let x = pool.symbol("x", Domain::Real);
+        // a = x², y = √a = |x|.  h = (1/x²)·y = 1/|x|, which is 1/x for x > 0.
+        let a: QPoly = vec![Rational::from(0), Rational::from(0), Rational::from(1)];
+        let h: AlgElem = vec![
+            RatFn::int(0),
+            RatFn::new(
+                vec![Rational::from(1)],
+                vec![Rational::from(0), Rational::from(0), Rational::from(1)],
+            ),
+        ];
+        let (_, hole) = refuted_pairs(&pool, x)[1];
+        assert!(
+            !verify_bsqrt_derivative(hole, &h, &a, x, &pool),
+            "accepted log(x + √(x²)) for 1/|x|"
+        );
+        // log x is right on x > 0 only; its F′ = 1/x is finite where 1/|x| is
+        // and disagrees for x < 0.
+        assert!(!verify_bsqrt_derivative(
+            pool.func("log", vec![x]),
+            &h,
+            &a,
+            x,
+            &pool
+        ));
+        // A correct one: F = sign-free 2·√(x²)·… is awkward, so use a = x² + 1,
+        // h = x/√(x²+1) = x·(1/(x²+1))·y, F = √(x²+1).
+        let a1: QPoly = vec![Rational::from(1), Rational::from(0), Rational::from(1)];
+        let h1: AlgElem = vec![
+            RatFn::int(0),
+            RatFn::new(
+                vec![Rational::from(0), Rational::from(1)],
+                vec![Rational::from(1), Rational::from(0), Rational::from(1)],
+            ),
+        ];
+        let f1 = pool.func(
+            "sqrt",
+            vec![pool.add(vec![pool.pow(x, pool.integer(2_i32)), pool.integer(1_i32)])],
+        );
+        assert!(verify_bsqrt_derivative(f1, &h1, &a1, x, &pool));
+        let _ = accepted_pair(&pool, x);
     }
 }

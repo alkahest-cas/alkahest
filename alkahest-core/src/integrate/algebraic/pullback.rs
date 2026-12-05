@@ -251,41 +251,24 @@ fn divmod(n: i64, k: i64) -> (i64, i64) {
     (q, r)
 }
 
-/// Numeric gate: `d/dx F = f` at real samples where both sides evaluate.
-///
-/// Uses the interpreter over the primitive registry, so an `asin`/`atan`/
-/// `EllipticF` answer is checked as readily as a logarithmic one.  At least
-/// three agreeing samples are required, and any disagreement — not just a
-/// shortage of samples — rejects.
+/// Numeric gate: the shared two-sided screen
+/// ([`crate::integrate::gate::sampled_antiderivative_check`]), registry-backed
+/// so an `asin`/`atan`/`EllipticF` answer is checked as readily as a
+/// logarithmic one.  This route's points are spread across both `|x| < 1` and
+/// `|x| > 1` — `√(1−x⁴)` is real only on the first, `√(x⁴−1)` only on the
+/// second — and are mirrored to `x < 0`.  At least three agreeing samples are
+/// required; a disagreement, or `F′` non-finite where `f` is finite, rejects.
 fn verify(f: ExprId, integrand: ExprId, var: ExprId, pool: &ExprPool) -> bool {
-    let Ok(df) = crate::diff::diff(f, var, pool) else {
-        return false;
-    };
-    let d = simplify(df.value, pool).value;
-    let mut checked = 0;
-    // Spread across both `|x| < 1` and `|x| > 1`: `√(1−x⁴)` is real only on the
-    // first, `√(x⁴−1)` only on the second, and three usable samples are needed
-    // either way.
-    for &xv in &[
-        0.13_f64, 0.29, 0.41, 0.57, 0.68, 0.83, 1.15, 1.4, 1.7, 2.3, 3.1, 4.2,
-    ] {
-        let mut env = HashMap::new();
-        env.insert(var, xv);
-        let (Some(lhs), Some(rhs)) = (
-            crate::jit::eval_interp(d, &env, pool),
-            crate::jit::eval_interp(integrand, &env, pool),
-        ) else {
-            continue;
-        };
-        if !lhs.is_finite() || !rhs.is_finite() {
-            continue;
-        }
-        if (lhs - rhs).abs() > 1e-7 * (1.0 + rhs.abs()) {
-            return false;
-        }
-        checked += 1;
-    }
-    checked >= 3
+    crate::integrate::gate::sampled_antiderivative_check(
+        f,
+        integrand,
+        var,
+        pool,
+        &[
+            0.13, 0.29, 0.41, 0.57, 0.68, 0.83, 1.15, 1.4, 1.7, 2.3, 3.1, 4.2,
+        ],
+        3,
+    )
 }
 
 #[cfg(test)]
@@ -437,5 +420,63 @@ mod tests {
             matches!(res, Err(IntegrationError::NonElementary(_))),
             "∫x dx/√(1−x⁶) must stay NonElementary; got {res:?}"
         );
+    }
+}
+
+/// Review §1.9: this route's numeric screen is the shared two-sided one.
+#[cfg(test)]
+mod gate_regression {
+    use super::*;
+    use crate::kernel::Domain;
+
+    /// `(F, f)` pairs every numeric screen must refute.
+    ///
+    /// * `F = x²/2 + √(−x²−1)`: `F′` is NaN at every real `x` while `f = x` is
+    ///   finite.  `(NaN − f).abs() > tol` is false, so the tower route's copy
+    ///   passed it.
+    /// * `F = log(x + √(x²))` for `f = 1/x`: right for `x > 0`, `log 0` for
+    ///   `x < 0` (Charlwood #35).  Every positive-only grid passed it.
+    fn refuted_pairs(pool: &ExprPool, x: ExprId) -> Vec<(ExprId, ExprId)> {
+        let x2 = pool.pow(x, pool.integer(2_i32));
+        let nan_everywhere = pool.add(vec![
+            pool.mul(vec![pool.rational(1, 2), x2]),
+            pool.func(
+                "sqrt",
+                vec![pool.add(vec![
+                    pool.mul(vec![pool.integer(-1_i32), x2]),
+                    pool.integer(-1_i32),
+                ])],
+            ),
+        ]);
+        let hole = pool.func("log", vec![pool.add(vec![x, pool.func("sqrt", vec![x2])])]);
+        vec![
+            (nan_everywhere, x),
+            (hole, pool.pow(x, pool.integer(-1_i32))),
+        ]
+    }
+
+    /// A correct pair the screens must keep accepting.
+    fn accepted_pair(pool: &ExprPool, x: ExprId) -> (ExprId, ExprId) {
+        let x3 = pool.pow(x, pool.integer(3_i32));
+        (
+            pool.mul(vec![pool.rational(1, 3), x3]),
+            pool.pow(x, pool.integer(2_i32)),
+        )
+    }
+
+    #[test]
+    fn numeric_screen_refutes_nan_and_domain_holes() {
+        let pool = ExprPool::new();
+        let x = pool.symbol("x", Domain::Real);
+        for (big_f, f) in refuted_pairs(&pool, x) {
+            assert!(
+                !verify(big_f, f, x, &pool),
+                "accepted F = {} for f = {}",
+                pool.display(big_f),
+                pool.display(f)
+            );
+        }
+        let (big_f, f) = accepted_pair(&pool, x);
+        assert!(verify(big_f, f, x, &pool));
     }
 }

@@ -64,11 +64,12 @@ use super::number_field::{KElem, KPoly, NumberField};
 use super::poly_rde::{
     apply_const, contains_subexpr, degree, expr_to_qpoly, is_free_of_var, poly_add, poly_deriv,
     poly_mul, poly_one, poly_scale, poly_zero, qpoly_to_expr, rational_to_expr, solve_poly_rde,
-    solve_poly_rde_k, split_const_factor, trim, QPoly,
+    solve_poly_rde_k_outcome, split_const_factor, trim, QPoly,
 };
 use super::rational_rde::{
     expr_to_qrational, poly_gcd, poly_sub, solve_rational_rde_checked,
-    solve_rational_rde_generalized_checked, solve_rational_rde_k, RdeDecline, RdeOutcome,
+    solve_rational_rde_generalized_checked, solve_rational_rde_k_outcome, KRdeOutcome, RdeDecline,
+    RdeOutcome,
 };
 use super::tower::{decompose_wrt_exp, poly_degree, TowerLevel};
 
@@ -941,8 +942,8 @@ fn integrate_single_exp_term(
 
         // Polynomial coefficient over ℚ(√d).
         if let Some(c_kpoly) = expr_to_kpoly(c_rest, var, sqrt_expr, &field, pool) {
-            return match solve_poly_rde_k(&field, k, &deta_k, &c_kpoly) {
-                Some(v) => {
+            return match solve_poly_rde_k_outcome(&field, k, &deta_k, &c_kpoly) {
+                KRdeOutcome::Solved(v) => {
                     let v_expr = kpoly_to_expr_alg(&v, var, sqrt_expr, pool);
                     let core = build_v_times_exp(v_expr, exp_k_eta, pool);
                     let result = apply_const(k_const, core, pool);
@@ -953,7 +954,11 @@ fn integrate_single_exp_term(
                     ));
                     Ok(result)
                 }
-                None => Err(non_elementary()),
+                KRdeOutcome::NoSolution => Err(non_elementary()),
+                KRdeOutcome::Declined(reason) => {
+                    Err(rde_declined(&reason, &rde_context(c_expr, k, eta, pool)))
+                }
+                KRdeOutcome::Stopped(e) => Err(e.into()),
             };
         }
 
@@ -961,8 +966,8 @@ fn integrate_single_exp_term(
         if let Some((c_num, c_den)) = expr_to_krational(c_rest, var, sqrt_expr, &field, pool) {
             // f = k·η' embedded in K.
             let f_k = field.kpoly_scale(&deta_k, &field.from_int(k));
-            return match solve_rational_rde_k(&field, &f_k, &c_num, &c_den) {
-                Some((v_num, v_den)) => {
+            return match solve_rational_rde_k_outcome(&field, &f_k, &c_num, &c_den) {
+                KRdeOutcome::Solved((v_num, v_den)) => {
                     let v_expr = build_krational(&v_num, &v_den, var, sqrt_expr, pool);
                     let core = build_v_times_exp(v_expr, exp_k_eta, pool);
                     let result = apply_const(k_const, core, pool);
@@ -973,7 +978,11 @@ fn integrate_single_exp_term(
                     ));
                     Ok(result)
                 }
-                None => Err(non_elementary()),
+                KRdeOutcome::NoSolution => Err(non_elementary()),
+                KRdeOutcome::Declined(reason) => {
+                    Err(rde_declined(&reason, &rde_context(c_expr, k, eta, pool)))
+                }
+                KRdeOutcome::Stopped(e) => Err(e.into()),
             };
         }
     }
@@ -987,8 +996,8 @@ fn integrate_single_exp_term(
 
         // Polynomial K-coefficient.
         if let Some(c_kpoly) = expr_to_kpoly_general(c_rest, var, &gens, &field, pool) {
-            return match solve_poly_rde_k(&field, k, &deta_k, &c_kpoly) {
-                Some(v) => {
+            return match solve_poly_rde_k_outcome(&field, k, &deta_k, &c_kpoly) {
+                KRdeOutcome::Solved(v) => {
                     let v_expr = kpoly_to_expr_ext(&v, var, &ext, pool);
                     let core = build_v_times_exp(v_expr, exp_k_eta, pool);
                     let result = apply_const(k_const, core, pool);
@@ -999,15 +1008,19 @@ fn integrate_single_exp_term(
                     ));
                     Ok(result)
                 }
-                None => Err(non_elementary()),
+                KRdeOutcome::NoSolution => Err(non_elementary()),
+                KRdeOutcome::Declined(reason) => {
+                    Err(rde_declined(&reason, &rde_context(c_expr, k, eta, pool)))
+                }
+                KRdeOutcome::Stopped(e) => Err(e.into()),
             };
         }
 
         // Rational K-coefficient.
         if let Some((c_num, c_den)) = expr_to_krational_general(c_rest, var, &gens, &field, pool) {
             let f_k = field.kpoly_scale(&deta_k, &field.from_int(k));
-            return match solve_rational_rde_k(&field, &f_k, &c_num, &c_den) {
-                Some((v_num, v_den)) => {
+            return match solve_rational_rde_k_outcome(&field, &f_k, &c_num, &c_den) {
+                KRdeOutcome::Solved((v_num, v_den)) => {
                     let v_expr = build_krational_ext(&v_num, &v_den, var, &ext, pool);
                     let core = build_v_times_exp(v_expr, exp_k_eta, pool);
                     let result = apply_const(k_const, core, pool);
@@ -1018,7 +1031,11 @@ fn integrate_single_exp_term(
                     ));
                     Ok(result)
                 }
-                None => Err(non_elementary()),
+                KRdeOutcome::NoSolution => Err(non_elementary()),
+                KRdeOutcome::Declined(reason) => {
+                    Err(rde_declined(&reason, &rde_context(c_expr, k, eta, pool)))
+                }
+                KRdeOutcome::Stopped(e) => Err(e.into()),
             };
         }
     }
@@ -1262,27 +1279,156 @@ fn build_v_times_exp(v_expr: ExprId, exp_k_eta: ExprId, pool: &ExprPool) -> Expr
 // ---------------------------------------------------------------------------
 
 /// Describes an algebraic extension ℚ(α) detected in a coefficient expression.
+///
+/// Every variant is a **field**: the minimal polynomial it implies is
+/// irreducible over ℚ (see [`detect_algebraic_extension`]).  The `K`-coefficient
+/// RDE solvers' "no solution" is a proof only over a field.
 #[derive(Debug, Clone)]
 pub(super) enum AlgebraicExtension {
-    /// ℚ(√d) — handled by the existing single-sqrt path; included for completeness.
-    SingleSqrt { d: i64, sqrt_expr: ExprId },
-    /// ℚ(√a, √b) with primitive element α = √a+√b,
+    /// ℚ(√d), `d > 1` squarefree.
+    SingleSqrt {
+        d: i64,
+        sqrt_expr: ExprId,
+        /// Other radicals of the input that are rational multiples of `√d`.
+        aliases: Vec<RadicalAlias>,
+    },
+    /// ℚ(√a, √b), `1 < a < b` squarefree (so `a·b` is not a square and the
+    /// degree is 4), with primitive element α = √a+√b and
     /// minimal polynomial t⁴ − 2(a+b)t² + (a−b)².
     CompositumTwoSqrts {
         a: i64,
         b: i64,
         sqrt_a: ExprId,
         sqrt_b: ExprId,
+        /// Other radicals that are rational multiples of `√a` (`gen = 0`) or
+        /// `√b` (`gen = 1`).
+        aliases: Vec<RadicalAlias>,
     },
-    /// ℚ(n^(1/m)) with minimal polynomial t^m − n.
-    NthRoot { n: i64, m: u32, root_expr: ExprId },
+    /// ℚ(n^(1/m)), `m ≥ 3`, with `t^m − n` irreducible over ℚ.
+    NthRoot {
+        n: i64,
+        m: u32,
+        root_expr: ExprId,
+        /// Other radicals that are rational multiples of `n^(1/m)`.
+        aliases: Vec<RadicalAlias>,
+    },
+}
+
+/// A radical in the input written differently from the extension's generator:
+/// `expr = scale · generator[gen]` (e.g. `√8 = 2·√2`, `4^(1/4) = 1·√2`).
+#[derive(Debug, Clone)]
+pub(super) struct RadicalAlias {
+    pub(super) expr: ExprId,
+    pub(super) gen: usize,
+    pub(super) scale: i64,
+}
+
+/// A real radical `n^(1/m)` (`n > 1` an integer, not a perfect `m`-th power)
+/// rewritten as `c · s^(1/m′)` with `m′ | m`, `t^{m′} − s` irreducible over ℚ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CanonicalRadical {
+    c: i64,
+    s: i64,
+    m: u32,
+}
+
+/// Trial-division factorisation of `n > 1`, or `None` when a cofactor too large
+/// to certify prime is left over (the caller then declines).
+fn factor_small(mut n: i64) -> Option<Vec<(i64, u32)>> {
+    const TRIAL_LIMIT: i64 = 100_000;
+    let mut out = Vec::new();
+    let mut p = 2_i64;
+    while p <= TRIAL_LIMIT && p.saturating_mul(p) <= n {
+        if n % p == 0 {
+            let mut e = 0;
+            while n % p == 0 {
+                n /= p;
+                e += 1;
+            }
+            out.push((p, e));
+        }
+        p += if p == 2 { 1 } else { 2 };
+    }
+    if n > 1 {
+        // Every prime ≤ min(TRIAL_LIMIT, √n) has been divided out, so `n` is
+        // prime when `n < (TRIAL_LIMIT+1)²` or when the loop ran to `√n`.
+        if p.saturating_mul(p) <= n {
+            return None;
+        }
+        out.push((n, 1));
+    }
+    Some(out)
+}
+
+/// Rewrite `n^(1/m)` as `c · s^(1/m′)` with the minimal polynomial `t^{m′} − s`
+/// of `s^(1/m′)` irreducible over ℚ.  `None` when that cannot be established
+/// (factorisation too large, overflow) or the radical is rational.
+///
+/// Irreducibility is Capelli's theorem: for `s > 0`, `t^{m′} − s` is reducible
+/// over ℚ iff `s` is a `p`-th power for some prime `p | m′` (the `−4c⁴` case
+/// needs `s < 0`).  Dividing `m` and every exponent of `n` by their common gcd,
+/// then pulling out `m′`-th powers, leaves no prime of `m′` dividing every
+/// exponent of `s`; the check is repeated anyway rather than trusted.
+fn canonical_radical(n: i64, m: u32) -> Option<CanonicalRadical> {
+    if n <= 1 || m < 2 {
+        return None;
+    }
+    let fac = factor_small(n)?;
+    let gcd = |mut a: u32, mut b: u32| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let g = fac.iter().fold(m, |g, &(_, e)| gcd(g, e));
+    let m2 = m / g;
+    if m2 < 2 {
+        return None; // rational radical
+    }
+    let (mut c, mut s) = (1_i64, 1_i64);
+    let mut s_exps = Vec::new();
+    for &(p, e) in &fac {
+        let e = e / g;
+        c = c.checked_mul(p.checked_pow(e / m2)?)?;
+        s = s.checked_mul(p.checked_pow(e % m2)?)?;
+        if e % m2 != 0 {
+            s_exps.push(e % m2);
+        }
+    }
+    if s == 1 {
+        return None;
+    }
+    // Capelli: no prime p | m2 divides every exponent of s.
+    let mut q = m2;
+    let mut prime = 2;
+    while q > 1 {
+        if q % prime == 0 {
+            if s_exps.iter().all(|&e| e % prime == 0) {
+                return None;
+            }
+            while q % prime == 0 {
+                q /= prime;
+            }
+        }
+        prime += 1;
+    }
+    Some(CanonicalRadical { c, s, m: m2 })
 }
 
 /// Scan `expr` for algebraic generators (sqrts and n-th roots of integer
 /// constants) and classify them into an `AlgebraicExtension` variant.
 ///
-/// Returns `None` when no radical is found or the combination is too complex
-/// (three or more distinct generators, or mixed sqrt+nth-root types).
+/// Radicals are first brought to the canonical form `c · s^(1/m′)` of
+/// [`canonical_radical`], so `√8` and `√2` (or `4^(1/4)` and `√2`) are one
+/// generator, and every variant built is a genuine field.  Building
+/// `ℚ[t]/(t⁴ − 20t² + 36)` for `√2, √8` — which is `(t²−2)(t²−18)`, not a
+/// field, and in which `√8 ≠ 2√2` — used to make the K-coefficient RDE solver
+/// fail and its caller report the elementary
+/// `∫ (√2 + √8·x²)·exp(x²) dx = √2·x·exp(x²)` as non-elementary.
+///
+/// Returns `None` when no radical is found, the combination is too complex
+/// (three or more distinct generators, or mixed sqrt+nth-root types), or a
+/// radicand could not be canonicalised.
 pub(super) fn detect_algebraic_extension(
     expr: ExprId,
     pool: &ExprPool,
@@ -1291,44 +1437,81 @@ pub(super) fn detect_algebraic_extension(
     let mut nth_roots: Vec<(i64, u32, ExprId)> = Vec::new();
     scan_algebraic_gens(expr, pool, &mut sqrts, &mut nth_roots);
 
-    // Deduplicate by radicand.
-    let mut dsqrts: Vec<(i64, ExprId)> = Vec::new();
+    // (expr, canonical form) for every radical found.
+    let mut found: Vec<(ExprId, CanonicalRadical)> = Vec::new();
     for (d, e) in sqrts {
-        if !dsqrts.iter().any(|(dd, _)| *dd == d) {
-            dsqrts.push((d, e));
-        }
+        found.push((e, canonical_radical(d, 2)?));
     }
-    let mut droots: Vec<(i64, u32, ExprId)> = Vec::new();
     for (n, m, e) in nth_roots {
-        if !droots.iter().any(|(nn, mm, _)| *nn == n && *mm == m) {
-            droots.push((n, m, e));
-        }
+        found.push((e, canonical_radical(n, m)?));
+    }
+    if found.is_empty() {
+        return None;
     }
 
-    match (dsqrts.len(), droots.len()) {
-        (0, 0) => None,
-        (1, 0) => {
-            let (d, sqrt_expr) = dsqrts[0];
-            Some(AlgebraicExtension::SingleSqrt { d, sqrt_expr })
+    // Distinct generators `(s, m′)`, in order of first appearance.
+    let mut gens: Vec<(i64, u32)> = Vec::new();
+    for (_, r) in &found {
+        if !gens.contains(&(r.s, r.m)) {
+            gens.push((r.s, r.m));
         }
-        (2, 0) => {
-            let (mut a, mut sqrt_a) = dsqrts[0];
-            let (mut b, mut sqrt_b) = dsqrts[1];
-            // Canonical: a < b.
-            if a > b {
-                std::mem::swap(&mut a, &mut b);
-                std::mem::swap(&mut sqrt_a, &mut sqrt_b);
-            }
+    }
+    // The expression naming generator `(s, m′)`: an input radical equal to it
+    // (`c = 1`) when there is one, so the output keeps the user's spelling.
+    let name = |s: i64, m: u32| -> ExprId {
+        found
+            .iter()
+            .find(|(_, r)| r.s == s && r.m == m && r.c == 1)
+            .map(|(e, _)| *e)
+            .unwrap_or_else(|| {
+                if m == 2 {
+                    pool.func("sqrt", vec![pool.integer(s)])
+                } else {
+                    pool.pow(pool.integer(s), pool.rational(1, m))
+                }
+            })
+    };
+    let aliases = |gens: &[(i64, u32)]| -> Vec<RadicalAlias> {
+        found
+            .iter()
+            .map(|(e, r)| RadicalAlias {
+                expr: *e,
+                gen: gens.iter().position(|g| *g == (r.s, r.m)).unwrap_or(0),
+                scale: r.c,
+            })
+            .collect()
+    };
+
+    let all_sqrt = gens.iter().all(|&(_, m)| m == 2);
+    match (gens.len(), all_sqrt) {
+        (1, true) => {
+            let d = gens[0].0;
+            Some(AlgebraicExtension::SingleSqrt {
+                d,
+                sqrt_expr: name(d, 2),
+                aliases: aliases(&gens),
+            })
+        }
+        (2, true) => {
+            // Canonical: a < b.  Distinct squarefree a, b ⇒ a·b is not a square.
+            gens.sort();
+            let (a, b) = (gens[0].0, gens[1].0);
             Some(AlgebraicExtension::CompositumTwoSqrts {
                 a,
                 b,
-                sqrt_a,
-                sqrt_b,
+                sqrt_a: name(a, 2),
+                sqrt_b: name(b, 2),
+                aliases: aliases(&gens),
             })
         }
-        (0, 1) => {
-            let (n, m, root_expr) = droots[0];
-            Some(AlgebraicExtension::NthRoot { n, m, root_expr })
+        (1, false) => {
+            let (n, m) = gens[0];
+            Some(AlgebraicExtension::NthRoot {
+                n,
+                m,
+                root_expr: name(n, m),
+                aliases: aliases(&gens),
+            })
         }
         _ => None, // Three+ generators, or mixed sqrt+nth-root: out of scope.
     }
@@ -1422,7 +1605,11 @@ pub(super) fn build_field_and_gens(
     ext: &AlgebraicExtension,
 ) -> (NumberField, Vec<(ExprId, KElem)>) {
     match ext {
-        AlgebraicExtension::SingleSqrt { d, sqrt_expr } => {
+        AlgebraicExtension::SingleSqrt {
+            d,
+            sqrt_expr,
+            aliases,
+        } => {
             let field = NumberField::new(vec![
                 rug::Rational::from(-d),
                 rug::Rational::from(0),
@@ -1430,13 +1617,15 @@ pub(super) fn build_field_and_gens(
             ]);
             // √d ↦ K-element [0, 1] in ℚ[t]/(t²−d).
             let kelem = vec![rug::Rational::from(0), rug::Rational::from(1)];
-            (field, vec![(*sqrt_expr, kelem)])
+            let gens = with_aliases(vec![(*sqrt_expr, kelem)], aliases);
+            (field, gens)
         }
         AlgebraicExtension::CompositumTwoSqrts {
             a,
             b,
             sqrt_a,
             sqrt_b,
+            aliases,
         } => {
             let a = *a;
             let b = *b;
@@ -1463,9 +1652,15 @@ pub(super) fn build_field_and_gens(
                 rug::Rational::from(0),
                 rug::Rational::from(1) / two_ab,
             ];
-            (field, vec![(*sqrt_a, kelem_a), (*sqrt_b, kelem_b)])
+            let gens = with_aliases(vec![(*sqrt_a, kelem_a), (*sqrt_b, kelem_b)], aliases);
+            (field, gens)
         }
-        AlgebraicExtension::NthRoot { n, m, root_expr } => {
+        AlgebraicExtension::NthRoot {
+            n,
+            m,
+            root_expr,
+            aliases,
+        } => {
             let n = *n;
             let m = *m;
             // ℚ[t]/(t^m − n).
@@ -1476,9 +1671,26 @@ pub(super) fn build_field_and_gens(
             // n^(1/m) ↦ K-element [0, 1, 0, …, 0] in ℚ[t]/(t^m−n).
             let mut kelem = vec![rug::Rational::from(0); m as usize];
             kelem[1] = rug::Rational::from(1);
-            (field, vec![(*root_expr, kelem)])
+            let gens = with_aliases(vec![(*root_expr, kelem)], aliases);
+            (field, gens)
         }
     }
+}
+
+/// Append `alias.expr ↦ alias.scale · generator[alias.gen]` to `gens`.
+fn with_aliases(mut gens: Vec<(ExprId, KElem)>, aliases: &[RadicalAlias]) -> Vec<(ExprId, KElem)> {
+    for al in aliases {
+        if gens.iter().any(|(e, _)| *e == al.expr) {
+            continue;
+        }
+        let Some((_, base)) = gens.get(al.gen) else {
+            continue;
+        };
+        let scale = rug::Rational::from(al.scale);
+        let kelem = base.iter().map(|c| c.clone() * &scale).collect();
+        gens.push((al.expr, kelem));
+    }
+    gens
 }
 
 // ---------------------------------------------------------------------------
@@ -1667,6 +1879,7 @@ pub(super) fn kelem_to_expr_ext(e: &KElem, ext: &AlgebraicExtension, pool: &Expr
             b,
             sqrt_a,
             sqrt_b,
+            ..
         } => {
             // K-element [n₀, n₁, n₂, n₃] in ℚ(α), α = √a+√b.
             // Back-substitute: α=√a+√b, α²=(a+b)+2√(ab), α³=(a+3b)√a+(3a+b)√b.
@@ -4778,5 +4991,182 @@ mod verification {
         if is_perfect_square(d) {
             assert!(d >= 0);
         }
+    }
+}
+
+/// Review §1.1: a "number field" built from a reducible polynomial, and a
+/// K-coefficient solver whose every `None` was read as a proof.
+#[cfg(test)]
+mod reducible_field_tests {
+    use super::*;
+    use crate::integrate::engine::{integrate, IntegrationError};
+    use crate::kernel::Domain;
+    use rug::Rational;
+
+    fn parse(src: &str, pool: &ExprPool) -> (ExprId, ExprId) {
+        let mut syms = std::collections::HashMap::new();
+        let x = pool.symbol("x", Domain::Real);
+        syms.insert("x".to_string(), x);
+        (crate::parse::parse(src, pool, &mut syms).expect("parse"), x)
+    }
+
+    /// `d/dx F = f` at a two-sided grid, through the registry evaluator.
+    fn assert_verifies(f: ExprId, big_f: ExprId, x: ExprId, pool: &ExprPool) {
+        let d = crate::simplify::engine::simplify(
+            crate::diff::diff(big_f, x, pool).expect("diff").value,
+            pool,
+        )
+        .value;
+        for xv in [-1.7_f64, -0.6, 0.4, 1.3, 2.2] {
+            let a = crate::integrate::gate::eval_at(d, x, xv, pool).expect("F' evaluates");
+            let b = crate::integrate::gate::eval_at(f, x, xv, pool).expect("f evaluates");
+            assert!(
+                (a - b).abs() < 1e-8 * (1.0 + b.abs()),
+                "F = {} is wrong at x = {xv}: {a} vs {b}",
+                pool.display(big_f)
+            );
+        }
+    }
+
+    /// The executed reproductions: each integrand is `c·(1 + 2x²)·exp(x²)` with
+    /// `c` an algebraic constant spelled through two radicals, so the answer is
+    /// `c·x·exp(x²)`.  All three used to be certified non-elementary.
+    #[test]
+    fn same_generator_spelled_twice_is_not_a_certificate() {
+        for src in [
+            "(sqrt(2)+sqrt(8)*x^2)*exp(x^2)",
+            "(sqrt(3)+sqrt(12)*x^2)*exp(x^2)",
+            "(1+(4^(1/4))^2*x^2)*exp(x^2)",
+            "(4^(1/4)+(4^(1/4))^3*x^2)*exp(x^2)",
+            "(2^(1/2)+2*4^(1/4)*x^2)*exp(x^2)",
+            "(1+(9^(1/4))^2*x^2*2/3)*exp(x^2)",
+            "(sqrt(2)+sqrt(8)*x^2+sqrt(3)*x^2-sqrt(3)*x^2)*exp(x^2)",
+        ] {
+            let pool = ExprPool::new();
+            let (f, x) = parse(src, &pool);
+            match integrate(f, x, &pool) {
+                Ok(r) => assert_verifies(f, r.value, x, &pool),
+                Err(IntegrationError::NonElementary(m)) => {
+                    panic!("{src}: false non-elementary certificate: {m}")
+                }
+                Err(e) => panic!("{src}: expected an answer, got {e:?}"),
+            }
+        }
+    }
+
+    /// The genuine certificates over the corrected fields survive:
+    /// `√2·(1 + 2x)·exp(x²)` and `(√2 + √3·x)·exp(x²)` are non-elementary.
+    #[test]
+    fn genuine_certificates_survive_canonicalisation() {
+        for src in [
+            "(sqrt(2)+sqrt(8)*x)*exp(x^2)",
+            "(sqrt(2)+sqrt(3)*x)*exp(x^2)",
+            "(1+(4^(1/4))^2*x)*exp(x^2)",
+        ] {
+            let pool = ExprPool::new();
+            let (f, x) = parse(src, &pool);
+            let r = integrate(f, x, &pool);
+            assert!(
+                matches!(r, Err(IntegrationError::NonElementary(_))),
+                "{src}: expected NonElementary, got {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_radical_forms() {
+        let c = |n, m| canonical_radical(n, m).map(|r| (r.c, r.s, r.m));
+        assert_eq!(c(8, 2), Some((2, 2, 2)));
+        assert_eq!(c(12, 2), Some((2, 3, 2)));
+        assert_eq!(c(72, 2), Some((6, 2, 2)));
+        assert_eq!(c(4, 4), Some((1, 2, 2)));
+        assert_eq!(c(8, 6), Some((1, 2, 2)));
+        assert_eq!(c(16, 8), Some((1, 2, 2)));
+        assert_eq!(c(2, 4), Some((1, 2, 4)));
+        assert_eq!(c(12, 4), Some((1, 12, 4)));
+        assert_eq!(c(48, 4), Some((2, 3, 4)));
+        assert_eq!(c(5, 3), Some((1, 5, 3)));
+        assert_eq!(c(9, 2), None); // rational
+        assert_eq!(c(27, 3), None); // rational
+                                    // A cofactor that trial division cannot certify prime: decline.
+        assert_eq!(c(1_000_000_007_i64 * 1_000_000_009, 2), None);
+        // A large prime below the certified range is fine.
+        assert_eq!(c(1_000_003, 2), Some((1, 1_000_003, 2)));
+    }
+
+    #[test]
+    fn detection_builds_fields_only() {
+        let pool = ExprPool::new();
+        let x = pool.symbol("x", Domain::Real);
+        let sq = |n: i32| pool.func("sqrt", vec![pool.integer(n)]);
+        let rt = |n: i32, m: i32| pool.pow(pool.integer(n), pool.rational(1, m));
+
+        let e = pool.add(vec![sq(2), pool.mul(vec![sq(8), x])]);
+        assert!(matches!(
+            detect_algebraic_extension(e, &pool),
+            Some(AlgebraicExtension::SingleSqrt { d: 2, .. })
+        ));
+        let e = pool.add(vec![sq(12), pool.mul(vec![sq(5), x])]);
+        assert!(matches!(
+            detect_algebraic_extension(e, &pool),
+            Some(AlgebraicExtension::CompositumTwoSqrts { a: 3, b: 5, .. })
+        ));
+        let e = pool.add(vec![rt(4, 4), x]);
+        assert!(matches!(
+            detect_algebraic_extension(e, &pool),
+            Some(AlgebraicExtension::SingleSqrt { d: 2, .. })
+        ));
+        let e = pool.add(vec![rt(2, 4), x]);
+        assert!(matches!(
+            detect_algebraic_extension(e, &pool),
+            Some(AlgebraicExtension::NthRoot { n: 2, m: 4, .. })
+        ));
+        // √8 is 2·√2 in the field that is built.
+        let ext = detect_algebraic_extension(pool.add(vec![sq(2), sq(8)]), &pool).unwrap();
+        let (_field, gens) = build_field_and_gens(&ext);
+        let k8 = &gens.iter().find(|(e, _)| *e == sq(8)).expect("√8 mapped").1;
+        assert_eq!(k8, &vec![Rational::from(0), Rational::from(2)]);
+    }
+
+    /// In `ℚ[t]/(t² − 1)` (not a field) a non-invertible leading coefficient is
+    /// a decline, not a proof; the old shim returned the same `None` for both.
+    #[test]
+    fn k_solver_zero_divisor_is_a_decline() {
+        use crate::integrate::risch::rational_rde::{solve_rational_rde_k_outcome, KRdeOutcome};
+        let field = NumberField::new(vec![
+            Rational::from(-1),
+            Rational::from(0),
+            Rational::from(1),
+        ]);
+        let one = vec![Rational::from(1)];
+        let f: KPoly = vec![one.clone()];
+        let c_num: KPoly = vec![one.clone()];
+        // c_den = 1 + (t − 1)·x : leading coefficient t − 1 is a zero divisor.
+        let c_den: KPoly = vec![one.clone(), vec![Rational::from(-1), Rational::from(1)]];
+        let r = solve_rational_rde_k_outcome(&field, &f, &c_num, &c_den);
+        assert_eq!(
+            r,
+            KRdeOutcome::Declined(RdeDecline::AlgebraicFieldNotProved),
+            "got {r:?}"
+        );
+    }
+
+    /// A budget trip inside a K-coefficient solve is reported as the budget,
+    /// not as "no solution".
+    #[test]
+    fn k_solver_budget_trip_is_stopped() {
+        use crate::integrate::risch::rational_rde::{solve_rational_rde_k_outcome, KRdeOutcome};
+        let field = NumberField::new(vec![
+            Rational::from(-2),
+            Rational::from(0),
+            Rational::from(1),
+        ]);
+        let one = vec![Rational::from(1)];
+        let f: KPoly = vec![one.clone()];
+        let c_num: KPoly = vec![one.clone()];
+        let c_den: KPoly = vec![vec![Rational::from(0), Rational::from(1)], one.clone()];
+        let _guard = crate::budget::enter(crate::budget::Budget::new().with_max_steps(0));
+        let r = solve_rational_rde_k_outcome(&field, &f, &c_num, &c_den);
+        assert!(matches!(r, KRdeOutcome::Stopped(_)), "got {r:?}");
     }
 }
