@@ -31,7 +31,7 @@ A *shape class* is an operation plus a structural fingerprint of its arguments: 
 |---|---|---|---|
 | ⛔ withheld | `form=apply, funcs=Ei, fn_arg=var, mul=none, pow=none, pow_base=none` | `Ei(x)` | `diff_primitive_registry` |
 | ⛔ withheld | `form=apply, funcs=Si, fn_arg=var, mul=none, pow=none, pow_base=none` | `Si(x)` | `diff_primitive_registry` |
-| ⛔ withheld | `form=apply, funcs=abs,log, fn_arg=other, mul=none, pow=none, pow_base=none` | `log(abs(x))` | `diff_log`, `diff_nonsmooth` |
+| ⛔ withheld | `form=apply, funcs=abs,log, fn_arg=other, mul=none, pow=none, pow_base=none` | `log(abs(x))` | `diff_log`, `diff_nonsmooth`, `nonsmooth_a_e` |
 | ✅ certified | `form=apply, funcs=asin, fn_arg=var, mul=none, pow=none, pow_base=none` | `asin(x)` | — |
 | ✅ certified | `form=apply, funcs=atan, fn_arg=var, mul=none, pow=none, pow_base=none` | `atan(x)` | — |
 | ⛔ withheld | `form=apply, funcs=atan2, fn_arg=other, mul=none, pow=none, pow_base=none` | `atan2(x, 1)` | `diff_primitive_registry` |
@@ -65,8 +65,8 @@ A *shape class* is an operation plus a structural fingerprint of its arguments: 
 | ✅ certified | `form=product, funcs=-, fn_arg=none, mul=scalar, pow=nat, pow_base=var` | `(1/4 * x^4)`, `(1/5 * x^5)` | — |
 | ⛔ withheld | `form=product, funcs=-, fn_arg=none, mul=scalar, pow=neg_one, pow_base=expr` | `((-1 + x)^-1 * -1)` | `power_rule`, `product_rule` |
 | ✅ certified | `form=product, funcs=-, fn_arg=none, mul=scalar, pow=neg_one, pow_base=var` | `(-1 * x^-1)` | — |
-| ⛔ withheld | `form=product, funcs=abs,cos,log, fn_arg=other, mul=scalar, pow=none, pow_base=none` | `(-1 * log(abs(cos(x))))` | `diff_log`, `diff_nonsmooth`, `product_rule` |
-| ⛔ withheld | `form=product, funcs=abs,log, fn_arg=other, mul=scalar, pow=nat, pow_base=var` | `(1/2 * log(abs((-1 + x^2))))` | `diff_log`, `diff_nonsmooth`, `product_rule` |
+| ⛔ withheld | `form=product, funcs=abs,cos,log, fn_arg=other, mul=scalar, pow=none, pow_base=none` | `(-1 * log(abs(cos(x))))` | `diff_log`, `diff_nonsmooth`, `nonsmooth_a_e`, `product_rule` |
+| ⛔ withheld | `form=product, funcs=abs,log, fn_arg=other, mul=scalar, pow=nat, pow_base=var` | `(1/2 * log(abs((-1 + x^2))))` | `diff_log`, `diff_nonsmooth`, `nonsmooth_a_e`, `product_rule` |
 | ⛔ withheld | `form=product, funcs=atan, fn_arg=other, mul=scalar, pow=none, pow_base=none` | `(1/2 * atan((1/2 * x)))` | `diff_primitive_registry`, `product_rule` |
 | ✅ certified | `form=product, funcs=cos,exp, fn_arg=var, mul=general, pow=neg_one, pow_base=expr` | `((cos(x))^-1 * exp(x))` | — |
 | ✅ certified | `form=product, funcs=cos,sin, fn_arg=var, mul=general, pow=neg_one, pow_base=expr` | `((cos(x))^-1 * sin(x))` | — |
@@ -94,9 +94,9 @@ A *shape class* is an operation plus a structural fingerprint of its arguments: 
 | ⛔ withheld | `form=sum, funcs=-, fn_arg=none, mul=none, pow=nat, pow_base=expr` | `(3 + y^2)` | `power_rule`, `sum_rule` |
 | ✅ certified | `form=sum, funcs=-, fn_arg=none, mul=none, pow=nat, pow_base=var` | `(C1 + x^2)` | — |
 | ✅ certified | `form=sum, funcs=-, fn_arg=none, mul=scalar, pow=nat, pow_base=var` | `((-1 * 2 * x^2) + (-1 * 7) + (3 * x^3) + (5 * x))`, `((2 * x) + x^3)` | — |
-| ⛔ withheld | `form=sum, funcs=abs,log, fn_arg=other, mul=scalar, pow=nat, pow_base=var` | `((-1 * log(abs((-2 + x)))) + (1/2 * log(abs(((-4 * x) + 3 + x^2)))))` | `diff_log`, `diff_nonsmooth`, `product_rule`, `sum_rule` |
-| ⛔ withheld | `form=sum, funcs=abs,log, fn_arg=other, mul=scalar, pow=neg_one, pow_base=expr` | `(((-1 + x)^-1 * -1/2) + (-1/4 * log(abs((-1 + x)))) + (1/4 * log(abs((1 + x)))))` | `diff_log`, `diff_nonsmooth`, `power_rule`, `product_rule`, `sum_rule` |
-| ⛔ withheld | `form=sum, funcs=abs,log, fn_arg=other, mul=scalar, pow=none, pow_base=none` | `((-1 * log(abs((-1 + x)))) + log(abs((-2 + x))))`, `((-1/2 * log(abs((-3 + x)))) + (-1/6 * log(abs((-1 + x)))) + (1/2 * log(abs((-2 + x)))) + (1/6 * log(abs((-4 + x)))))` | `diff_log`, `diff_nonsmooth`, `product_rule`, `sum_rule` |
+| ⛔ withheld | `form=sum, funcs=abs,log, fn_arg=other, mul=scalar, pow=nat, pow_base=var` | `((-1 * log(abs((-2 + x)))) + (1/2 * log(abs(((-4 * x) + 3 + x^2)))))` | `diff_log`, `diff_nonsmooth`, `nonsmooth_a_e`, `product_rule`, `sum_rule` |
+| ⛔ withheld | `form=sum, funcs=abs,log, fn_arg=other, mul=scalar, pow=neg_one, pow_base=expr` | `(((-1 + x)^-1 * -1/2) + (-1/4 * log(abs((-1 + x)))) + (1/4 * log(abs((1 + x)))))` | `diff_log`, `diff_nonsmooth`, `nonsmooth_a_e`, `power_rule`, `product_rule`, `sum_rule` |
+| ⛔ withheld | `form=sum, funcs=abs,log, fn_arg=other, mul=scalar, pow=none, pow_base=none` | `((-1 * log(abs((-1 + x)))) + log(abs((-2 + x))))`, `((-1/2 * log(abs((-3 + x)))) + (-1/6 * log(abs((-1 + x)))) + (1/2 * log(abs((-2 + x)))) + (1/6 * log(abs((-4 + x)))))` | `diff_log`, `diff_nonsmooth`, `nonsmooth_a_e`, `product_rule`, `sum_rule` |
 | ⛔ withheld | `form=sum, funcs=asin,sqrt, fn_arg=other, mul=general, pow=nat, pow_base=var` | `((1/2 * sqrt(((-1 * x^2) + 4)) * x) + (2 * asin((1/2 * x))))` | `diff_primitive_registry`, `diff_sqrt`, `product_rule`, `sum_rule` |
 | ⛔ withheld | `form=sum, funcs=cos,sin, fn_arg=other, mul=general, pow=none, pow_base=none` | `((-2 * C1 * sin((2 * x))) + (2 * C2 * cos((2 * x))))`, `((C1 * cos((2 * x))) + (C2 * sin((2 * x))))` | `product_rule`, `sum_rule` |
 | ✅ certified | `form=sum, funcs=cos,sin, fn_arg=var, mul=general, pow=nat, pow_base=var` | `((-2 * sin(x)) + (2 * cos(x) * x) + (sin(x) * x^2))` | — |

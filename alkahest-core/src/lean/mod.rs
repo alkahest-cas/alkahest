@@ -3968,24 +3968,27 @@ fn sample_value(trial: usize, j: usize) -> f64 {
 /// evaluate to different numbers, the statement is false and must not be
 /// emitted no matter which tactic the rule table would try. Points where
 /// either side does not evaluate (outside a domain, unsupported function,
-/// `∞`) are skipped — the gate refutes, it never proves. Returns `false` only
-/// on a definite numeric disagreement.
+/// `∞`) are skipped — but a skipped point is not a passing one: when *no*
+/// sample point evaluates, nothing has been checked and the answer is `false`
+/// (withhold), not a vacuous `true`. Named constants (`pi`, `EulerGamma`, …)
+/// are never bound to samples; the evaluator resolves them to their values.
 fn numerically_consistent(before: ExprId, after: ExprId, pool: &ExprPool) -> bool {
-    let mut vars: Vec<ExprId> = crate::poly::collect_free_vars(before, pool);
-    for v in crate::poly::collect_free_vars(after, pool) {
-        if !vars.contains(&v) {
+    let mut vars: Vec<ExprId> = Vec::new();
+    for v in crate::poly::collect_free_vars(before, pool)
+        .into_iter()
+        .chain(crate::poly::collect_free_vars(after, pool))
+    {
+        if !crate::eval::symbols::is_named_constant(v, pool) && !vars.contains(&v) {
             vars.push(v);
         }
     }
+    let mut checked = 0usize;
     for trial in 0..6 {
-        let mut bindings = std::collections::HashMap::new();
-        for (j, &v) in vars.iter().enumerate() {
-            let value = pool.with(v, |d| match d {
-                ExprData::Symbol { name, .. } if name == "pi" => std::f64::consts::PI,
-                _ => sample_value(trial, j),
-            });
-            bindings.insert(v, value);
-        }
+        let bindings: std::collections::HashMap<ExprId, f64> = vars
+            .iter()
+            .enumerate()
+            .map(|(j, &v)| (v, sample_value(trial, j)))
+            .collect();
         let (Ok(a), Ok(b)) = (
             crate::eval::eval_f64(before, pool, &bindings),
             crate::eval::eval_f64(after, pool, &bindings),
@@ -3996,8 +3999,9 @@ fn numerically_consistent(before: ExprId, after: ExprId, pool: &ExprPool) -> boo
         if (a - b).abs() > 1e-6 * scale {
             return false;
         }
+        checked += 1;
     }
-    true
+    checked > 0
 }
 
 // ---------------------------------------------------------------------------
@@ -4504,6 +4508,66 @@ mod tests {
 
     fn p() -> ExprPool {
         ExprPool::new()
+    }
+
+    /// `eval_f64` knew five functions, and points it could not evaluate were
+    /// skipped, so the gate passed vacuously for `tan`, `atan`, `abs`, `erf`,
+    /// …; named constants other than `pi` were bound to samples.
+    #[test]
+    fn numeric_gate_checks_registry_functions_and_never_passes_vacuously() {
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        // False identities over functions the old evaluator did not know.
+        for (f, g) in [
+            ("tan", "sin"),
+            ("atan", "asinh"),
+            ("erf", "tanh"),
+            ("abs", "sinh"),
+        ] {
+            let a = pool.func(f, vec![x]);
+            let b = pool.func(g, vec![x]);
+            assert!(
+                !numerically_consistent(a, b, &pool),
+                "{f}(x) = {g}(x) passed"
+            );
+            assert!(
+                numerically_consistent(a, a, &pool),
+                "{f}(x) = {f}(x) refuted"
+            );
+        }
+        // Nothing evaluates at any point: not a pass.
+        let fx = pool.func("f", vec![x]);
+        let gx = pool.func("g", vec![x]);
+        assert!(!numerically_consistent(fx, gx, &pool));
+        assert!(!numerically_consistent(fx, fx, &pool));
+        // The imaginary unit is not a sample either.
+        let i = pool.imaginary_unit();
+        assert!(!numerically_consistent(i, pool.integer(1_i32), &pool));
+        // Named constants take their values: `φ² = φ + 1` and `γ ≈ 0.5772…`
+        // hold, `γ = 1/2` does not.
+        let phi = pool.symbol("GoldenRatio", Domain::Real);
+        assert!(numerically_consistent(
+            pool.pow(phi, pool.integer(2_i32)),
+            pool.add(vec![phi, pool.integer(1_i32)]),
+            &pool
+        ));
+        let gamma = pool.symbol("EulerGamma", Domain::Real);
+        assert!(numerically_consistent(
+            gamma,
+            pool.float(0.577_215_664_901_532_9, 53),
+            &pool
+        ));
+        assert!(!numerically_consistent(
+            gamma,
+            pool.rational(1_i32, 2_i32),
+            &pool
+        ));
+        let pi = pool.symbol("pi", Domain::Real);
+        assert!(numerically_consistent(
+            pool.func("sin", vec![pi]),
+            pool.integer(0_i32),
+            &pool
+        ));
     }
 
     /// `collect_through_sum` (F15) is a ring identity: `ring` closes it, and

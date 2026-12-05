@@ -589,6 +589,10 @@ pub fn take_unevaluable_functions() -> Option<UnevaluableFunctionError> {
 
 /// Check that every function `expr` applies has a numeric kernel in the
 /// primitive registry — the table every evaluator dispatches `Func` nodes to.
+///
+/// A `RootSum` is refused too (reported under the name `RootSum`): the
+/// compiled evaluators cannot sum over its roots, so it would compile to a
+/// function that is `NaN` everywhere. Evaluate it with [`eval_interp`].
 pub fn check_functions_evaluable(
     expr: ExprId,
     pool: &ExprPool,
@@ -625,9 +629,13 @@ pub fn check_functions_evaluable(
             }
             ExprData::BigO(inner) => stack.push(*inner),
             ExprData::Forall { body, .. } | ExprData::Exists { body, .. } => stack.push(*body),
-            ExprData::RootSum { poly, body, .. } => {
-                stack.push(*poly);
-                stack.push(*body);
+            // A `RootSum` has a numeric value (`eval_interp` sums its body over
+            // the roots), but the compiled interpreter evaluates through a
+            // pool-free snapshot that cannot find those roots, so a compiled
+            // `RootSum` used to be `NaN` at every point. Refuse it with the
+            // same code as any other head with no compiled evaluation.
+            ExprData::RootSum { .. } => {
+                missing.insert("RootSum".to_string());
             }
             ExprData::Symbol { .. }
             | ExprData::Integer(_)
@@ -1983,9 +1991,17 @@ fn compile_interpreter(
             complex: None,
         });
     }
-    // The rest (`RootSum`, a `Predicate` used as a value, a condition that is
-    // not a predicate, …) keep the snapshot walker, which evaluates only the
-    // branch a point selects.
+    // The rest (a `Predicate` used as a value, …) keep the snapshot walker,
+    // which evaluates only the branch a point selects. The walker answers
+    // `None` — and the compiled function `NaN` — at a node it has no arm for,
+    // so such a node must be refused here rather than compiled into a
+    // function that is `NaN` at every point.
+    if let Some(what) = snapshot_unsupported(expr, pool) {
+        return Err(JitError::UnsupportedNode(format!(
+            "cannot compile: the interpreter has no evaluation for {what}, so the compiled \
+             function would be NaN at every point"
+        )));
+    }
     let snapshot = snapshot_expr(expr, pool);
 
     let interp = move |vals: &[f64]| -> f64 {
@@ -2013,6 +2029,76 @@ fn compile_interpreter(
 #[derive(Clone)]
 pub struct ExprSnapshot {
     nodes: HashMap<ExprId, ExprData>,
+}
+
+/// The first node of `root` that [`eval_interp_snap`] has no arm for, named
+/// for an error message, or `None` when the walker covers the whole tree.
+///
+/// Mirrors the walker exactly: values are numbers, symbols, `+`, `×`, powers,
+/// registry functions, `Piecewise` and predicates (as indicators); a
+/// `Piecewise` condition must be a predicate. `RootOf` and the PDE heads are
+/// evaluated by [`eval_interp`] with the pool in hand, which a snapshot does
+/// not have.
+fn snapshot_unsupported(root: ExprId, pool: &ExprPool) -> Option<String> {
+    // `(node, is_condition)`
+    let mut stack = vec![(root, false)];
+    let mut visited: std::collections::HashSet<(ExprId, bool)> = Default::default();
+    while let Some((id, cond)) = stack.pop() {
+        if !visited.insert((id, cond)) {
+            continue;
+        }
+        let bad = pool.with(id, |data| match data {
+            ExprData::Predicate { kind, args } => {
+                // Connectives take conditions, comparisons take values.
+                let takes_conditions = matches!(
+                    kind,
+                    PredicateKind::And | PredicateKind::Or | PredicateKind::Not
+                );
+                stack.extend(args.iter().map(|&a| (a, takes_conditions)));
+                None
+            }
+            _ if cond => Some("a Piecewise condition that is not a predicate".to_string()),
+            ExprData::Integer(_)
+            | ExprData::Rational(_)
+            | ExprData::Float(_)
+            | ExprData::Symbol { .. } => None,
+            ExprData::Add(args) | ExprData::Mul(args) => {
+                stack.extend(args.iter().map(|&a| (a, false)));
+                None
+            }
+            ExprData::Pow { base, exp } => {
+                stack.push((*base, false));
+                stack.push((*exp, false));
+                None
+            }
+            ExprData::Func { name, args } => {
+                if name == crate::poly::root_of::ROOT_OF
+                    || crate::pde::numeric::is_pde_head(name, args)
+                    || registry().get(name).is_none()
+                {
+                    Some(name.clone())
+                } else {
+                    stack.extend(args.iter().map(|&a| (a, false)));
+                    None
+                }
+            }
+            ExprData::Piecewise { branches, default } => {
+                for &(c, v) in branches {
+                    stack.push((c, true));
+                    stack.push((v, false));
+                }
+                stack.push((*default, false));
+                None
+            }
+            ExprData::RootSum { .. } => Some("RootSum".to_string()),
+            ExprData::BigO(_) => Some("O(…)".to_string()),
+            ExprData::Forall { .. } | ExprData::Exists { .. } => Some("a quantifier".to_string()),
+        });
+        if bad.is_some() {
+            return bad;
+        }
+    }
+    None
 }
 
 fn snapshot_expr(root: ExprId, pool: &ExprPool) -> ExprSnapshot {
@@ -2053,57 +2139,16 @@ fn snap_data(snap: &ExprSnapshot, id: ExprId) -> Option<&ExprData> {
     snap.nodes.get(&id)
 }
 
+/// The value of a comparison operand. The same walker as a value anywhere
+/// else, so a `Piecewise` or `Predicate` operand is evaluated rather than
+/// silently declined (it used to be a second, smaller copy).
 fn try_expr_f64_snap(
     expr: ExprId,
     snap: &ExprSnapshot,
     env: &HashMap<ExprId, f64>,
     memo: &mut IdMap<f64>,
 ) -> Option<f64> {
-    if let Some(&cached) = memo.get(&expr) {
-        return Some(cached);
-    }
-    let val = match snap_data(snap, expr)? {
-        ExprData::Integer(n) => Some(integer_to_f64(&n.0)),
-        ExprData::Rational(r) => Some(rational_to_f64(&r.0)),
-        ExprData::Float(f) => Some(f.inner.to_f64()),
-        // `π` resolves without a binding, as in every other evaluator here.
-        ExprData::Symbol { name, .. } => env
-            .get(&expr)
-            .copied()
-            .or_else(|| crate::eval::symbols::constant_value_f64(name)),
-        ExprData::Add(args) => {
-            let mut s = 0.0f64;
-            for &a in args {
-                s += try_expr_f64_snap(a, snap, env, memo)?;
-            }
-            Some(s)
-        }
-        ExprData::Mul(args) => {
-            let mut p = 1.0f64;
-            for &a in args {
-                p *= try_expr_f64_snap(a, snap, env, memo)?;
-            }
-            Some(p)
-        }
-        ExprData::Pow { base, exp } => {
-            let (base, exp) = (*base, *exp);
-            let b = try_expr_f64_snap(base, snap, env, memo)?;
-            let e = try_expr_f64_snap(exp, snap, env, memo)?;
-            Some(pow_f64(b, e, || snap_data(snap, exp).cloned()))
-        }
-        ExprData::Func { name, args } => {
-            let mut vals = Vec::with_capacity(args.len());
-            for &a in args {
-                vals.push(try_expr_f64_snap(a, snap, env, memo)?);
-            }
-            registry().numeric_f64(name.as_str(), &vals)
-        }
-        _ => None,
-    };
-    if let Some(v) = val {
-        memo.insert(expr, v);
-    }
-    val
+    eval_interp_snap(expr, env, snap, memo)
 }
 
 fn try_predicate_bool_snap(
@@ -2232,6 +2277,14 @@ fn eval_interp_snap(
             }
             eval_interp_snap(*default, env, snap, memo)
         }
+        // A predicate used as a value is its indicator, as in
+        // [`eval_interp_inner`].
+        ExprData::Predicate { kind, args } => {
+            try_predicate_bool_snap(kind, args, snap, env, memo).map(|b| if b { 1.0 } else { 0.0 })
+        }
+        // Everything else is refused at compile time by
+        // [`snapshot_unsupported`], so `None` here is a numeric failure at
+        // this point (a domain error), never an unsupported node.
         _ => None,
     };
     if let Some(v) = val {
@@ -3453,15 +3506,14 @@ mod constant_and_unbound_tests {
         let f = compile(nested, &[], &pool).unwrap();
         assert!(matches!(f.inner, CompiledFnInner::Program(_)));
         assert_batches_to(&f, 5.0);
-        // A condition that is not a predicate keeps the closure path, where
-        // it has no value — at a point and in a batch alike.
+        // A condition that is not a predicate has no value anywhere; it used
+        // to compile to a function that was `NaN` at every point and is now
+        // refused at compile time.
         let bare = pool.piecewise(vec![(five, five)], pool.integer(-1_i32));
-        let f = compile(bare, &[], &pool).unwrap();
-        assert!(matches!(f.inner, CompiledFnInner::Interpreter(_)));
-        assert!(f.call(&[]).is_nan());
-        let mut out = vec![0.0; 3];
-        f.call_batch(&[], &mut out);
-        assert!(out.iter().all(|v| v.is_nan()));
+        assert!(matches!(
+            compile(bare, &[], &pool),
+            Err(JitError::UnsupportedNode(_))
+        ));
     }
 
     /// `compile(x + y, [x])` used to succeed and return `NaN` at every point.

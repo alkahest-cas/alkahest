@@ -284,7 +284,9 @@ fn smith_decomp_rec(
                     }
                     if let Some(tt) = t_opt.as_mut() {
                         add_columns(tt, i, i + 1, &one, &y, &zero, &one);
-                        add_columns(tt, i, i + 1, &one, &zero, &zero, &-&beta);
+                        // col j ← (−β)·col_i + col_j, as in `smith.rs` (the
+                        // former `−β·col_j` made det V = −β, not a unit).
+                        add_columns(tt, i, i + 1, &one, &zero, &-&beta, &one);
                     }
                 }
                 res[i] = d;

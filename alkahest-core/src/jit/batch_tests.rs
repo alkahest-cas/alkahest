@@ -673,3 +673,88 @@ fn vector_column_loop_is_bitwise_the_scalar_loop() {
         }
     }
 }
+
+/// `RootSum` has a value (`eval_interp` sums over the roots) but the compiled
+/// interpreter's snapshot cannot find roots, so `compile_expr` of an
+/// antiderivative with a `RootSum` term used to return `NaN` at every point.
+#[test]
+fn root_sum_is_refused_not_nan() {
+    let pool = ExprPool::new();
+    let x = pool.symbol("x", Domain::Real);
+    let c = pool.symbol("_c", Domain::Real);
+    // Σ_{c³+c+1=0} c·log(x − c)
+    let poly = pool.add(vec![pool.pow(c, pool.integer(3)), c, pool.integer(1)]);
+    let body = pool.mul(vec![
+        c,
+        pool.func(
+            "log",
+            vec![pool.add(vec![x, pool.mul(vec![pool.integer(-1), c])])],
+        ),
+    ]);
+    let rs = pool.root_sum(poly, c, body);
+    let expr = pool.add(vec![x, rs]);
+    // The tree-walking interpreter does evaluate it — the refusal is about the
+    // compiled path only.
+    let env: HashMap<ExprId, f64> = HashMap::from([(x, 0.5)]);
+    assert!(eval_interp(expr, &env, &pool).is_some_and(f64::is_finite));
+    assert!(check_functions_evaluable(expr, &pool).is_err());
+    for tier in [None, Some(CompileTier::Interpreter)] {
+        let err = compile_with(
+            expr,
+            &[x],
+            &pool,
+            CompileConfig {
+                expected_evals: None,
+                force_tier: tier,
+            },
+        )
+        .err()
+        .expect("a RootSum must be refused, not compiled to NaN");
+        assert!(matches!(err, JitError::UnsupportedNode(_)));
+        let refusal = take_unevaluable_functions().expect("E-JIT-006 recorded");
+        assert_eq!(refusal.names(), ["RootSum"]);
+        assert_eq!(crate::errors::AlkahestError::code(&refusal), "E-JIT-006");
+    }
+    assert!(compile_many(&[x, rs], &[x], &pool).is_err());
+}
+
+/// The snapshot walker answers `None` (→ `NaN`) at a node it has no arm for;
+/// every such node must be refused at compile time instead.
+#[test]
+fn snapshot_walker_never_hides_an_unsupported_node() {
+    let pool = ExprPool::new();
+    let x = pool.symbol("x", Domain::Real);
+    // Covered: a predicate used as a value is its indicator.
+    let ind = pool.pred_gt(x, pool.integer(0));
+    let e = pool.add(vec![ind, x]);
+    assert!(snapshot_unsupported(e, &pool).is_none());
+    let snap = snapshot_expr(e, &pool);
+    let mut memo = IdMap::default();
+    let env: HashMap<ExprId, f64> = HashMap::from([(x, 2.0)]);
+    assert_eq!(eval_interp_snap(e, &env, &snap, &mut memo), Some(3.0));
+    // A Piecewise comparing against a Piecewise is covered too.
+    let pw = pool.piecewise(vec![(pool.pred_lt(x, pool.integer(1)), x)], pool.integer(1));
+    let nested = pool.piecewise(
+        vec![(pool.pred_lt(pw, pool.integer(1)), x)],
+        pool.integer(7),
+    );
+    assert!(snapshot_unsupported(nested, &pool).is_none());
+    let snap = snapshot_expr(nested, &pool);
+    let mut memo = IdMap::default();
+    assert_eq!(eval_interp_snap(nested, &env, &snap, &mut memo), Some(7.0));
+    // Not covered: refused by name.
+    let c = pool.symbol("_c", Domain::Real);
+    let rs = pool.root_sum(
+        pool.add(vec![pool.pow(c, pool.integer(2)), pool.integer(-2)]),
+        c,
+        c,
+    );
+    assert_eq!(
+        snapshot_unsupported(pool.add(vec![x, rs]), &pool).as_deref(),
+        Some("RootSum")
+    );
+    assert!(snapshot_unsupported(pool.big_o(x), &pool).is_some());
+    // A Piecewise condition that is not a predicate.
+    let bad = pool.piecewise(vec![(x, x)], pool.integer(0));
+    assert!(snapshot_unsupported(bad, &pool).is_some());
+}

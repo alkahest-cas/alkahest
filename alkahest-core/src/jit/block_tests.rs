@@ -342,21 +342,29 @@ fn piecewise_forms_the_old_walk_dropped_now_have_eval_interps_value() {
     }
 }
 
-/// A condition that is not a predicate has no truth value anywhere; that
-/// form keeps the tree walk, and gives what it gave.
+/// A condition that is not a predicate has no truth value anywhere. The tree
+/// walk gives `NaN` at every point for it, so the interpreter tier refuses
+/// it at compile time rather than handing back an all-`NaN` function.
 #[test]
-fn a_condition_that_is_not_a_predicate_keeps_the_tree_walk() {
+fn a_condition_that_is_not_a_predicate_is_refused() {
     use crate::eval::program::NumericProgram;
     let pool = ExprPool::new();
     let x = pool.symbol("x", Domain::Real);
     let bare_cond = pool.piecewise(vec![(x, x)], pool.integer(0_i32));
     assert!(NumericProgram::compile_lazy(bare_cond, &[x], &pool).is_none());
-    let f = interp(bare_cond, &[x], &pool);
-    assert!(!is_program(&f));
-    for xv in [-1.0, 0.5, 2.0, f64::NAN] {
-        let reference = snapshot_reference(bare_cond, &[x], &pool, &[xv]);
-        assert!(same(f.call(&[xv]), reference));
+    for xv in [-1.0, 0.5, 2.0] {
+        assert!(snapshot_reference(bare_cond, &[x], &pool, &[xv]).is_nan());
     }
+    let err = compile_with(
+        bare_cond,
+        &[x],
+        &pool,
+        CompileConfig {
+            expected_evals: None,
+            force_tier: Some(CompileTier::Interpreter),
+        },
+    );
+    assert!(matches!(err, Err(JitError::UnsupportedNode(_))));
 }
 
 // ---------------------------------------------------------------------------

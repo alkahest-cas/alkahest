@@ -485,22 +485,20 @@ fn eval_f64_data(
             })
             .ok_or_else(|| error(UnsupportedReason::UnsupportedFunction { name: name.clone() }))
         }
-        ExprData::Func { name, args } if args.len() == 1 => {
-            let arg = eval_f64_node(args[0], pool, bindings, memo)?;
-            match name.as_str() {
-                "sin" => Ok(arg.sin()),
-                "cos" => Ok(arg.cos()),
-                "exp" => Ok(arg.exp()),
-                "log" => Ok(arg.ln()),
-                "sqrt" => Ok(arg.sqrt()),
-                _ => Err(error(UnsupportedReason::UnsupportedFunction {
-                    name: name.clone(),
-                })),
+        // Every other head goes through the primitive registry, the table the
+        // interpreter and the compiled backends dispatch to. This evaluator
+        // used to know only `sin`, `cos`, `exp`, `log` and `sqrt`, so every
+        // caller that skipped unevaluable points (the Lean numeric gate) was
+        // checking nothing for `tan`, `atan`, `abs`, `erf`, ….
+        ExprData::Func { name, args } => {
+            let mut vals = Vec::with_capacity(args.len());
+            for &arg in args {
+                vals.push(eval_f64_node(arg, pool, bindings, memo)?);
             }
+            crate::jit::registry()
+                .numeric_f64(name, &vals)
+                .ok_or_else(|| error(UnsupportedReason::UnsupportedFunction { name: name.clone() }))
         }
-        ExprData::Func { name, .. } => Err(error(UnsupportedReason::UnsupportedFunction {
-            name: name.clone(),
-        })),
         ExprData::Piecewise { branches, default } => {
             for &(condition, value) in branches {
                 if eval_f64_predicate(condition, pool, bindings, memo)? {
