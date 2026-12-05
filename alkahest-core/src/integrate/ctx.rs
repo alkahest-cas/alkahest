@@ -87,8 +87,6 @@ pub(crate) struct IntegrateCtx {
     pub(crate) options: IntegrateOptions,
     /// Frames of [`super::engine::integrate`] entered on this context.
     depth: u32,
-    /// Role of the innermost frame.
-    role: Role,
     /// Whether the innermost frame integrates the caller's integrand (itself
     /// or an exact rewrite of it).
     caller_like: bool,
@@ -116,7 +114,6 @@ impl IntegrateCtx {
         IntegrateCtx {
             options,
             depth: 0,
-            role: Role::Caller,
             caller_like: false,
             active: 0,
             ibp_depth: 0,
@@ -155,26 +152,20 @@ impl IntegrateCtx {
 
     /// Run `f` in a new frame of the given role.
     pub(crate) fn frame<R>(&mut self, role: Role, f: impl FnOnce(&mut Self) -> R) -> R {
-        let saved = (self.role, self.caller_like);
+        let saved = self.caller_like;
         // The first frame on a context is the caller's whatever its role (a
         // public route entry point such as `try_by_parts` starts detached, and
-        // the integral it hands the engine is its caller's).
-        self.caller_like = self.depth == 0 || (role == Role::Rewrite && self.caller_like_rewrite());
-        self.role = role;
+        // the integral it hands the engine is its caller's).  A rewrite frame
+        // is the same integral as its parent and keeps its standing.
+        self.caller_like = self.depth == 0 || (role == Role::Rewrite && self.caller_like);
         self.depth += 1;
         let r = f(self);
         self.depth -= 1;
-        (self.role, self.caller_like) = saved;
+        self.caller_like = saved;
         r
     }
 
     /// Whether a [`Role::Rewrite`] frame keeps its parent's standing.
-    fn caller_like_rewrite(&self) -> bool {
-        // A rewrite frame is the same integral as its parent; it is treated
-        // like any other nested frame for now.
-        false
-    }
-
     /// Run `f` with `set` applied to the context, restoring every field `set`
     /// may touch afterwards.
     pub(crate) fn scoped<R>(
@@ -264,6 +255,15 @@ mod tests {
                 assert!(!c.is_outermost() && !c.is_caller_like());
                 // A `Caller` frame below another frame is not the caller's.
                 c.frame(Role::Caller, |c| assert!(!c.is_caller_like()));
+            });
+            // An exact rewrite of the caller's integrand keeps its standing,
+            // through any number of rewrites, but not below a sub-problem.
+            c.frame(Role::Rewrite, |c| {
+                assert!(c.is_caller_like() && !c.is_outermost());
+                c.frame(Role::Rewrite, |c| assert!(c.is_caller_like()));
+                c.frame(Role::Sub, |c| {
+                    c.frame(Role::Rewrite, |c| assert!(!c.is_caller_like()));
+                });
             });
             assert!(c.is_outermost() && c.is_caller_like());
             assert!(c.is_outermost() && c.is_caller_like());
