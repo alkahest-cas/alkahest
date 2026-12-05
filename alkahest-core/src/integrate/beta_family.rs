@@ -223,8 +223,8 @@ fn positive_condition(v: ExprId, pool: &ExprPool) -> Result<Option<SideCondition
 }
 
 fn divergent(v: ExprId, pool: &ExprPool) -> IntegrationError {
-    IntegrationError::NotImplemented(format!(
-        "divergent integral: the convergence condition {} > 0 does not hold",
+    IntegrationError::divergent(format!(
+        "the convergence condition {} > 0 does not hold",
         pool.display(v)
     ))
 }

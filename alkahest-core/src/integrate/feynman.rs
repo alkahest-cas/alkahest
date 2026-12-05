@@ -402,8 +402,8 @@ pub(crate) fn try_definite(
     let zero = pool.integer(0_i32);
     let def = |b: Branch| quad.definite(kind, b, lo, hi, pool);
     let divergent = || {
-        Some(Err(IntegrationError::NotImplemented(format!(
-            "divergent integral: {} vanishes inside [{}, {}]",
+        Some(Err(IntegrationError::divergent(format!(
+            "{} vanishes inside [{}, {}]",
             pool.display(qexpr),
             pool.display(lo),
             pool.display(hi)

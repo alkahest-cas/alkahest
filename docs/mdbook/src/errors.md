@@ -111,6 +111,7 @@ Raised when a mathematical side condition is violated.
 | `E-INT-002` | Division by zero inside an integration rule | Report the integrand |
 | `E-INT-003` | Algebraic extension of unsupported degree | Rewrite the radical, or integrate numerically |
 | `E-INT-004` | **Proven** non-elementary: no elementary antiderivative exists. The message names the integrand (and, labelled, the sub-integrand or coefficient that carries the obstruction) | Use the special-function answer if one is offered, or integrate numerically |
+| `E-INT-005` | **Proven** divergent: the definite integral has no value (a pole on the integration path, or too little decay at infinity) | Check the bounds against the integrand's poles; a Cauchy principal value, where one exists, is a different quantity |
 
 ### SolverError (E-SOLVE-*)
 
@@ -179,6 +180,7 @@ loop must record as **undecided**, never as a negative result.
 | `E-SERIES-006` | `SeriesError` | `experimental.puiseux_series` **computed** an expansion and then withheld it, because its verifier could not confirm it — the truncation residual did not decay at the claimed rate, or nothing near the point could be evaluated (a branch that is not real on the side sampled, a head with no numeric kernel). Distinct from `E-SERIES-005` on purpose: that one says there is nothing to return, this one says there was something and it is not trustworthy |
 | `E-SERIES-007` | `SeriesError` | `series` about `+oo`/`-oo` found no expansion in powers of `1/x` — `exp(x)`, `log(x)`, `sqrt(x)` and `sin(x)` have none at `+oo` — or the point mentions `oo` without being `±oo` (`oo + 1`, `a*oo`). `puiseux_series` raises it for any infinite point. Substituting `oo` into the Taylor formula is what used to happen, and it returned `0*oo` and `oo^-1` as coefficients |
 | `E-INT-004` | `IntegrationError` | Proven non-elementary. **This one is a verdict, not a refusal** — keep it apart from the rest |
+| `E-INT-005` | `IntegrationError` | Proven divergent definite integral. Also a verdict |
 | `E-BUDGET-001..005` | `BudgetExceededError` | Ran out of the time, steps or memory it was given, was cancelled, or is about to exhaust the process address-space limit |
 | `E-TRANSFORM-004` | `TransformError` | The unilateral transform's causality hypothesis is **refuted**. `L{θ(t+1)}` is `1/s`; the shift rule would emit `e^{s}/s`, because the edge at `a = −1` lies outside the range `∫₀^∞` sees. On the inverse, an advance factor `e^{+as}` is the transform of no causal function. **A verdict, not a refusal** — there is nothing a wider table would find |
 | `E-TRANSFORM-013` | `TransformError` | A Fourier table entry's decay hypothesis is **refuted**: at a non-positive rate the defining integral diverges, and a negative Lorentzian amplitude has a transform whose sign *and* direction of growth are opposite to the tabulated one. Also a verdict |
