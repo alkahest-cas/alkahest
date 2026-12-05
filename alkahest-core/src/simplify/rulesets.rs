@@ -16,7 +16,7 @@
 /// // tan(x) → sin(x) * cos(x)^(-1)
 /// ```
 use crate::deriv::log::{DerivationLog, RewriteStep};
-use crate::kernel::{Domain, ExprData, ExprId, ExprPool};
+use crate::kernel::{ExprData, ExprId, ExprPool};
 use crate::pattern::{Pattern, Substitution};
 use crate::simplify::discrimination_net::{pattern_head, DiscriminationIndex};
 use crate::simplify::rules::{FlattenAdd, FlattenMul, NodeKinds, RewriteRule, SubSelf};
@@ -27,114 +27,12 @@ fn one_step(name: &'static str, before: ExprId, after: ExprId) -> DerivationLog 
     log
 }
 
-/// True when every free symbol in `expr` lives in a real subdomain.
-///
-/// Used to gate `log(exp(x)) → x`, which fails for complex `x` whenever
-/// `Im(x) ∉ (−π, π]` (principal branch). `Domain::Complex` symbols (including
-/// the imaginary unit) refuse the rewrite.
-fn is_real_valued(expr: ExprId, pool: &ExprPool) -> bool {
-    match pool.get(expr) {
-        ExprData::Integer(_) | ExprData::Rational(_) | ExprData::Float(_) => true,
-        ExprData::Symbol { domain, .. } => matches!(
-            domain,
-            Domain::Real
-                | Domain::Integer
-                | Domain::Positive
-                | Domain::NonNegative
-                | Domain::NonZero
-        ),
-        ExprData::Add(args) | ExprData::Mul(args) => args.iter().all(|&a| is_real_valued(a, pool)),
-        ExprData::Func { name, args } => {
-            match name.as_str() {
-                // Branch-cut functions map some real arguments to complex
-                // values, so real-typed arguments are not sufficient.
-                //   √x  is real only for x ≥ 0   (√(−20) = √20·i)
-                //   log is real only for x > 0    (log(−1) = iπ)
-                "sqrt" => args.len() == 1 && is_nonneg_real(args[0], pool),
-                "log" | "ln" => args.len() == 1 && is_positive_real(args[0], pool),
-                // Inverse trig/hyperbolic functions leave ℝ outside a bounded
-                // real domain (e.g. asin(2), acosh(0), atanh(2) are complex);
-                // conservatively refuse rather than prove the argument's range.
-                "asin" | "arcsin" | "acos" | "arccos" | "acosh" | "arccosh" | "atanh"
-                | "arctanh" => false,
-                // Functions known to map real arguments to real values (where
-                // defined). Anything else — a complex-valued special function
-                // such as `hankel1`, an unregistered or undefined `f(x)` — is
-                // not assumed real: `hankel1(0, x)` is complex for real `x`,
-                // and `log(exp(hankel1(0, x))) → hankel1(0, x)` was wrong.
-                "exp" | "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "sinh" | "cosh"
-                | "tanh" | "coth" | "sech" | "csch" | "atan" | "arctan" | "acot" | "arccot"
-                | "asinh" | "arcsinh" | "atan2" | "abs" | "sign" | "floor" | "ceiling" | "ceil"
-                | "erf" | "erfc" | "heaviside" | "min" | "max" => {
-                    args.iter().all(|&a| is_real_valued(a, pool))
-                }
-                _ => false,
-            }
-        }
-        ExprData::Pow { base, exp } => {
-            if !is_real_valued(base, pool) || !is_real_valued(exp, pool) {
-                return false;
-            }
-            // A real base raised to an integer power is real. A *non-integer*
-            // power of a possibly-negative real is complex on the principal
-            // branch (e.g. `(−20)^(1/2) = √20·i`), so only accept it when the
-            // base is provably non-negative. Without this guard `log(exp(x))`
-            // would wrongly fold for `x = √(−20)`, whose imaginary part `√20`
-            // lies outside `(−π, π]`.
-            is_integer_literal(exp, pool) || is_nonneg_real(base, pool)
-        }
-        ExprData::Piecewise { branches, default } => {
-            branches
-                .iter()
-                .all(|&(c, v)| is_real_valued(c, pool) && is_real_valued(v, pool))
-                && is_real_valued(default, pool)
-        }
-        ExprData::Predicate { args, .. } => args.iter().all(|&a| is_real_valued(a, pool)),
-        ExprData::BigO(arg) => is_real_valued(arg, pool),
-        ExprData::Forall { var, body } | ExprData::Exists { var, body } => {
-            is_real_valued(var, pool) && is_real_valued(body, pool)
-        }
-        ExprData::RootSum { poly, var, body } => {
-            is_real_valued(poly, pool) && is_real_valued(var, pool) && is_real_valued(body, pool)
-        }
-    }
-}
-
 /// Whether `expr` is a literal integer (an integer, or a rational with unit
-/// denominator). Used to decide when `base^exp` is real for a real `base`.
+/// denominator).
 fn is_integer_literal(expr: ExprId, pool: &ExprPool) -> bool {
     match pool.get(expr) {
         ExprData::Integer(_) => true,
         ExprData::Rational(r) => *r.0.denom() == 1,
-        _ => false,
-    }
-}
-
-/// Whether `expr` is *provably* a non-negative real: a non-negative literal, or
-/// a symbol confined to a non-negative real subdomain. Deliberately
-/// conservative — anything it cannot prove non-negative returns `false`.
-fn is_nonneg_real(expr: ExprId, pool: &ExprPool) -> bool {
-    use std::cmp::Ordering;
-    match pool.get(expr) {
-        ExprData::Integer(n) => n.0.cmp0() != Ordering::Less,
-        ExprData::Rational(r) => r.0.cmp0() != Ordering::Less,
-        ExprData::Float(f) => matches!(f.inner.cmp0(), Some(Ordering::Greater | Ordering::Equal)),
-        ExprData::Symbol { domain, .. } => {
-            matches!(domain, Domain::Positive | Domain::NonNegative)
-        }
-        _ => false,
-    }
-}
-
-/// Whether `expr` is *provably* a strictly positive real: a positive literal, or
-/// a `Domain::Positive` symbol. Conservative — used to admit `log(x)` as real.
-fn is_positive_real(expr: ExprId, pool: &ExprPool) -> bool {
-    use std::cmp::Ordering;
-    match pool.get(expr) {
-        ExprData::Integer(n) => n.0.cmp0() == Ordering::Greater,
-        ExprData::Rational(r) => r.0.cmp0() == Ordering::Greater,
-        ExprData::Float(f) => f.inner.cmp0() == Some(Ordering::Greater),
-        ExprData::Symbol { domain, .. } => matches!(domain, Domain::Positive),
         _ => false,
     }
 }
@@ -775,7 +673,8 @@ impl RewriteRule for LogOfExp {
     fn apply(&self, expr: ExprId, pool: &ExprPool) -> Option<(ExprId, DerivationLog)> {
         let arg = func_arg("log", expr, pool)?;
         let inner = func_arg("exp", arg, pool)?;
-        if !is_real_valued(inner, pool) {
+        // `log(exp(u)) = u` only for `Im u ∈ (−π, π]`; a real `u` qualifies.
+        if super::reality::sign_set(inner, pool, super::reality::Effort::Structural).is_none() {
             return None;
         }
         Some((inner, one_step(self.name(), expr, inner)))
@@ -2885,37 +2784,5 @@ mod tests {
         let r = simplify_with_pattern_rules(expr, &pool, &rule_set, SimplifyConfig::default());
         let expected = pool.mul(vec![pool.integer(2_i32), x]);
         assert_eq!(r.value, expected);
-    }
-}
-
-/// A float whose magnitude is past the `f64` exponent range (`±1e-400`).
-#[cfg(test)]
-fn tiny_float(pool: &ExprPool, negative: bool) -> ExprId {
-    let mut f = rug::Float::with_val(64, rug::Float::i_exp(1, -1400));
-    if negative {
-        f = -f;
-    }
-    assert_eq!(f.to_f64(), 0.0, "the premise: f64 flushes it to zero");
-    pool.intern(ExprData::Float(crate::kernel::BigFloat {
-        inner: f,
-        prec: 64,
-    }))
-}
-
-/// Audit A4 sweep: `is_nonneg_real` / `is_positive_real` read a float's sign
-/// through `to_f64`, so `-1e-400` was "non-negative" and `1e-400` not
-/// positive.
-#[cfg(test)]
-mod float_sign_tests {
-    use super::*;
-
-    #[test]
-    fn a_float_below_f64_range_keeps_its_sign() {
-        let pool = ExprPool::new();
-        let (pos, neg) = (tiny_float(&pool, false), tiny_float(&pool, true));
-        assert!(!is_nonneg_real(neg, &pool));
-        assert!(is_nonneg_real(pos, &pool));
-        assert!(is_positive_real(pos, &pool));
-        assert!(!is_positive_real(neg, &pool));
     }
 }

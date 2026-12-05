@@ -301,8 +301,13 @@ pub(crate) fn coefficient_sign(coeff: ExprId, pool: &ExprPool) -> Option<Sign> {
     // the first non-zero one, so an even power of it is strictly positive.
     // (`factor_sign`, which is asked about arbitrary factors, must not take
     // this step — `lim_{x→∞} b²·x` really is `0` when `b` is `0`.)
-    if let ExprData::Pow { exp, .. } = pool.get(coeff) {
-        if matches!(pool.get(exp), ExprData::Integer(n) if n.0.is_even()) {
+    // Only for a real base: `i² = −1`, and a `NonZero` or complex symbol may
+    // be imaginary.
+    if let ExprData::Pow { base, exp } = pool.get(coeff) {
+        if matches!(pool.get(exp), ExprData::Integer(n) if n.0.is_even())
+            && crate::simplify::reality::real_kind(base, pool)
+                == crate::simplify::reality::RealKind::Real
+        {
             return Some(Sign::Positive);
         }
     }

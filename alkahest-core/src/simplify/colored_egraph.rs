@@ -395,7 +395,6 @@ fn domain_implies(have: crate::kernel::Domain, need: crate::kernel::Domain) -> b
         (a, b) if a == b => true,
         (Domain::Positive, Domain::NonNegative | Domain::NonZero | Domain::Real) => true,
         (Domain::NonNegative, Domain::Real) => true,
-        (Domain::NonZero, Domain::Real) => true,
         (Domain::Integer, Domain::Real) => true,
         _ => false,
     }

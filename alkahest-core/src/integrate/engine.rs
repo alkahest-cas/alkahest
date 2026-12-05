@@ -6665,7 +6665,15 @@ fn singular_part_limit(
         // is near `1 > 0` at the endpoint; for a `log u` factor of `w`, `u`
         // real with a positive endpoint value — and `c` must be provably real;
         // otherwise the factor stays in the group and the route refuses.
-        let real = |e: ExprId| crate::simplify::rules::is_provably_real(e, pool, 32);
+        // Proved real at full depth (the shared reality oracle).
+        let real = |e: ExprId| {
+            crate::simplify::reality::sign_set(
+                e,
+                pool,
+                crate::simplify::reality::Effort::Structural,
+            )
+            .is_some()
+        };
         // `log u` is real near the endpoint when `u` is provably real and its
         // endpoint value is a positive number (`Ei(2·log x)` at `x = 1`).
         let real_log = |u: ExprId| {
