@@ -546,48 +546,78 @@ pub(super) fn simplify_with_carry(
     if config.expand {
         crate::simplify::rules::clear_expand_limits();
     }
-    let mut current = DerivedExpr::new(expr);
     let mut memo = Memo::default();
-    for _ in 0..config.max_iterations {
-        // Cooperative budget checkpoint, once per full bottom-up pass (P1
-        // search plumbing item 4). `simplify` has no `Result` return type, so
-        // a budget/cancellation trip here stops further passes early and
-        // returns the best value simplified so far — exactly like running out
-        // of `max_iterations` already does silently. Callers that need a hard
-        // `BudgetExceeded` raise on this path should wrap the call in a
-        // Python-level wall timeout (see `docs/mdbook/src/budgets.md`).
-        if crate::budget::check().is_err() {
-            break;
-        }
+    let current = fixpoint(expr, config.max_iterations, |e| {
         // Memo per pass: maps input ExprId → simplified ExprId.  Shared
         // subexpressions are simplified once and the result reused for all
         // subsequent occurrences within the same bottom-up sweep; settled
         // nodes stay known across sweeps.
         next_pass(&mut memo, carry);
-        let result = simplify_node(current.value, pool, rules, &mut memo);
-        let merged_log = current.log.merge(result.log);
-        if result.value == current.value {
-            current = DerivedExpr::with_log(current.value, merged_log);
+        simplify_node(e, pool, rules, &mut memo)
+    });
+    finish_pass(current, pool, rules, &config, |v| {
+        simplify_with_carry(v, pool, rules, config.clone(), carry)
+    })
+}
+
+/// The fixed-point loop every simplify driver shares: run `pass` (one full
+/// traversal) until the value stops changing, `max_iterations` passes, or the
+/// budget trips — whichever comes first — merging the logs in order.
+///
+/// The budget is checked once per pass. `simplify` has no `Result`, so a trip
+/// stops further passes early and returns the best value so far, exactly as
+/// running out of `max_iterations` does; callers that need a hard
+/// `BudgetExceeded` wrap the call in a wall timeout (`docs/mdbook/src/budgets.md`).
+pub(crate) fn fixpoint(
+    expr: ExprId,
+    max_iterations: usize,
+    mut pass: impl FnMut(ExprId) -> DerivedExpr<ExprId>,
+) -> DerivedExpr<ExprId> {
+    let mut current = DerivedExpr::new(expr);
+    for _ in 0..max_iterations {
+        if crate::budget::check().is_err() {
             break;
         }
+        let result = pass(current.value);
+        let merged_log = current.log.merge(result.log);
+        let done = result.value == current.value;
         current = DerivedExpr::with_log(result.value, merged_log);
+        if done {
+            break;
+        }
     }
+    current
+}
 
+/// What every simplify driver does once its rule fixed point is reached, so
+/// that the sequential, fork-join, level-scheduled and batch drivers return
+/// the same value for the same input (and so the answer cannot depend on the
+/// number of cores [`super::dispatch`] sees):
+///
+/// 1. with `config.expand`, a step per power a bounded expansion declined
+///    (recorded out of band on this thread; see [`expand_limit_log`]);
+/// 2. G4: an `Add` the exact normal form proves identically zero becomes `0`,
+///    and `rerun` (the same driver) runs on what that exposed (`x·0`,
+///    `sin(0)`, …) — each round removes an `Add`, so this terminates; skipped
+///    when the budget has tripped or the rule set has no zero marker;
+/// 3. the colored e-graph pass for the explicit and static-domain assumptions.
+pub(crate) fn finish_pass(
+    mut current: DerivedExpr<ExprId>,
+    pool: &ExprPool,
+    rules: &[Box<dyn RewriteRule>],
+    config: &SimplifyConfig,
+    rerun: impl FnOnce(ExprId) -> DerivedExpr<ExprId>,
+) -> DerivedExpr<ExprId> {
     if config.expand {
         current = DerivedExpr::with_log(current.value, current.log.merge(expand_limit_log()));
     }
-
-    // G4: an `Add` the exact normal form proves identically zero becomes `0`,
-    // then the rules run again on what that exposed (`x·0`, `sin(0)`, …).
-    // Each round removes at least one `Add`, so this terminates.
     if super::zero::has_zero_marker(rules) && crate::budget::check().is_ok() {
         if let Some((v, zlog)) = super::zero::zero_sum_pass(current.value, pool) {
-            let rest = simplify_with_carry(v, pool, rules, config, carry);
+            let rest = rerun(v);
             return DerivedExpr::with_log(rest.value, current.log.merge(zlog).merge(rest.log));
         }
     }
-
-    let mut assumptions = config.assumptions;
+    let mut assumptions = config.assumptions.clone();
     // Static symbol domains (e.g. Domain::Positive) authorize the same
     // conditional rewrites as explicit AssumptionContext facts.
     super::assumptions::collect_static_domain_facts(current.value, pool, &mut assumptions);
@@ -626,31 +656,14 @@ pub fn simplify_with_pattern_rules(
     config: SimplifyConfig,
 ) -> DerivedExpr<ExprId> {
     let child_rules = rule_set.as_dyn_rules();
-    let mut current = DerivedExpr::new(expr);
     let mut memo = Memo::default();
-    for _ in 0..config.max_iterations {
-        // See the matching checkpoint in `simplify_with` above.
-        if crate::budget::check().is_err() {
-            break;
-        }
+    let current = fixpoint(expr, config.max_iterations, |e| {
         next_pass(&mut memo, true);
-        let result = simplify_node_indexed(current.value, pool, rule_set, &child_rules, &mut memo);
-        let merged_log = current.log.merge(result.log);
-        if result.value == current.value {
-            current = DerivedExpr::with_log(current.value, merged_log);
-            break;
-        }
-        current = DerivedExpr::with_log(result.value, merged_log);
-    }
-
-    let mut assumptions = config.assumptions;
-    super::assumptions::collect_static_domain_facts(current.value, pool, &mut assumptions);
-    if !assumptions.is_empty() {
-        let colored =
-            super::colored_egraph::apply_colored_if_needed(current.value, pool, &assumptions);
-        return DerivedExpr::with_log(colored.value, current.log.merge(colored.log));
-    }
-    current
+        simplify_node_indexed(e, pool, rule_set, &child_rules, &mut memo)
+    });
+    finish_pass(current, pool, &child_rules, &config, |v| {
+        simplify_with_pattern_rules(v, pool, rule_set, config.clone())
+    })
 }
 
 /// Simplify with the log/exp rule set, plus assumption-gated colored rewrites.
@@ -839,14 +852,13 @@ pub fn simplify_batch(exprs: &[ExprId], pool: &ExprPool) -> Vec<DerivedExpr<Expr
         .into_iter()
         .zip(logs)
         .map(|(value, log)| {
-            // The same finish as `simplify_with` (see there).
-            match super::zero::zero_sum_pass(value, pool) {
-                Some((v, zlog)) => {
-                    let rest = simplify(v, pool);
-                    DerivedExpr::with_log(rest.value, log.merge(zlog).merge(rest.log))
-                }
-                None => DerivedExpr::with_log(value, log),
-            }
+            finish_pass(
+                DerivedExpr::with_log(value, log),
+                pool,
+                &rules,
+                &config,
+                |v| simplify(v, pool),
+            )
         })
         .collect()
 }
