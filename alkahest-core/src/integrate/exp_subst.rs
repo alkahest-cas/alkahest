@@ -40,9 +40,9 @@
 //!
 //! # Where it runs
 //!
-//! Only on the decline cascade of `engine::integrate_dispatch`, after every
-//! existing route has had its turn, so no answer the integrator already gave
-//! changes.
+//! The `exp_rational` and `hyperbolic_as_exp` routes of the integrator's route
+//! table (`engine::ROUTES`), on the decline path after the decision
+//! procedures.
 
 use std::collections::HashMap;
 

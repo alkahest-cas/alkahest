@@ -78,28 +78,12 @@
 //! * **Growth check.** If `∫v·du` is materially larger than `∫u·dv` the choice
 //!   of `u` was wrong; the step is abandoned and the next candidate split is
 //!   tried.  `∫x²eˣ` with `u = eˣ` produces `x³eˣ/3` and is rejected here.
-//! * **Re-entry guard.** A thread-local depth counter, because the sub-integrals
-//!   are handed to the full engine, which — once the `engine.rs` hook described
-//!   in this module's report is in place — can route straight back here.
+//! * **Re-entry guard.** The sub-integrals are handed to the full engine,
+//!   which routes back here: `IntegrateCtx::ibp_depth` bounds the nesting.
 //!
-//! # Wiring (not yet applied)
+//! # Place in the dispatch
 //!
-//! This module is reachable only through its own entry points, so that its
-//! coverage could be characterised before it joins the default dispatch order.
-//! The hook is **one site**: the `NotImplemented` arm of the final
-//! `match integrate_inner(…)` in [`crate::integrate::engine::integrate`].
-//!
-//! ```text
-//! Err(e @ IntegrationError::NotImplemented(_)) => {
-//!     let mut bp = DerivationLog::new();
-//!     if let Some(f) = super::by_parts::try_by_parts(expr, var, pool, &mut bp) {
-//!         let s = simplify(f, pool);
-//!         return Ok(DerivedExpr::with_log(s.value, bp.merge(s.log)));
-//!     }
-//!     Err(declined.unwrap_or(e))       // diagnostic preserved, as before
-//! }
-//! ```
-//!
+//! The `by_parts` route of the integrator's route table (`engine::ROUTES`).
 //! **Last, not first**, and the reason is soundness rather than cost.  This
 //! module's gate accepts `AntiderivativeVerification::Numeric` as well as
 //! `Exact` — both Charlwood answers it currently closes verify only
@@ -110,10 +94,9 @@
 //! integrands that were going to fail anyway, and leaves the sub-engines'
 //! specific diagnostics (`declined`) intact when it too declines.
 //!
-//! Not `integrate_inner`: `try_u_substitution` re-enters that function once per
-//! substitution candidate, so a hook there would run this module several times
-//! per top-level call instead of once, and `integrate_inner` cannot see the
-//! `declined` diagnostic that `integrate` preserves.
+//! Not inside `integrate_inner`: `try_u_substitution` re-enters that function
+//! once per substitution candidate, so a hook there would run this module
+//! several times per frame instead of once.
 //!
 //! # LIATE
 //!

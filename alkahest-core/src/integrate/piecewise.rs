@@ -558,17 +558,10 @@ fn split(expr: ExprId, var: ExprId, pool: &ExprPool) -> Result<Split, Integratio
 // Indefinite
 // ---------------------------------------------------------------------------
 
-/// `Some(result)` when `expr` has a `Piecewise`/`abs`/`min`/`max`/… in `var`.
-pub(crate) fn try_integrate(
-    ctx: &mut IntegrateCtx,
-    expr: ExprId,
-    var: ExprId,
-    pool: &ExprPool,
-) -> Option<IntResult> {
-    if !needs_piecewise(expr, var, pool) {
-        return None;
-    }
-    Some(integrate_piecewise(ctx, expr, var, pool))
+/// Whether this route owns `expr`: it has a `Piecewise`/`abs`/`min`/`max`/… in
+/// `var`, and [`integrate_piecewise`]'s verdict on it is final.
+pub(crate) fn owns(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
+    needs_piecewise(expr, var, pool)
 }
 
 fn value_at(
@@ -612,7 +605,7 @@ fn value_at(
     Ok(v)
 }
 
-fn integrate_piecewise(
+pub(crate) fn integrate_piecewise(
     ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,

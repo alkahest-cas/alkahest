@@ -319,6 +319,8 @@ pub(crate) fn integrate_algebraic_in(
     // decompose path is tried first so polynomial-coefficient cases keep their
     // nicer closed forms.
     let result = match integrate_via_decompose(ctx, expr, var, pool) {
+        // A budget trip travels as a `NotImplemented`; it is not a decline.
+        Err(e) if e.is_budget() => return Err(e),
         Err(IntegrationError::NotImplemented(_)) => {
             if let Some(res) = parametrize::try_euler_quadratic(ctx, expr, var, pool) {
                 return res;
@@ -358,7 +360,7 @@ pub(crate) fn integrate_algebraic_in(
     // **last**, and only against a `NotImplemented`: nothing that already solves
     // changes shape, and a `NonElementary` verdict is a theorem this route is not
     // allowed to overturn (see `pullback`).
-    if matches!(result, Err(IntegrationError::NotImplemented(_))) {
+    if matches!(&result, Err(e @ IntegrationError::NotImplemented(_)) if !e.is_budget()) {
         if let Some(res) = pullback::try_power_pullback(ctx, expr, var, pool) {
             return Ok(res);
         }
@@ -402,16 +404,8 @@ fn integrate_via_decompose(
         )
     })?;
 
-    // Step 2: Validate extension degree (only degree-2 extensions in v1.1)
-    // Higher-degree generators like P^(1/3) are rejected here.
-    if let ExprData::Pow { exp, .. } = pool.get(sqrt_id) {
-        if let ExprData::Rational(r) = pool.get(exp) {
-            let q = r.0.denom().to_u32().unwrap_or(u32::MAX);
-            if q != 2 {
-                return Err(IntegrationError::UnsupportedExtensionDegree(q));
-            }
-        }
-    }
+    // `find_generator` accepts only `sqrt(P)` / `P^(1/2)`: a higher-degree
+    // radical never reaches this point.
 
     // Step 3: Decompose integrand as A(x) + B(x)·sqrt(P)
     let (a_raw, b_raw) = decompose_sqrt(expr, sqrt_id, p_expr, pool).ok_or_else(|| {
