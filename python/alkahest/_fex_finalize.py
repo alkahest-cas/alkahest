@@ -1123,6 +1123,47 @@ def _family_float(v: float) -> Const:
     return c
 
 
+@dataclass
+class _Reduction:
+    """The parameter state of :func:`finalize`'s reduction (pin, filter, tie,
+    degenerate pins, snap): exact values ``fixed``, the free, possibly tied,
+    parameter ``groups``, and the current fit ``theta`` with its ``loss``.
+
+    Every change goes through :meth:`try_apply`, which commits it only when
+    the constrained refit passes the loss gate ``loss_tol``; a rejected change
+    leaves the state as it was."""
+
+    rf: Any
+    loss_tol: float
+    log: list
+    fixed: dict
+    groups: list
+    theta: np.ndarray
+    loss: float
+
+    def try_apply(self, new_fixed: dict, new_groups: list[list[int]], label: str) -> bool:
+        ff = {k: c.value() for k, c in new_fixed.items()}
+        phi0 = np.array([float(np.mean(self.theta[ks])) for ks in new_groups])
+        # Warm start: when the constrained point already passes the gate (an
+        # exact snap, a coefficient that was zero to rounding), no refit.
+        th0 = self.rf.expand(new_groups, ff, phi0)
+        lo0 = self.rf.loss(th0)
+        if lo0 <= self.loss_tol:
+            self._commit(new_fixed, new_groups, th0, lo0)
+            self.log.append(f"{label}: accepted (loss {lo0:.3e}, no refit)")
+            return True
+        th, lo = self.rf.fit(new_groups, ff, phi0)
+        if lo <= self.loss_tol:
+            self._commit(new_fixed, new_groups, th, lo)
+            self.log.append(f"{label}: accepted (loss {lo:.3e})")
+            return True
+        self.log.append(f"{label}: rejected (loss {lo:.3e})")
+        return False
+
+    def _commit(self, fixed: dict, groups: list, theta: np.ndarray, loss: float) -> None:
+        self.fixed, self.groups, self.theta, self.loss = fixed, groups, theta, loss
+
+
 def finalize(
     result: Any,
     problem: Any,
@@ -1301,19 +1342,8 @@ def finalize(
     kinds = tpl.slot_kinds
     offs = tpl.param_offsets
 
-    # Parameter bookkeeping: `fixed` holds exact snapped values, `groups` the
-    # free (possibly tied) parameters.
-    fixed: dict[int, Const] = {}
     how: dict[int, str] = {}
-    groups: list[list[int]] = [[k] for k in range(n)]
-
-    def fixed_f() -> dict[int, float]:
-        return {k: c.value() for k, c in fixed.items()}
-
-    def phi_of(th: np.ndarray, gs: list[list[int]]) -> np.ndarray:
-        return np.array([float(np.mean(th[ks])) for ks in gs])
-
-    th_cur, loss_cur = rf.fit(groups, {}, theta.copy())
+    th_cur, loss_cur = rf.fit([[k] for k in range(n)], {}, theta.copy())
     loss_initial = float(ev.loss(e, theta))
     if not (loss_cur <= loss_initial):
         th_cur, loss_cur = theta.copy(), loss_initial
@@ -1324,25 +1354,17 @@ def finalize(
             loss_tol = loss_cur + max(1e-20, min(100.0, 1e-3 / max(loss_cur, 1e-300)) * loss_cur)
     log.append(f"refit: loss {loss_initial:.3e} -> {loss_cur:.3e}; gate {loss_tol:.3e}")
 
-    def attempt(new_fixed: dict[int, Const], new_groups: list[list[int]], label: str) -> bool:
-        nonlocal th_cur, loss_cur, fixed, groups
-        ff = {k: c.value() for k, c in new_fixed.items()}
-        phi0 = phi_of(th_cur, new_groups)
-        # Warm start: when the constrained point already passes the gate (an
-        # exact snap, a coefficient that was zero to rounding), no refit.
-        th0 = rf.expand(new_groups, ff, phi0)
-        lo0 = rf.loss(th0)
-        if lo0 <= loss_tol:
-            fixed, groups, th_cur, loss_cur = new_fixed, new_groups, th0, lo0
-            log.append(f"{label}: accepted (loss {lo0:.3e}, no refit)")
-            return True
-        th, lo = rf.fit(new_groups, ff, phi0)
-        if lo <= loss_tol:
-            fixed, groups, th_cur, loss_cur = new_fixed, new_groups, th, lo
-            log.append(f"{label}: accepted (loss {lo:.3e})")
-            return True
-        log.append(f"{label}: rejected (loss {lo:.3e})")
-        return False
+    # Parameter bookkeeping: `state.fixed` holds exact snapped values,
+    # `state.groups` the free (possibly tied) parameters.
+    state = _Reduction(
+        rf=rf,
+        loss_tol=loss_tol,
+        log=log,
+        fixed={},
+        groups=[[k] for k in range(n)],
+        theta=th_cur,
+        loss=loss_cur,
+    )
 
     def without(gs: list[list[int]], ks: set[int]) -> list[list[int]]:
         return [g for g in ([k for k in g if k not in ks] for g in gs) if g]
@@ -1354,35 +1376,38 @@ def finalize(
         for k, v in enumerate(red)
         if v is not None
     }
-    if pins and attempt(
-        {**fixed, **pins}, without(groups, set(pins)), f"pin {len(pins)} redundant"
+    if pins and state.try_apply(
+        {**state.fixed, **pins}, without(state.groups, set(pins)), f"pin {len(pins)} redundant"
     ):
         for k in pins:
             how[k] = "redundant"
 
     # 2. Filtering: coefficients below tau become 0.
     small = sorted(
-        (k for g in groups for k in g if abs(th_cur[k]) < tau), key=lambda k: abs(th_cur[k])
+        (k for g in state.groups for k in g if abs(state.theta[k]) < tau),
+        key=lambda k: abs(state.theta[k]),
     )
     if small:
         zeros = {k: Const(()) for k in small}
-        if attempt({**fixed, **zeros}, without(groups, set(small)), f"filter {len(small)}"):
+        if state.try_apply(
+            {**state.fixed, **zeros}, without(state.groups, set(small)), f"filter {len(small)}"
+        ):
             for k in small:
                 how[k] = "filtered"
         else:
             # Coefficients that are zero to rounding go together; the rest
             # one at a time, except that near-equal weights of one leaf (a
             # group the tying step will merge) are tried as one block.
-            scale = max((abs(float(v)) for v in th_cur), default=1.0)
-            tiny = [k for k in small if abs(th_cur[k]) <= 1e-9 * max(scale, 1.0)]
-            if len(tiny) > 1 and attempt(
-                {**fixed, **{k: Const(()) for k in tiny}},
-                without(groups, set(tiny)),
+            scale = max((abs(float(v)) for v in state.theta), default=1.0)
+            tiny = [k for k in small if abs(state.theta[k]) <= 1e-9 * max(scale, 1.0)]
+            if len(tiny) > 1 and state.try_apply(
+                {**state.fixed, **{k: Const(()) for k in tiny}},
+                without(state.groups, set(tiny)),
                 f"filter {len(tiny)} at rounding level",
             ):
                 for k in tiny:
                     how[k] = "filtered"
-            rest = [k for k in small if k not in fixed]
+            rest = [k for k in small if k not in state.fixed]
             blocks: list[list[int]] = []
             seen: set[int] = set()
             for k in rest:
@@ -1396,17 +1421,19 @@ def finalize(
                     and kinds[slot] == "leaf"
                     and offs[slot] <= j < offs[slot] + dim
                     and j - offs[slot] != time
-                    and _close(th_cur[j], th_cur[k], 1e-3)
+                    and _close(state.theta[j], state.theta[k], 1e-3)
                 ]
                 blk = peers if len(peers) >= 3 else [k]
                 seen.update(blk)
                 blocks.append(blk)
             for blk in blocks:
-                if any(k in fixed for k in blk):
+                if any(k in state.fixed for k in blk):
                     continue
                 label = f"filter θ{blk[0]}" if len(blk) == 1 else f"filter {len(blk)} equal weights"
-                if attempt(
-                    {**fixed, **{k: Const(()) for k in blk}}, without(groups, set(blk)), label
+                if state.try_apply(
+                    {**state.fixed, **{k: Const(()) for k in blk}},
+                    without(state.groups, set(blk)),
+                    label,
                 ):
                     for k in blk:
                         how[k] = "filtered"
@@ -1419,14 +1446,17 @@ def finalize(
     for slot, kd in enumerate(kinds):
         if kd != "leaf":
             continue
-        ws = [k for k in leaf_weights(slot) if k not in fixed]
+        ws = [k for k in leaf_weights(slot) if k not in state.fixed]
         if len(ws) < 2:
             continue
-        ws.sort(key=lambda k: th_cur[k])
+        ws.sort(key=lambda k: state.theta[k])
         clusters: list[list[int]] = [[ws[0]]]
         for k in ws[1:]:
-            prev = th_cur[clusters[-1][-1]]
-            if _close(th_cur[k], prev, group_tol) or abs(th_cur[k] - prev) < group_tol * 1e-3:
+            prev = state.theta[clusters[-1][-1]]
+            if (
+                _close(state.theta[k], prev, group_tol)
+                or abs(state.theta[k] - prev) < group_tol * 1e-3
+            ):
                 clusters[-1].append(k)
             else:
                 clusters.append([k])
@@ -1434,8 +1464,8 @@ def finalize(
             if len(cl) < 2:
                 continue
             s = set(cl)
-            ng = [g for g in groups if not (set(g) & s)] + [sorted(cl)]
-            attempt(dict(fixed), ng, f"tie {len(cl)} weights of leaf slot {slot}")
+            ng = [g for g in state.groups if not (set(g) & s)] + [sorted(cl)]
+            state.try_apply(dict(state.fixed), ng, f"tie {len(cl)} weights of leaf slot {slot}")
 
     # 4. Degenerate directions: a scale shared by a unary slot and the
     # subtree below it (α·(w·s) = (α·w)·s), or a shift shared by two biases,
@@ -1457,19 +1487,21 @@ def finalize(
         slot = max(s for s in range(len(offs)) if offs[s] <= k and kinds[s] != "binary")
         return (0 if is_bias(k) else 1, 0 if kinds[slot] == "unary" else 1, -slot, k)
 
-    for g in sorted(groups, key=order_key):
-        if g not in groups:
+    for g in sorted(state.groups, key=order_key):
+        if g not in state.groups:
             continue
-        v = float(np.mean(th_cur[g]))
+        v = float(np.mean(state.theta[g]))
         if simple(v):
             continue
         targets = (0,) if is_bias(g[0]) else (1 if v >= 0 else -1, 0)
         for target in targets:
             c = Const.rational(target)
-            nf = dict(fixed)
+            nf = dict(state.fixed)
             for k in g:
                 nf[k] = c
-            if attempt(nf, [h for h in groups if h is not g], f"pin θ{g} -> {target} (degenerate)"):
+            if state.try_apply(
+                nf, [h for h in state.groups if h is not g], f"pin θ{g} -> {target} (degenerate)"
+            ):
                 for k in g:
                     how[k] = "degenerate"
                 break
@@ -1477,11 +1509,11 @@ def finalize(
     # 5. Snapping, one group at a time, simplest first.
     tried: set[tuple[int, Const]] = set()
     progress = True
-    while progress and groups:
+    while progress and state.groups:
         progress = False
         options = []
-        for gi, g in enumerate(groups):
-            v = float(np.mean(th_cur[g]))
+        for gi, g in enumerate(state.groups):
+            v = float(np.mean(state.theta[g]))
             for c, hw in snap_candidates(v, max_den=max_den, rel_tol=snap_tol):
                 if (g[0], c) in tried:
                     continue
@@ -1489,17 +1521,20 @@ def finalize(
                 options.append((c.cost() + 0.1 * math.log10(max(rel, 1e-17)), gi, c, hw))
         options.sort(key=lambda o: o[0])
         for _score, gi, c, hw in options[:24]:
-            g = groups[gi]
+            g = state.groups[gi]
             tried.add((g[0], c))
-            nf = dict(fixed)
+            nf = dict(state.fixed)
             for k in g:
                 nf[k] = c
-            if attempt(nf, [h for h in groups if h is not g], f"snap θ{g} -> {c} ({hw})"):
+            if state.try_apply(
+                nf, [h for h in state.groups if h is not g], f"snap θ{g} -> {c} ({hw})"
+            ):
                 for k in g:
                     how[k] = hw
                 progress = True
                 break
 
+    fixed, groups, th_cur, loss_cur = state.fixed, state.groups, state.theta, state.loss
     all_exact = not groups
     pool = problem.jet.pool
     coords = problem.x

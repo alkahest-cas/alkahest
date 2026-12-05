@@ -304,3 +304,49 @@ def test_default_boundary_is_the_documented_box():
     conc = out["verification"]["concrete"]
     assert conc["boundary"] == "faces of [-1.0, 1.0]^d"
     assert conc["status"] == "exactly_verified"
+
+
+def test_reduction_commits_only_changes_that_pass_the_gate():
+    from alkahest._fex_finalize import Const, _Reduction
+
+    class FakeRefitter:
+        # Loss = squared distance of θ[0] from 2; a "fit" can only move the
+        # free parameters, so pinning θ[0] decides the loss.
+        def expand(self, groups, fixed, phi):
+            th = np.zeros(2)
+            for g, v in zip(groups, phi):
+                th[g] = v
+            for k, v in fixed.items():
+                th[k] = v
+            return th
+
+        def loss(self, th):
+            return float((th[0] - 2.0) ** 2)
+
+        def fit(self, groups, fixed, phi):
+            th = self.expand(groups, fixed, phi)
+            if [0] in groups:
+                th[0] = 2.0
+            return th, self.loss(th)
+
+    log = []
+    state = _Reduction(
+        rf=FakeRefitter(),
+        loss_tol=1e-12,
+        log=log,
+        fixed={},
+        groups=[[0], [1]],
+        theta=np.array([2.0, 0.5]),
+        loss=0.0,
+    )
+    before = (dict(state.fixed), list(state.groups), state.theta.copy(), state.loss)
+    assert not state.try_apply({0: Const.rational(1)}, [[1]], "pin θ0 -> 1")
+    assert state.fixed == before[0]
+    assert state.groups == before[1]
+    assert state.loss == before[3]
+    assert np.array_equal(state.theta, before[2])
+    assert state.try_apply({0: Const.rational(2)}, [[1]], "pin θ0 -> 2")
+    assert state.groups == [[1]]
+    assert 0 in state.fixed
+    assert log[0].endswith("rejected (loss 1.000e+00)")
+    assert "accepted" in log[1]
