@@ -116,6 +116,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 mod autonomous;
+mod cascade;
 mod constant_coeff;
 #[cfg(test)]
 mod corpus;
