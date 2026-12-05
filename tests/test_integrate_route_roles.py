@@ -69,3 +69,33 @@ def test_a_proved_divergence_is_e_int_005(P):
     assert excinfo.value.code == "E-INT-005"
     assert "diverges" in str(excinfo.value)
     assert "principal value" in (excinfo.value.remediation or "")
+
+
+@pytest.mark.parametrize(
+    ("src", "hi"),
+    [
+        ("(exp(-x) - exp(-2*x))/x", "oo"),
+        ("(exp(-x) - exp(-3*x))/x", "oo"),
+        ("(exp(-x) - exp(-x^2))/x", "oo"),
+        ("x^(-3/2)*(exp(-x) - exp(-2*x))", "oo"),
+        ("atan(x)/x + x^(-3/2)*sqrt(1-x) - x^(-3/2)", "1"),
+    ],
+)
+def test_a_divergent_term_of_a_convergent_sum_is_not_e_int_005(P, src, hi):
+    """Each converges; a term diverging at 0 proves nothing about the sum."""
+    x = P.symbol("x")
+    f = ak.parse(src, P)
+    upper = P.pos_infinity() if hi == "oo" else P.integer(int(hi))
+    code = None
+    try:
+        ak.integrate(f, x, P.integer(0), upper)
+    except ak.IntegrationError as e:
+        code = e.code
+    assert code != "E-INT-005", src
+
+
+def test_log_of_zero_at_an_endpoint_is_not_a_value(P):
+    """``∫₀ᵗ dx/x`` used to return ``log(t) − log(0)``."""
+    x, t = P.symbol("x"), P.symbol("t")
+    with pytest.raises(ak.AlkahestError):
+        ak.integrate(1 / x, x, P.integer(0), t)

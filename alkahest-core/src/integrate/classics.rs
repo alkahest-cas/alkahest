@@ -351,6 +351,9 @@ pub(super) fn try_definite(
                 log = log.merge(d.log);
                 values.push(d.value);
             }
+            // A term's divergence is not the sum's: singularities of the
+            // terms can cancel.  Decline, so the whole integrand is tried.
+            Err(e) if e.is_divergent() => return None,
             Err(e) => return Some(Err(e)),
         }
     }

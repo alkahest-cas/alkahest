@@ -8,8 +8,9 @@
 //! All of that lives in one [`IntegrateCtx`], created by the public entry point
 //! and handed down by `&mut` to every route that can recurse.  Nothing about
 //! it is thread-local, so a nested call cannot see a stale flag from an earlier
-//! call, a caught panic cannot leave a guard raised, and two integrations on
-//! one thread cannot observe each other.
+//! call and two integrations on one thread cannot observe each other.  (A panic
+//! that unwinds out of a route skips the restore, but the context is owned by
+//! the public call it belongs to and dies with it, so nothing outlives it.)
 //!
 //! Every field is changed only through a scoped helper that restores it on
 //! the way out ([`IntegrateCtx::frame`], [`IntegrateCtx::scoped`]), so the
@@ -165,7 +166,6 @@ impl IntegrateCtx {
         r
     }
 
-    /// Whether a [`Role::Rewrite`] frame keeps its parent's standing.
     /// Run `f` with `set` applied to the context, restoring every field `set`
     /// may touch afterwards.
     pub(crate) fn scoped<R>(
