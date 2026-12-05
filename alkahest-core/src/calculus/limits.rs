@@ -392,7 +392,7 @@ fn limit_entry(
     if has_undefined_constant(expr, var, pool) {
         return Err(LimitError::Unsupported);
     }
-    limit_body(expr, var, point, direction, pool, ctx).map_err(|e| ctx.conclude(e, pool))
+    limit_body(expr, var, point, direction, pool, ctx, 0).map_err(|e| ctx.conclude(e, pool))
 }
 
 /// A limit taken *inside* another limit call (Gruntz's growth comparisons and
@@ -407,7 +407,25 @@ pub(crate) fn limit_nested(
     ctx: &mut LimitCtx,
 ) -> Result<ExprId, LimitError> {
     let expr = substitute_assumed_equalities(expr, var, pool);
-    limit_body(expr, var, point, direction, pool, ctx).map_err(|e| ctx.conclude(e, pool))
+    let depth = ctx.depth + 1;
+    limit_body(expr, var, point, direction, pool, ctx, depth).map_err(|e| ctx.conclude(e, pool))
+}
+
+/// [`try_gruntz`] from a `limit_inner` frame at `depth`: the Gruntz sub-limits
+/// continue the recursion count from this frame (through
+/// [`LimitCtx::depth`]) rather than restarting it, so the depth cap bounds the
+/// whole call as it does every other rewrite.
+fn try_gruntz_at(
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+    ctx: &mut LimitCtx,
+    depth: u32,
+) -> Result<Option<ExprId>, LimitError> {
+    let outer = std::mem::replace(&mut ctx.depth, depth);
+    let r = try_gruntz(expr, var, pool, ctx);
+    ctx.depth = outer;
+    r
 }
 
 /// True when `expr` contains a subterm free of `var` that denotes no number:
@@ -509,8 +527,9 @@ fn limit_body(
     direction: LimitDirection,
     pool: &ExprPool,
     ctx: &mut LimitCtx,
+    depth: u32,
 ) -> Result<ExprId, LimitError> {
-    let r = limit_inner(expr, var, point, direction, pool, ctx, 0)?;
+    let r = limit_inner(expr, var, point, direction, pool, ctx, depth)?;
     let r_simp = simplify(r, pool).value;
     let r_fold = fold_known_reals(r_simp, pool);
     let result = simplify(r_fold, pool).value;
@@ -1266,7 +1285,7 @@ fn limit_inner(
     // Gruntz algorithm — best for exp/log expressions at +∞ (runs before the 1/t substitution
     // so the exp structure is still visible in the original variable).
     if is_pos_infinity(point, pool) {
-        if let Some(r) = try_gruntz(expr, var, pool, ctx)? {
+        if let Some(r) = try_gruntz_at(expr, var, pool, ctx, depth)? {
             return Ok(r);
         }
     }
@@ -3817,6 +3836,37 @@ mod termination_tests {
         let r = limit(ex, x, p.pos_infinity(), LimitDirection::Bidirectional, &p).unwrap();
         assert_eq!(r, p.rational(1, 2));
         assert_eq!(last_budget_trip(), None, "stale trip left behind");
+    }
+
+    /// Gruntz's sub-limits continue the recursion count of the frame that
+    /// called Gruntz instead of restarting at 0 (they used to go through the
+    /// public `limit`, which reset it), so the depth cap bounds them too.
+    #[test]
+    fn gruntz_sub_limits_continue_the_callers_depth() {
+        let p = ExprPool::new();
+        let x = p.symbol("x", Domain::Real);
+        let ex = p.mul(vec![p.func("exp", vec![x]), p.pow(x, p.integer(-1))]);
+        let mut ctx = LimitCtx::for_limit(&p, MAX_LIMIT_POOL_GROWTH);
+        ctx.depth = 48;
+        let r = limit_nested(
+            ex,
+            x,
+            p.pos_infinity(),
+            LimitDirection::Bidirectional,
+            &p,
+            &mut ctx,
+        );
+        assert!(matches!(r, Err(LimitError::DepthExceeded)), "{r:?}");
+        let mut ctx = LimitCtx::for_limit(&p, MAX_LIMIT_POOL_GROWTH);
+        let r = limit_nested(
+            ex,
+            x,
+            p.pos_infinity(),
+            LimitDirection::Bidirectional,
+            &p,
+            &mut ctx,
+        );
+        assert_eq!(r.unwrap(), p.pos_infinity());
     }
 
     /// The work ceiling bounds a whole `limit` call, not each re-entry: Gruntz

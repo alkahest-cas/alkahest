@@ -83,6 +83,10 @@ pub(crate) struct LimitCtx {
     /// A truncated coefficient loop is a *refusal* (inside `series`) rather
     /// than the requested prefix (everywhere else).
     series_mode: bool,
+    /// Depth of the innermost `limit_inner` frame that handed control to a
+    /// helper without a depth parameter of its own (Gruntz); its sub-limits
+    /// continue from here instead of restarting at 0.
+    pub(crate) depth: u32,
     /// Nesting of Gruntz attempts.
     pub(crate) gruntz_depth: u32,
     /// Nesting of `log`-scale-up rewrites.
@@ -105,6 +109,7 @@ impl LimitCtx {
             base_len,
             coeff_ceiling,
             series_mode,
+            depth: 0,
             gruntz_depth: 0,
             scale_ups: 0,
             stop: None,
