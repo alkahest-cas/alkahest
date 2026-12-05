@@ -506,7 +506,8 @@ fn exact_with_factor(
         let Some(dp) = d(p, zj, pool) else { continue };
         let rest = simp(sub(nn, dp, pool), pool);
         let rest = crate::simplify::engine::simplify_expanded(rest, pool).value;
-        if contains(rest, zi, pool) && !is_zero(pol, d(rest, zi, pool).unwrap_or(rest), pool) {
+        // `rest` must be free of zᵢ; a refused derivative counts as "not".
+        if contains(rest, zi, pool) && !d(rest, zi, pool).is_some_and(|dr| is_zero(pol, dr, pool)) {
             continue;
         }
         let rest = simp(subs1(rest, zi, pool.integer(1), pool), pool);
