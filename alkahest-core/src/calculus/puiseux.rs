@@ -72,9 +72,10 @@ use std::fmt;
 use rug::{Integer, Rational};
 
 use crate::budget::BudgetError;
+use crate::calculus::limit_ctx::LimitCtx;
 use crate::calculus::series::{
-    enter_coeff_ceiling, expansion_increment, first_indeterminate, is_structural_zero,
-    local_expansion, SeriesError, MAX_SERIES_POOL_GROWTH,
+    expansion_increment, first_indeterminate, is_structural_zero, local_expansion_with,
+    SeriesError, MAX_SERIES_POOL_GROWTH,
 };
 use crate::kernel::{subs, Domain, ExprData, ExprId, ExprPool};
 use crate::simplify::simplify;
@@ -444,9 +445,10 @@ pub fn puiseux_series(
     if crate::kernel::expr_props::contains_non_finite_atom(pool, point) {
         return Err(PuiseuxError::NotPuiseux(NotPuiseuxReason::InfinitePoint));
     }
-    let ceiling = pool.len().saturating_add(MAX_SERIES_POOL_GROWTH);
-    let _coeff_ceiling = enter_coeff_ceiling(ceiling);
-    let _pool_ceiling = enter_pool_ceiling(ceiling);
+    // One ceiling for the expander's own loops and the integer engine's
+    // coefficient loops: it is *size* rather than iteration count that runs
+    // away on a nested radical.
+    let mut ctx = LimitCtx::with_ceiling(pool.len().saturating_add(MAX_SERIES_POOL_GROWTH));
 
     let xi = pool.symbol("__pxi", Domain::Real);
     let mut map = HashMap::new();
@@ -455,7 +457,7 @@ pub fn puiseux_series(
     let h_expr = expansion_increment(pool, var, point);
 
     let prec = Rational::from(order);
-    let mut s = expand(shifted, xi, &prec, pool, 0)?;
+    let mut s = expand(shifted, xi, &prec, pool, &mut ctx, 0)?;
     if s.prec < prec {
         return Err(PuiseuxError::Exhausted(crate::budget::tripped()));
     }
@@ -471,7 +473,16 @@ pub fn puiseux_series(
     let terms: Vec<(Rational, ExprId)> = s.terms.iter().map(|(e, c)| (e.clone(), *c)).collect();
 
     // ---- the load-bearing step -------------------------------------------
-    let evidence = verify(expr, var, point, &terms, &prec, ramification, pool)?;
+    let evidence = verify(
+        expr,
+        var,
+        point,
+        &terms,
+        &prec,
+        ramification,
+        pool,
+        &mut ctx,
+    )?;
 
     let out = assemble(&terms, &prec, h_expr, pool);
     Ok(PuiseuxExpansion {
@@ -698,6 +709,7 @@ fn p_pow_rational(
     alpha: &Rational,
     prec: &Rational,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
 ) -> Result<PSeries, PuiseuxError> {
     let Some((v, c0)) = a.lead() else {
         // Nothing known below `a.prec`.
@@ -745,7 +757,7 @@ fn p_pow_rational(
     let mut w = PSeries::constant(one, wprec.clone(), pool);
     let mut upow = PSeries::constant(one, wprec.clone(), pool);
     for k in 1..kmax.max(1) {
-        check_work(pool)?;
+        check_work(pool, ctx)?;
         upow = p_mul(&upow, &u, pool);
         upow.truncate(&wprec);
         if upow.terms.is_empty() {
@@ -779,45 +791,17 @@ fn p_pow_rational(
 // The expander
 // ---------------------------------------------------------------------------
 
-fn check_work(pool: &ExprPool) -> Result<(), PuiseuxError> {
+fn check_work(pool: &ExprPool, ctx: &mut LimitCtx) -> Result<(), PuiseuxError> {
     if let Err(b) = crate::budget::check() {
         return Err(PuiseuxError::Exhausted(Some(b)));
     }
-    if pool.len() > pool_ceiling() {
+    if ctx
+        .coeff_ceiling()
+        .is_some_and(|ceiling| pool.len() > ceiling)
+    {
         return Err(PuiseuxError::Exhausted(None));
     }
     Ok(())
-}
-
-thread_local! {
-    /// Absolute `pool.len()` ceiling for the Puiseux expander, mirroring
-    /// [`crate::calculus::series::MAX_SERIES_POOL_GROWTH`]'s role in the
-    /// integer engine. Without it the binomial/composition loops are bounded
-    /// only by the term counts, and it is *size* rather than iteration count
-    /// that runs away on a nested radical.
-    static POOL_CEILING: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
-}
-
-fn pool_ceiling() -> usize {
-    POOL_CEILING.with(|c| c.get())
-}
-
-/// RAII installer for [`POOL_CEILING`]; restores the previous value on drop,
-/// including on panic-unwind.
-struct PoolCeiling(usize);
-
-impl Drop for PoolCeiling {
-    fn drop(&mut self) {
-        POOL_CEILING.with(|c| c.set(self.0));
-    }
-}
-
-fn enter_pool_ceiling(ceiling: usize) -> PoolCeiling {
-    POOL_CEILING.with(|c| {
-        let prev = c.get();
-        c.set(ceiling);
-        PoolCeiling(prev)
-    })
 }
 
 fn depends_on(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
@@ -862,15 +846,16 @@ fn leaf_expand(
     xi: ExprId,
     target: &Rational,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
 ) -> Result<Option<PSeries>, PuiseuxError> {
     let zero = pool.integer(0_i32);
     let mut order = qceil(target).to_u32().unwrap_or(MAX_LEAF_ORDER).max(1);
     for _ in 0..MAX_LEAF_RETRIES {
-        check_work(pool)?;
+        check_work(pool, ctx)?;
         if order > MAX_LEAF_ORDER {
             return Err(PuiseuxError::Exhausted(None));
         }
-        let le = match local_expansion(node, xi, zero, order, pool) {
+        let le = match local_expansion_with(node, xi, zero, order, pool, ctx) {
             Ok(le) => le,
             // A differentiation failure is the integer engine saying it has no
             // route to this node — a non-integer power, an unregistered head.
@@ -906,9 +891,10 @@ fn expand(
     xi: ExprId,
     prec: &Rational,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<PSeries, PuiseuxError> {
-    check_work(pool)?;
+    check_work(pool, ctx)?;
     if depth > MAX_DEPTH {
         return Err(PuiseuxError::Exhausted(None));
     }
@@ -928,14 +914,16 @@ fn expand(
         ExprData::Add(args) => {
             let mut acc = PSeries::constant(pool.integer(0_i32), prec.clone(), pool);
             for a in args {
-                let s = expand(a, xi, prec, pool, depth + 1)?;
+                let s = expand(a, xi, prec, pool, ctx, depth + 1)?;
                 acc = p_add(&acc, &s, pool);
             }
             Ok(acc)
         }
-        ExprData::Mul(args) => expand_mul(&args, xi, prec, pool, depth),
-        ExprData::Pow { base, exp } => expand_pow(e, base, exp, xi, prec, pool, depth),
-        ExprData::Func { ref name, ref args } => expand_func(e, name, args, xi, prec, pool, depth),
+        ExprData::Mul(args) => expand_mul(&args, xi, prec, pool, ctx, depth),
+        ExprData::Pow { base, exp } => expand_pow(e, base, exp, xi, prec, pool, ctx, depth),
+        ExprData::Func { ref name, ref args } => {
+            expand_func(e, name, args, xi, prec, pool, ctx, depth)
+        }
         ExprData::Symbol { .. } => {
             // A symbol that depends on `xi` and is not `xi`: impossible.
             Err(PuiseuxError::NotPuiseux(NotPuiseuxReason::UnsupportedForm))
@@ -956,11 +944,12 @@ fn expand_mul(
     xi: ExprId,
     prec: &Rational,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<PSeries, PuiseuxError> {
     let mut parts: Vec<PSeries> = Vec::with_capacity(args.len());
     for &a in args {
-        parts.push(expand(a, xi, prec, pool, depth + 1)?);
+        parts.push(expand(a, xi, prec, pool, ctx, depth + 1)?);
     }
     for _ in 0..3 {
         let vals: Vec<Rational> = parts.iter().map(|p| p.val()).collect();
@@ -973,7 +962,7 @@ fn expand_mul(
             let others = qsub(&total, &vals[i]);
             let needed = qsub(prec, &others);
             if needed > parts[i].prec {
-                parts[i] = expand(args[i], xi, &needed, pool, depth + 1)?;
+                parts[i] = expand(args[i], xi, &needed, pool, ctx, depth + 1)?;
                 changed = true;
             }
         }
@@ -989,12 +978,13 @@ fn expand_mul(
         acc = first;
     }
     for p in iter {
-        check_work(pool)?;
+        check_work(pool, ctx)?;
         acc = p_mul(&acc, &p, pool);
     }
     Ok(acc)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_pow(
     node: ExprId,
     base: ExprId,
@@ -1002,28 +992,29 @@ fn expand_pow(
     xi: ExprId,
     prec: &Rational,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<PSeries, PuiseuxError> {
     if depends_on(exp, xi, pool) {
         // `x^x`, `2^x`: only the integer engine has a route, and only when the
         // base is constant.
-        return match leaf_expand(node, xi, prec, pool)? {
+        return match leaf_expand(node, xi, prec, pool, ctx)? {
             Some(s) => Ok(s),
             None => Err(PuiseuxError::NotPuiseux(NotPuiseuxReason::UnsupportedForm)),
         };
     }
     let Some(alpha) = as_rational(exp, pool) else {
-        return match leaf_expand(node, xi, prec, pool)? {
+        return match leaf_expand(node, xi, prec, pool, ctx)? {
             Some(s) => Ok(s),
             None => Err(PuiseuxError::NotPuiseux(NotPuiseuxReason::UnsupportedForm)),
         };
     };
     // The integer engine first: `√(1+x)`, `(1+x)^-1`, `x^3` all come back from
     // it exactly as `series` would return them.
-    if let Some(s) = leaf_expand(node, xi, prec, pool)? {
+    if let Some(s) = leaf_expand(node, xi, prec, pool, ctx)? {
         return Ok(s);
     }
-    expand_rational_power(base, &alpha, xi, prec, pool, depth)
+    expand_rational_power(base, &alpha, xi, prec, pool, ctx, depth)
 }
 
 fn expand_rational_power(
@@ -1032,19 +1023,21 @@ fn expand_rational_power(
     xi: ExprId,
     prec: &Rational,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<PSeries, PuiseuxError> {
-    let mut b = expand(base, xi, prec, pool, depth + 1)?;
+    let mut b = expand(base, xi, prec, pool, ctx, depth + 1)?;
     // `f^α = c₀^α h^{vα}(1+u)^α` needs `u` to precision `prec − vα`, i.e. `f`
     // to precision `prec + v(1 − α)`.
     let v = b.val();
     let needed = qadd(prec, &qmul(&v, &qsub(&qi(1), alpha)));
     if needed > b.prec {
-        b = expand(base, xi, &needed, pool, depth + 1)?;
+        b = expand(base, xi, &needed, pool, ctx, depth + 1)?;
     }
-    p_pow_rational(&b, alpha, prec, pool)
+    p_pow_rational(&b, alpha, prec, pool, ctx)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_func(
     node: ExprId,
     name: &str,
@@ -1052,23 +1045,24 @@ fn expand_func(
     xi: ExprId,
     prec: &Rational,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<PSeries, PuiseuxError> {
     // The integer engine first, so every analytic head keeps the coefficients
     // `series` would have produced.
-    if let Some(s) = leaf_expand(node, xi, prec, pool)? {
+    if let Some(s) = leaf_expand(node, xi, prec, pool, ctx)? {
         return Ok(s);
     }
     if args.len() != 1 {
         return Err(PuiseuxError::NotPuiseux(NotPuiseuxReason::UnsupportedForm));
     }
     if name == "sqrt" {
-        return expand_rational_power(args[0], &Rational::from((1, 2)), xi, prec, pool, depth);
+        return expand_rational_power(args[0], &Rational::from((1, 2)), xi, prec, pool, ctx, depth);
     }
     if name == "cbrt" {
-        return expand_rational_power(args[0], &Rational::from((1, 3)), xi, prec, pool, depth);
+        return expand_rational_power(args[0], &Rational::from((1, 3)), xi, prec, pool, ctx, depth);
     }
-    compose_head(name, args[0], xi, prec, pool, depth)
+    compose_head(name, args[0], xi, prec, pool, ctx, depth)
 }
 
 /// `g(f)` where `f` is a Puiseux series: Taylor of `g` at `f`'s constant term,
@@ -1079,9 +1073,10 @@ fn compose_head(
     xi: ExprId,
     prec: &Rational,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<PSeries, PuiseuxError> {
-    let inner = expand(arg, xi, prec, pool, depth + 1)?;
+    let inner = expand(arg, xi, prec, pool, ctx, depth + 1)?;
 
     // A pole inside a function head is an essential singularity, not a Puiseux
     // series: `exp(1/x)` is `O(h^{-N})` for no `N` at all.
@@ -1120,7 +1115,7 @@ fn compose_head(
         return Err(PuiseuxError::Exhausted(None));
     }
 
-    let le = local_expansion(g, s, zero, kmax, pool)?;
+    let le = local_expansion_with(g, s, zero, kmax, pool, ctx)?;
     if let Some(idx) = first_indeterminate(&le.coeffs, pool) {
         // `log(0 + s)` lands here, and so does every other head singular at the
         // constant term. Naming the logarithmic case separately matters: it is
@@ -1140,13 +1135,13 @@ fn compose_head(
     let head_prec = qmul(&vr, &Rational::from(le.coeffs.len() as u32));
     let mut acc = PSeries::empty(head_prec);
     for &t in le.coeffs.iter().rev() {
-        check_work(pool)?;
+        check_work(pool, ctx)?;
         acc = p_mul(&acc, &rest, pool);
         acc = p_add(&acc, &PSeries::constant(t, acc.prec.clone(), pool), pool);
     }
     if le.valuation != 0 {
         let shift = Rational::from(le.valuation);
-        let pw = p_pow_rational(&rest, &shift, prec, pool)?;
+        let pw = p_pow_rational(&rest, &shift, prec, pool, ctx)?;
         acc = p_mul(&acc, &pw, pool);
     }
     Ok(acc)
@@ -1308,6 +1303,7 @@ const MAX_FREE_PARAMS: usize = 3;
 /// never returned with a flag or a weakened `O(·)`: a caller cannot tell a
 /// checked expansion from an unchecked one once it is in their hands, so the
 /// unchecked one must not reach them.
+#[allow(clippy::too_many_arguments)]
 fn verify(
     orig: ExprId,
     var: ExprId,
@@ -1316,8 +1312,10 @@ fn verify(
     order: &Rational,
     ramification: u64,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
 ) -> Result<Evidence, PuiseuxError> {
-    let power_check_passed = exact_power_check(orig, var, point, terms, order, ramification, pool)?;
+    let power_check_passed =
+        exact_power_check(orig, var, point, terms, order, ramification, pool, ctx)?;
     let (rungs, conclusive, worst_margin) =
         numeric_ladder(orig, var, point, terms, order, ramification, pool)?;
     Ok(Evidence {
@@ -1628,6 +1626,7 @@ fn raise_to_leaf(base: ExprId, e: &Rational, pool: &ExprPool) -> ExprId {
 /// `Ok(true)`: the check ran and agreed. `Ok(false)`: it does not apply — `f^e`
 /// is not something the integer engine can expand, which is the usual case for
 /// a sum of ramified pieces. `Err`: it ran and **disagreed**.
+#[allow(clippy::too_many_arguments)]
 fn exact_power_check(
     orig: ExprId,
     var: ExprId,
@@ -1636,6 +1635,7 @@ fn exact_power_check(
     order: &Rational,
     ramification: u64,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
 ) -> Result<bool, PuiseuxError> {
     if ramification <= 1 || ramification > MAX_RAMIFICATION {
         return Ok(false);
@@ -1650,7 +1650,7 @@ fn exact_power_check(
         s.terms.insert(ex.clone(), *c);
     }
     let e_q = Rational::from(e);
-    let powered = match p_pow_rational(&s, &e_q, &qmul(order, &e_q), pool) {
+    let powered = match p_pow_rational(&s, &e_q, &qmul(order, &e_q), pool, ctx) {
         Ok(p) => p,
         Err(_) => return Ok(false),
     };
@@ -1662,7 +1662,7 @@ fn exact_power_check(
     let fe = simp(raise_to(shifted, &e_q, pool), pool);
 
     let mut cmp_prec = qmin(powered.prec.clone(), qmul(order, &e_q));
-    let Ok(Some(reference)) = leaf_expand(fe, xi, &cmp_prec, pool) else {
+    let Ok(Some(reference)) = leaf_expand(fe, xi, &cmp_prec, pool, ctx) else {
         return Ok(false);
     };
     cmp_prec = qmin(cmp_prec, reference.prec.clone());
@@ -2125,13 +2125,32 @@ mod tests {
         let good: Vec<(Rational, ExprId)> = px.terms().to_vec();
 
         // Sanity: the untouched expansion passes.
-        verify(e, x, p.integer(0), &good, &order, 2, &p).expect("the true expansion verifies");
+        verify(
+            e,
+            x,
+            p.integer(0),
+            &good,
+            &order,
+            2,
+            &p,
+            &mut LimitCtx::unbounded(),
+        )
+        .expect("the true expansion verifies");
 
         for i in 0..good.len() {
             for factor in [2_i32, -1, 3] {
                 let mut bad = good.clone();
                 bad[i].1 = simp(p.mul(vec![bad[i].1, p.integer(factor)]), &p);
-                let r = verify(e, x, p.integer(0), &bad, &order, 2, &p);
+                let r = verify(
+                    e,
+                    x,
+                    p.integer(0),
+                    &bad,
+                    &order,
+                    2,
+                    &p,
+                    &mut LimitCtx::unbounded(),
+                );
                 assert!(
                     matches!(r, Err(PuiseuxError::Unverified(_))),
                     "coefficient {i} scaled by {factor} was accepted"
@@ -2143,7 +2162,16 @@ mod tests {
         // makes the valuation wrong.
         let mut shifted = good.clone();
         shifted[0].0 = Rational::from((3, 2));
-        let r = verify(e, x, p.integer(0), &shifted, &order, 2, &p);
+        let r = verify(
+            e,
+            x,
+            p.integer(0),
+            &shifted,
+            &order,
+            2,
+            &p,
+            &mut LimitCtx::unbounded(),
+        );
         assert!(
             matches!(r, Err(PuiseuxError::Unverified(_))),
             "a shifted valuation was accepted"
@@ -2152,7 +2180,16 @@ mod tests {
         // …and so is a *dropped* term, which is the failure mode that looks
         // most like an honest truncation.
         let dropped: Vec<(Rational, ExprId)> = good[..good.len() - 1].to_vec();
-        let r = verify(e, x, p.integer(0), &dropped, &order, 2, &p);
+        let r = verify(
+            e,
+            x,
+            p.integer(0),
+            &dropped,
+            &order,
+            2,
+            &p,
+            &mut LimitCtx::unbounded(),
+        );
         assert!(
             matches!(r, Err(PuiseuxError::Unverified(_))),
             "a dropped term was accepted under the full O(.) label"
@@ -2175,14 +2212,33 @@ mod tests {
         let order = Rational::from(4);
         let px = puiseux_series(e, x, p.integer(0), 4, &p).unwrap();
         let good: Vec<(Rational, ExprId)> = px.terms().to_vec();
-        verify(e, x, p.integer(0), &good, &order, 2, &p).expect("the true expansion verifies");
+        verify(
+            e,
+            x,
+            p.integer(0),
+            &good,
+            &order,
+            2,
+            &p,
+            &mut LimitCtx::unbounded(),
+        )
+        .expect("the true expansion verifies");
 
         // An unregistered head has no `numeric_f64` kernel, so `eval_interp`
         // declines the coefficient and every rung that includes it goes mute.
         let mute = p.func("__no_such_primitive", vec![p.integer(1_i32)]);
         let mut opaque = good.clone();
         opaque.push((Rational::from((7, 2)), mute));
-        let r = verify(e, x, p.integer(0), &opaque, &order, 2, &p);
+        let r = verify(
+            e,
+            x,
+            p.integer(0),
+            &opaque,
+            &order,
+            2,
+            &p,
+            &mut LimitCtx::unbounded(),
+        );
         assert!(
             matches!(
                 r,

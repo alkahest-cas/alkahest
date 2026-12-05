@@ -1,6 +1,7 @@
 //! Truncated Taylor / Laurent series with symbolic [`crate::kernel::ExprData::BigO`] remainder (V2-15).
 
 use crate::budget::BudgetError;
+use crate::calculus::limit_ctx::{LimitCtx, StopCause};
 use crate::diff::{diff, DiffError};
 use crate::flint::FlintPoly;
 use crate::kernel::expr_props::contains_non_finite_atom;
@@ -160,41 +161,60 @@ pub fn series(
     order: u32,
     pool: &ExprPool,
 ) -> Result<Series, SeriesError> {
-    let frame = enter_series_frame();
-    // A wall-clock trip predicted by an earlier, unrelated call (only `limit`
-    // clears it, and only for its own run) must not be attached to this
-    // series' refusal as a stale `E-BUDGET-*`. Inside a `limit` the trip
-    // belongs to that limit, which reads it on failure, so leave it.
-    if frame.outermost && !crate::calculus::limits::limit_in_progress() {
-        PREDICTED_WALL_TRIP.with(|c| c.set(None));
-    }
     // The ceiling is what makes the loop stoppable at all: `local_expansion` is
     // one uninterruptible call from here, so there is nowhere else to put a
     // checkpoint. Unlike `limit`'s, this one refuses instead of settling for
     // the prefix it managed to compute.
-    let _ceiling = enter_coeff_ceiling(pool.len().saturating_add(MAX_SERIES_POOL_GROWTH));
+    let mut ctx = LimitCtx::for_series(pool.len().saturating_add(MAX_SERIES_POOL_GROWTH));
+    let out = series_with(expr, var, point, order, pool, &mut ctx);
+    publish_series_refusal(ctx.refusal);
+    out
+}
 
+/// [`series`] with the truncated-power-series fast path off, for the
+/// differential tests that compare the two routes.
+#[cfg(test)]
+pub(crate) fn series_without_tps(
+    expr: ExprId,
+    var: ExprId,
+    point: ExprId,
+    order: u32,
+    pool: &ExprPool,
+) -> Result<Series, SeriesError> {
+    let mut ctx =
+        LimitCtx::for_series(pool.len().saturating_add(MAX_SERIES_POOL_GROWTH)).without_tps();
+    let out = series_with(expr, var, point, order, pool, &mut ctx);
+    publish_series_refusal(ctx.refusal);
+    out
+}
+
+fn series_with(
+    expr: ExprId,
+    var: ExprId,
+    point: ExprId,
+    order: u32,
+    pool: &ExprPool,
+    ctx: &mut LimitCtx,
+) -> Result<Series, SeriesError> {
     // An expansion point that mentions `∞` is not a point to substitute: doing
     // so used to return a "Taylor series about ∞" whose coefficients were
     // `∞⁻¹`, `0·∞` and `(x − ∞)`, reported as a success. `±∞` expands in
     // `1/x` instead; anything else mentioning `∞` is refused.
     if contains_non_finite_atom(pool, point) {
-        return series_at_infinity(expr, var, point, order, &frame, pool);
+        return series_at_infinity(expr, var, point, order, pool, ctx);
     }
 
     let h_expr = expansion_increment(pool, var, point);
     let (valuation, coeffs) = match complete_expansion(
-        |n| local_expansion(expr, var, point, n, pool),
+        |ctx, n| local_expansion_with(expr, var, point, n, pool, ctx),
         order,
         SeriesRefusalCause::IndeterminateCoefficient,
-        &frame,
         pool,
+        ctx,
     ) {
         Ok(v) => v,
         Err(e) => {
-            if frame.outermost {
-                classify_branch_point(expr, var, point, order, pool);
-            }
+            classify_branch_point(expr, var, point, order, pool, ctx);
             return Err(e);
         }
     };
@@ -208,6 +228,7 @@ pub fn series(
             order,
             0,
             SeriesRefusalCause::IndeterminateCoefficient,
+            ctx,
         ));
     }
     Ok(out)
@@ -220,8 +241,15 @@ pub fn series(
 /// where the expansion is. Anything else (a logarithm, an essential
 /// singularity, an unverifiable expansion, a budget trip) keeps the original
 /// refusal untouched.
-fn classify_branch_point(expr: ExprId, var: ExprId, point: ExprId, order: u32, pool: &ExprPool) {
-    let Some(prev) = LAST_REFUSAL.with(|c| c.get()) else {
+fn classify_branch_point(
+    expr: ExprId,
+    var: ExprId,
+    point: ExprId,
+    order: u32,
+    pool: &ExprPool,
+    ctx: &mut LimitCtx,
+) {
+    let Some(prev) = ctx.refusal else {
         return;
     };
     if prev.cause != SeriesRefusalCause::IndeterminateCoefficient || prev.budget.is_some() {
@@ -231,27 +259,28 @@ fn classify_branch_point(expr: ExprId, var: ExprId, point: ExprId, order: u32, p
         crate::calculus::puiseux::puiseux_series(expr, var, point, order, pool),
         Ok(px) if px.ramification() > 1
     );
-    LAST_REFUSAL.with(|c| {
-        c.set(Some(SeriesRefusal {
-            cause: if fractional {
-                SeriesRefusalCause::BranchPoint
-            } else {
-                prev.cause
-            },
-            ..prev
-        }))
+    ctx.refusal = Some(SeriesRefusal {
+        cause: if fractional {
+            SeriesRefusalCause::BranchPoint
+        } else {
+            prev.cause
+        },
+        ..prev
     });
 }
 
 /// Record a refusal for [`take_series_refusal`] and return its carrier error.
-fn refuse(requested: u32, computed: u32, cause: SeriesRefusalCause) -> SeriesError {
-    LAST_REFUSAL.with(|c| {
-        c.set(Some(SeriesRefusal {
-            requested,
-            computed,
-            budget: None,
-            cause,
-        }))
+fn refuse(
+    requested: u32,
+    computed: u32,
+    cause: SeriesRefusalCause,
+    ctx: &mut LimitCtx,
+) -> SeriesError {
+    ctx.refusal = Some(SeriesRefusal {
+        requested,
+        computed,
+        budget: None,
+        cause,
     });
     SeriesError::InvalidOrder
 }
@@ -261,15 +290,15 @@ fn refuse(requested: u32, computed: u32, cause: SeriesRefusalCause) -> SeriesErr
 /// expansion point; `indeterminate` is the refusal raised when a coefficient
 /// is not a number.
 fn complete_expansion(
-    expand: impl Fn(u32) -> Result<LocalExpansion, SeriesError>,
+    expand: impl Fn(&mut LimitCtx, u32) -> Result<LocalExpansion, SeriesError>,
     order: u32,
     indeterminate: SeriesRefusalCause,
-    frame: &SeriesFrame,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
 ) -> Result<(i32, Vec<ExprId>), SeriesError> {
-    let mut exp = expand(order)?;
+    let mut exp = expand(ctx, order)?;
 
-    if frame.refusal_pending() {
+    if ctx.refusal.is_some() {
         return Err(SeriesError::InvalidOrder);
     }
 
@@ -294,10 +323,11 @@ fn complete_expansion(
                 order,
                 exp.coeffs.len() as u32,
                 SeriesRefusalCause::Exhausted,
+                ctx,
             ));
         };
-        exp = expand(widened)?;
-        if frame.refusal_pending() {
+        exp = expand(ctx, widened)?;
+        if ctx.refusal.is_some() {
             return Err(SeriesError::InvalidOrder);
         }
     }
@@ -309,7 +339,7 @@ fn complete_expansion(
     // `Series` carrying one is the exact failure mode this module exists to
     // avoid: `Ok`, unevaluable, unsimplifiable, `NaN` on contact. Refuse.
     if let Some(idx) = first_indeterminate(&coeffs, pool) {
-        return Err(refuse(coeffs.len() as u32, idx as u32, indeterminate));
+        return Err(refuse(coeffs.len() as u32, idx as u32, indeterminate, ctx));
     }
     Ok((valuation, coeffs))
 }
@@ -367,11 +397,11 @@ fn series_at_infinity(
     var: ExprId,
     point: ExprId,
     order: u32,
-    frame: &SeriesFrame,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
 ) -> Result<Series, SeriesError> {
     let Some(sign) = infinite_point_sign(point, pool) else {
-        return Err(refuse(order, 0, SeriesRefusalCause::InfinitePoint));
+        return Err(refuse(order, 0, SeriesRefusalCause::InfinitePoint, ctx));
     };
     let t = pool.symbol("__sinf_t", Domain::Positive);
     let inv_t = pool.pow(t, pool.integer(-1_i32));
@@ -401,51 +431,46 @@ fn series_at_infinity(
 
     let mut last_err = None;
     for &(shift, u) in &candidates {
-        LAST_REFUSAL.with(|c| c.set(None));
+        ctx.refusal = None;
         // Coefficients of `u` from its own valuation on; the extracted
         // `t^shift` moves them up by `shift`, so covering every exponent below
         // `n` takes `n − shift` of them.
-        let expand = |n: u32| -> Result<LocalExpansion, SeriesError> {
+        let expand = |ctx: &mut LimitCtx, n: u32| -> Result<LocalExpansion, SeriesError> {
             let need = i64::from(n) - i64::from(shift);
             let n_u = u32::try_from(need.max(1)).unwrap_or(u32::MAX);
-            let mut e = local_expansion(u, t, zero, n_u, pool)?;
+            let mut e = local_expansion_with(u, t, zero, n_u, pool, ctx)?;
             e.valuation = e.valuation.saturating_add(shift);
             Ok(e)
         };
-        match complete_expansion(
-            expand,
-            order,
-            SeriesRefusalCause::InfinitePoint,
-            frame,
-            pool,
-        ) {
+        match complete_expansion(expand, order, SeriesRefusalCause::InfinitePoint, pool, ctx) {
             Ok((valuation, coeffs)) => {
                 let out = assemble_series_at_infinity(&coeffs, valuation, var, sign, order, pool);
                 if contains_non_finite_atom(pool, out.0)
                     || crate::kernel::subs::mentions_var(out.0, t, pool)
                 {
-                    last_err = Some(refuse(order, 0, SeriesRefusalCause::InfinitePoint));
+                    last_err = Some(refuse(order, 0, SeriesRefusalCause::InfinitePoint, ctx));
                     continue;
                 }
                 return Ok(out);
             }
             // A budget or work-ceiling trip is final: a second candidate would
             // only spend more of what has already run out.
-            Err(e) if exhaustion_pending() => {
+            Err(e) if exhaustion_pending(ctx) => {
                 return Err(e);
             }
             Err(e) => last_err = Some(e),
         }
     }
-    Err(last_err.unwrap_or_else(|| refuse(order, 0, SeriesRefusalCause::InfinitePoint)))
+    match last_err {
+        Some(e) => Err(e),
+        None => Err(refuse(order, 0, SeriesRefusalCause::InfinitePoint, ctx)),
+    }
 }
 
 /// `true` (leaving it pending) when the refusal on record is an exhaustion.
-fn exhaustion_pending() -> bool {
-    LAST_REFUSAL.with(|c| {
-        c.get()
-            .is_some_and(|r| matches!(r.cause, SeriesRefusalCause::Exhausted))
-    })
+fn exhaustion_pending(ctx: &LimitCtx) -> bool {
+    ctx.refusal
+        .is_some_and(|r| matches!(r.cause, SeriesRefusalCause::Exhausted))
 }
 
 /// `∑ cₑ·(±1)ᵉ·var⁻ᵉ + O(var^{−order})` over `valuation ≤ e < order`.
@@ -496,12 +521,25 @@ pub(crate) struct LocalExpansion {
     pub h_expr: ExprId,
 }
 
+/// [`local_expansion_with`] outside any `limit`, `series` or Puiseux call:
+/// no node ceiling, and a truncated coefficient loop is the prefix asked for.
 pub(crate) fn local_expansion(
     expr: ExprId,
     var: ExprId,
     point: ExprId,
     order: u32,
     pool: &ExprPool,
+) -> Result<LocalExpansion, SeriesError> {
+    local_expansion_with(expr, var, point, order, pool, &mut LimitCtx::unbounded())
+}
+
+pub(crate) fn local_expansion_with(
+    expr: ExprId,
+    var: ExprId,
+    point: ExprId,
+    order: u32,
+    pool: &ExprPool,
+    ctx: &mut LimitCtx,
 ) -> Result<LocalExpansion, SeriesError> {
     if order == 0 {
         return Err(SeriesError::InvalidOrder);
@@ -513,15 +551,7 @@ pub(crate) fn local_expansion(
     // (`Piecewise((x > 0, 1); default=-1)` at 0 came back as `-1 + O(x³)`).
     // There is no Taylor series there; refuse.
     if piecewise_boundary_at(expr, var, point, pool) {
-        LAST_REFUSAL.with(|c| {
-            c.set(Some(SeriesRefusal {
-                requested: order,
-                computed: 0,
-                budget: None,
-                cause: SeriesRefusalCause::PiecewiseBoundary,
-            }))
-        });
-        return Err(SeriesError::InvalidOrder);
+        return Err(refuse(order, 0, SeriesRefusalCause::PiecewiseBoundary, ctx));
     }
 
     let xi = pool.symbol("__sxp", Domain::Real);
@@ -541,7 +571,7 @@ pub(crate) fn local_expansion(
     // with truncated power-series arithmetic instead of `order` rounds of
     // differentiate-substitute-simplify. Same coefficients, same literals;
     // anything it does not cover falls through to the route below unchanged.
-    if tps_enabled() {
+    if tps_enabled(ctx) {
         if let Some((valuation, coeffs)) = super::tps::tps_expansion(shifted, xi, order, pool) {
             let coeffs = coeffs
                 .iter()
@@ -555,46 +585,22 @@ pub(crate) fn local_expansion(
         }
     }
 
-    let direct = expansion_matched_laurent(shifted, xi, h_expr, order, pool)?;
+    let direct = expansion_matched_laurent(shifted, xi, h_expr, order, pool, ctx)?;
     if first_indeterminate(&direct.coeffs, pool).is_none() {
         return Ok(direct);
     }
 
     // A coefficient is `0/0`, `1/0`, `log(0)`, … — the expansion point is
     // singular for the *form* the coefficients were computed in, which is not
-    // the same thing as singular for the function. Try the quotient route,
-    // which divides power series instead of substituting into a quotient and
-    // therefore sees through a removable singularity.
+    // the same thing as singular for the function. Try the repairs.
     //
-    // The refusal channel is saved and restored so a probe that runs out of
-    // room cannot make a *successful* repair look like a work-ceiling trip.
-    let saved = LAST_REFUSAL.with(|c| c.get());
-    if let Some(repaired) = quotient_expansion(shifted, xi, h_expr, order, pool)? {
-        if first_indeterminate(&repaired.coeffs, pool).is_none() {
-            LAST_REFUSAL.with(|c| c.set(saved));
-            return Ok(repaired);
-        }
-    }
-
-    // A removable singularity *inside* a function argument — `log(x·x⁻¹)`,
-    // `exp(x·(−2x⁻¹)⁻¹)` — is invisible to the quotient route, which treats
-    // `log(…)` as an opaque generator. Simplifying the shifted expression
-    // cancels it (`x·x⁻¹ ↦ 1`), which is sound here because a series is a
-    // statement about a punctured neighbourhood: the two forms agree there.
-    // Tried last so it changes nothing that already expanded.
-    let simplified = simplify(shifted, pool).value;
-    if simplified != shifted {
-        let again = expansion_matched_laurent(simplified, xi, h_expr, order, pool)?;
-        if first_indeterminate(&again.coeffs, pool).is_none() {
-            LAST_REFUSAL.with(|c| c.set(saved));
-            return Ok(again);
-        }
-        if let Some(repaired) = quotient_expansion(simplified, xi, h_expr, order, pool)? {
-            if first_indeterminate(&repaired.coeffs, pool).is_none() {
-                LAST_REFUSAL.with(|c| c.set(saved));
-                return Ok(repaired);
-            }
-        }
+    // A repair that succeeds discards whatever refusal its failed probes
+    // recorded, so a probe that ran out of room cannot make a *successful*
+    // repair look like a work-ceiling trip.
+    let before_repair = ctx.refusal;
+    if let Some(repaired) = repair_singular_form(shifted, xi, h_expr, order, pool, ctx)? {
+        ctx.refusal = before_repair;
+        return Ok(repaired);
     }
 
     // The repair does not apply (branch point, essential singularity, a
@@ -606,33 +612,54 @@ pub(crate) fn local_expansion(
     Ok(direct)
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Test-only switch back to the general route, so the differential tests
-    /// can compare the fast path against it in one pool.
-    static TPS_DISABLED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Run `f` with the truncated-power-series fast path switched off.
-#[cfg(test)]
-pub(crate) fn without_tps<T>(f: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            TPS_DISABLED.with(|c| c.set(self.0));
+/// The repairs for an expansion whose coefficients came out indeterminate,
+/// in order; the first whose coefficients are all values.
+fn repair_singular_form(
+    shifted: ExprId,
+    xi: ExprId,
+    h_expr: ExprId,
+    order: u32,
+    pool: &ExprPool,
+    ctx: &mut LimitCtx,
+) -> Result<Option<LocalExpansion>, SeriesError> {
+    let usable = |e: &LocalExpansion| first_indeterminate(&e.coeffs, pool).is_none();
+    // The quotient route divides power series instead of substituting into a
+    // quotient and therefore sees through a removable singularity.
+    if let Some(repaired) = quotient_expansion(shifted, xi, h_expr, order, pool, ctx)? {
+        if usable(&repaired) {
+            return Ok(Some(repaired));
         }
     }
-    let _restore = Restore(TPS_DISABLED.with(|c| c.replace(true)));
-    f()
+
+    // A removable singularity *inside* a function argument — `log(x·x⁻¹)`,
+    // `exp(x·(−2x⁻¹)⁻¹)` — is invisible to the quotient route, which treats
+    // `log(…)` as an opaque generator. Simplifying the shifted expression
+    // cancels it (`x·x⁻¹ ↦ 1`), which is sound here because a series is a
+    // statement about a punctured neighbourhood: the two forms agree there.
+    // Tried last so it changes nothing that already expanded.
+    let simplified = simplify(shifted, pool).value;
+    if simplified != shifted {
+        let again = expansion_matched_laurent(simplified, xi, h_expr, order, pool, ctx)?;
+        if usable(&again) {
+            return Ok(Some(again));
+        }
+        if let Some(repaired) = quotient_expansion(simplified, xi, h_expr, order, pool, ctx)? {
+            if usable(&repaired) {
+                return Ok(Some(repaired));
+            }
+        }
+    }
+    Ok(None)
 }
 
-fn tps_enabled() -> bool {
+fn tps_enabled(ctx: &LimitCtx) -> bool {
     #[cfg(test)]
     {
-        !TPS_DISABLED.with(|c| c.get())
+        !ctx.tps_disabled
     }
     #[cfg(not(test))]
     {
+        let _ = ctx;
         true
     }
 }
@@ -684,6 +711,7 @@ fn quotient_expansion(
     h_expr: ExprId,
     order: u32,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
 ) -> Result<Option<LocalExpansion>, SeriesError> {
     let Ok((num, den)) = together_parts(shifted, vec![xi], pool) else {
         return Ok(None);
@@ -699,7 +727,7 @@ fn quotient_expansion(
         // `(x²−1)/(x−1)` shape, where the quotient *is* a polynomial and there
         // is nothing left to divide. Expanding the cancelled form is the whole
         // repair.
-        let coeffs = taylor_coefficients(num, xi, order, pool)?;
+        let coeffs = taylor_coefficients(num, xi, order, pool, ctx)?;
         if coeffs.len() < order as usize {
             return Ok(None);
         }
@@ -710,7 +738,7 @@ fn quotient_expansion(
         }));
     }
 
-    let Some((d_probe, vd)) = probe_valuation(den, xi, order, pool)? else {
+    let Some((d_probe, vd)) = probe_valuation(den, xi, order, pool, ctx)? else {
         return Ok(None);
     };
     // `vd == 0` is not an exit: the denominator is a unit at the point, and
@@ -718,7 +746,7 @@ fn quotient_expansion(
     // there (`((x−2)/x)⁻¹`, which `together` turns into `x/(x−2)`). Dividing
     // two analytic series by a unit is exactly right; a numerator that is
     // itself singular is caught by the indeterminate check on `a` below.
-    let Some((n_probe, vn)) = probe_valuation(num, xi, order, pool)? else {
+    let Some((n_probe, vn)) = probe_valuation(num, xi, order, pool, ctx)? else {
         return Ok(None);
     };
 
@@ -737,8 +765,8 @@ fn quotient_expansion(
     }
 
     // Unit parts: `a_i = numerator coefficient (vn + i)`, likewise for `b`.
-    let a = unit_part(&n_probe, num, xi, vn, num_taylor, pool)?;
-    let b = unit_part(&d_probe, den, xi, vd, num_taylor, pool)?;
+    let a = unit_part(&n_probe, num, xi, vn, num_taylor, pool, ctx)?;
+    let b = unit_part(&d_probe, den, xi, vd, num_taylor, pool, ctx)?;
     let (Some(a), Some(b)) = (a, b) else {
         return Ok(None);
     };
@@ -763,7 +791,7 @@ fn quotient_expansion(
             pool.add(terms)
         };
         coeffs.push(simplify(pool.mul(vec![numer, inv_b0]), pool).value);
-        if coeff_loop_should_stop(pool) {
+        if coeff_loop_should_stop(pool, ctx) {
             return Ok(None);
         }
     }
@@ -800,12 +828,13 @@ fn probe_valuation(
     xi: ExprId,
     order: u32,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
 ) -> Result<Option<(Vec<ExprId>, usize)>, SeriesError> {
     let mut slack = VALUATION_PROBE_SLACK;
     loop {
         let probe = (order as usize).saturating_add(slack);
         let probe_u32 = probe.min(u32::MAX as usize) as u32;
-        let coeffs = taylor_coefficients(expr, xi, probe_u32, pool)?;
+        let coeffs = taylor_coefficients(expr, xi, probe_u32, pool, ctx)?;
         if let Some(v) = leading_index(&coeffs, pool) {
             return Ok(Some((coeffs, v)));
         }
@@ -855,6 +884,7 @@ fn unit_part(
     v: usize,
     wanted: u32,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
 ) -> Result<Option<Vec<ExprId>>, SeriesError> {
     let need = v.saturating_add(wanted as usize);
     if probed.len() >= need {
@@ -863,7 +893,7 @@ fn unit_part(
     let Ok(need_u32) = u32::try_from(need) else {
         return Ok(None);
     };
-    let full = taylor_coefficients(expr, xi, need_u32, pool)?;
+    let full = taylor_coefficients(expr, xi, need_u32, pool, ctx)?;
     if full.len() < need {
         // The coefficient loop stopped early (ceiling or budget).
         return Ok(None);
@@ -1258,17 +1288,14 @@ fn unipoly_strip_low(p: &UniPoly, k: u32) -> UniPoly {
 pub const MAX_SERIES_POOL_GROWTH: usize = 50_000;
 
 thread_local! {
-    /// Absolute `pool.len()` ceiling for [`taylor_coefficients`], or `None` for
-    /// "compute every coefficient that was asked for".
-    static COEFF_POOL_CEILING: Cell<Option<usize>> = const { Cell::new(None) };
-    /// `true` while a [`series`] call is on the stack, which is the only
-    /// context in which a truncated coefficient loop is a refusal rather than
-    /// the requested behaviour.
-    static IN_SERIES: Cell<bool> = const { Cell::new(false) };
-    /// The refusal behind the [`SeriesError::InvalidOrder`] the current thread
-    /// is about to return, if that error is a work-ceiling trip rather than a
-    /// zero `order`.
-    static LAST_REFUSAL: Cell<Option<SeriesRefusal>> = const { Cell::new(None) };
+    /// The refusal the most recent [`series`] call on this thread returned
+    /// behind its [`SeriesError::InvalidOrder`], for [`take_series_refusal`].
+    /// Written only by `series` itself, as it returns.
+    static PUBLISHED_REFUSAL: Cell<Option<SeriesRefusal>> = const { Cell::new(None) };
+}
+
+fn publish_series_refusal(refusal: Option<SeriesRefusal>) {
+    PUBLISHED_REFUSAL.with(|c| c.set(refusal));
 }
 
 /// A [`series`] call that could not reach the order it was asked for.
@@ -1465,39 +1492,6 @@ impl crate::errors::AlkahestError for SeriesRefusal {
     }
 }
 
-/// RAII marker for the outermost [`series`] frame on this thread.
-pub(crate) struct SeriesFrame {
-    outermost: bool,
-}
-
-impl SeriesFrame {
-    /// Did the coefficient loop stop early during this call?
-    fn refusal_pending(&self) -> bool {
-        LAST_REFUSAL.with(|c| c.get().is_some())
-    }
-}
-
-impl Drop for SeriesFrame {
-    fn drop(&mut self) {
-        if self.outermost {
-            IN_SERIES.with(|c| c.set(false));
-        }
-    }
-}
-
-/// Enter a [`series`] frame, clearing any refusal left by an earlier call so a
-/// pending one always describes the call that just returned.
-fn enter_series_frame() -> SeriesFrame {
-    LAST_REFUSAL.with(|c| c.set(None));
-    IN_SERIES.with(|c| {
-        let already = c.get();
-        c.set(true);
-        SeriesFrame {
-            outermost: !already,
-        }
-    })
-}
-
 /// Take the refusal behind the [`SeriesError::InvalidOrder`] that just came
 /// back, if there was one.
 ///
@@ -1508,64 +1502,11 @@ fn enter_series_frame() -> SeriesFrame {
 /// Consuming, so one refusal is reported once and cannot leak into a later
 /// unrelated error. Thread-local, like the ceiling itself.
 pub fn take_series_refusal() -> Option<SeriesRefusal> {
-    LAST_REFUSAL.with(|c| c.take())
-}
-
-/// RAII installer for the [`taylor_coefficients`] ceiling; restores the
-/// previous value on drop, including on panic-unwind.
-pub(crate) struct CoeffCeiling(Option<usize>);
-
-impl Drop for CoeffCeiling {
-    fn drop(&mut self) {
-        COEFF_POOL_CEILING.with(|c| c.set(self.0));
-    }
-}
-
-/// Stop [`taylor_coefficients`] early once the pool has grown past `ceiling`,
-/// returning the coefficients computed so far.
-///
-/// [`crate::calculus::limits`] scans for the first nonzero coefficient, so a
-/// short prefix is either enough to answer or an honest "no answer at this
-/// order", never a wrong answer, and it simply uses what it got. [`series`]
-/// installs a ceiling too — it has to, or the loop is unbounded — but it treats
-/// a short prefix as a **refusal** ([`take_series_refusal`]): returning it would
-/// understate the `O(·)` term, which would be a lie rather than a limitation.
-///
-/// Successive Taylor coefficients are formed by differentiating *without*
-/// re-simplifying, so for expressions whose derivatives do not close (nested
-/// radicals) each one is a constant factor larger than the last. Without this
-/// the loop is unbounded in both time and memory, and — being a single call —
-/// gives the caller nowhere to place a cancellation checkpoint.
-pub(crate) fn enter_coeff_ceiling(ceiling: usize) -> CoeffCeiling {
-    COEFF_POOL_CEILING.with(|c| {
-        let prev = c.get();
-        c.set(Some(ceiling));
-        CoeffCeiling(prev)
-    })
-}
-
-thread_local! {
-    /// Set when [`taylor_coefficients`] stopped on [`next_step_would_overrun`].
-    static COEFF_OVERRUN: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Whether a coefficient loop on this thread stopped because its next step
-/// would have crossed the ceiling, since the last [`clear_coeff_overrun`].
-/// `limit` reports a failure after such a stop as running out of room
-/// (`E-LIMIT-004`) rather than as "no rule applies".
-pub(crate) fn coeff_overrun_predicted() -> bool {
-    COEFF_OVERRUN.with(|c| c.get())
-}
-
-/// Reset [`coeff_overrun_predicted`]; called at the start of every outermost
-/// `limit`.
-pub(crate) fn clear_coeff_overrun() {
-    COEFF_OVERRUN.with(|c| c.set(false));
-    PREDICTED_WALL_TRIP.with(|c| c.set(None));
+    PUBLISHED_REFUSAL.with(|c| c.take())
 }
 
 /// `true` when a coefficient step growing the pool `GROWTH_FACTOR` times as
-/// much as the last one did (`grown` nodes) would cross the installed
+/// much as the last one did (`grown` nodes) would cross the context's
 /// ceiling. Never true without a ceiling.
 ///
 /// Stopping there, rather than on the ceiling itself, keeps one runaway
@@ -1574,9 +1515,16 @@ pub(crate) fn clear_coeff_overrun() {
 /// ceiling by gigabytes before the next check (`log(e^t)/t` at ∞ aborted the
 /// process on a 14 GB allocation). The expansion route declines with the
 /// prefix it has, and the remaining routes still get their turn.
-fn next_step_would_overrun(pool: &ExprPool, grown: usize) -> bool {
+///
+/// [`crate::calculus::limits`] scans for the first nonzero coefficient, so a
+/// short prefix is either enough to answer or an honest "no answer at this
+/// order", never a wrong answer, and it simply uses what it got. [`series`]
+/// treats a short prefix as a **refusal** ([`take_series_refusal`]): returning
+/// it would understate the `O(·)` term, which would be a lie rather than a
+/// limitation.
+fn next_step_would_overrun(pool: &ExprPool, grown: usize, ctx: &LimitCtx) -> bool {
     const GROWTH_FACTOR: usize = 8;
-    match COEFF_POOL_CEILING.with(|c| c.get()) {
+    match ctx.coeff_ceiling() {
         Some(ceiling) => {
             pool.len()
                 .saturating_add(grown.saturating_mul(GROWTH_FACTOR))
@@ -1586,10 +1534,10 @@ fn next_step_would_overrun(pool: &ExprPool, grown: usize) -> bool {
     }
 }
 
-/// `true` when the installed ceiling has been reached, or the ambient
+/// `true` when the context's ceiling has been reached, or the ambient
 /// [`crate::budget`] has been exhausted / cancelled.
-fn coeff_loop_should_stop(pool: &ExprPool) -> bool {
-    match COEFF_POOL_CEILING.with(|c| c.get()) {
+fn coeff_loop_should_stop(pool: &ExprPool, ctx: &LimitCtx) -> bool {
+    match ctx.coeff_ceiling() {
         Some(ceiling) => pool.len() > ceiling || crate::budget::check().is_err(),
         None => crate::budget::check().is_err(),
     }
@@ -1606,30 +1554,16 @@ fn coeff_loop_should_stop(pool: &ExprPool) -> bool {
 /// after 16 s. Predicting the next step from the last one (with the same
 /// growth factor [`next_step_would_overrun`] uses for memory) stops before
 /// starting a step that cannot finish in time, and records the wall-clock
-/// error the budget would have reported (see [`take_predicted_wall_trip`]).
-fn next_step_would_exceed_wall(last_step: std::time::Duration) -> bool {
+/// error the budget would have reported as a [`StopCause::PredictedWall`].
+fn next_step_would_exceed_wall(last_step: std::time::Duration, ctx: &mut LimitCtx) -> bool {
     const GROWTH_FACTOR: u32 = 4;
     match crate::budget::wall_trip_within(last_step.saturating_mul(GROWTH_FACTOR)) {
         Some(trip) => {
-            PREDICTED_WALL_TRIP.with(|c| c.set(Some(trip)));
+            ctx.record_stop(StopCause::PredictedWall(trip));
             true
         }
         None => false,
     }
-}
-
-thread_local! {
-    /// The wall-clock trip [`next_step_would_exceed_wall`] predicted.
-    static PREDICTED_WALL_TRIP: Cell<Option<crate::budget::BudgetError>> =
-        const { Cell::new(None) };
-}
-
-/// The wall-clock budget error a coefficient loop on this thread stopped
-/// short of, since the last call (cleared by taking it, and by
-/// [`clear_coeff_overrun`]). `limit` reports it as the budget error it is —
-/// the step that would have crossed the limit was simply not started.
-pub(crate) fn take_predicted_wall_trip() -> Option<crate::budget::BudgetError> {
-    PREDICTED_WALL_TRIP.with(|c| c.take())
 }
 
 fn taylor_coefficients(
@@ -1637,6 +1571,7 @@ fn taylor_coefficients(
     xi: ExprId,
     num: u32,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
 ) -> Result<Vec<ExprId>, SeriesError> {
     let mut mapping = HashMap::new();
     mapping.insert(xi, pool.integer(0_i32));
@@ -1645,24 +1580,23 @@ fn taylor_coefficients(
     // for `series` to turn into a refusal. Every other caller wants the
     // prefix, so nothing is recorded for them and no stale refusal is left
     // behind for the next `take_series_refusal`.
-    let exhausted_at = |k: u32| {
-        if IN_SERIES.with(|c| c.get()) {
-            let refusal = SeriesRefusal {
+    let exhausted_at = |k: u32, ctx: &mut LimitCtx| {
+        if ctx.series_mode() {
+            ctx.refusal = Some(SeriesRefusal {
                 requested: num,
                 computed: k,
                 budget: crate::budget::check()
                     .err()
-                    .or_else(|| PREDICTED_WALL_TRIP.with(|c| c.get())),
+                    .or_else(|| ctx.predicted_wall_trip()),
                 cause: SeriesRefusalCause::Exhausted,
-            };
-            LAST_REFUSAL.with(|c| c.set(Some(refusal)));
+            });
         }
     };
     let mut step_start = pool.len();
     let mut step_clock = std::time::Instant::now();
     for k in 0..num {
-        if k > 0 && coeff_loop_should_stop(pool) {
-            exhausted_at(k);
+        if k > 0 && coeff_loop_should_stop(pool, ctx) {
+            exhausted_at(k, ctx);
             break;
         }
         let ev = subs(cur, &mapping, pool);
@@ -1691,7 +1625,7 @@ fn taylor_coefficients(
             // top of the loop never sees a trip during the last coefficient;
             // keep only the coefficients that finished.
             if crate::budget::is_exhausted() {
-                exhausted_at(k);
+                exhausted_at(k, ctx);
                 break;
             }
             out.push(coeff);
@@ -1705,11 +1639,11 @@ fn taylor_coefficients(
             // just taken, repeated with that growth, would cross the ceiling.
             let grown = pool.len().saturating_sub(step_start);
             if k > 0
-                && (next_step_would_overrun(pool, grown)
-                    || next_step_would_exceed_wall(step_clock.elapsed()))
+                && (next_step_would_overrun(pool, grown, ctx)
+                    || next_step_would_exceed_wall(step_clock.elapsed(), ctx))
             {
-                COEFF_OVERRUN.with(|c| c.set(true));
-                exhausted_at(k + 1);
+                ctx.record_stop(StopCause::NodeCeiling);
+                exhausted_at(k + 1, ctx);
                 break;
             }
             step_start = pool.len();
@@ -1773,11 +1707,12 @@ fn expansion_matched_laurent(
     h_expr: ExprId,
     order: u32,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
 ) -> Result<LocalExpansion, SeriesError> {
     let (nums, dens) = match collect_term_factors(shifted, pool) {
         Some(p) => p,
         None => {
-            let coeffs = taylor_coefficients(shifted, xi, order, pool)?;
+            let coeffs = taylor_coefficients(shifted, xi, order, pool, ctx)?;
             return Ok(LocalExpansion {
                 valuation: 0,
                 coeffs,
@@ -1792,7 +1727,7 @@ fn expansion_matched_laurent(
     let rf = match RationalFunction::from_symbolic(n_expr, d_expr, vec![xi], pool) {
         Ok(r) => r,
         Err(_) => {
-            let coeffs = taylor_coefficients(shifted, xi, order, pool)?;
+            let coeffs = taylor_coefficients(shifted, xi, order, pool, ctx)?;
             return Ok(LocalExpansion {
                 valuation: 0,
                 coeffs,
@@ -1812,7 +1747,7 @@ fn expansion_matched_laurent(
     let n_uni = match UniPoly::from_symbolic(rf.numer.to_expr(pool), xi, pool) {
         Ok(u) => u,
         Err(_) => {
-            let coeffs = taylor_coefficients(shifted, xi, order, pool)?;
+            let coeffs = taylor_coefficients(shifted, xi, order, pool, ctx)?;
             return Ok(LocalExpansion {
                 valuation: 0,
                 coeffs,
@@ -1823,7 +1758,7 @@ fn expansion_matched_laurent(
     let d_uni = match UniPoly::from_symbolic(rf.denom.to_expr(pool), xi, pool) {
         Ok(u) => u,
         Err(_) => {
-            let coeffs = taylor_coefficients(shifted, xi, order, pool)?;
+            let coeffs = taylor_coefficients(shifted, xi, order, pool, ctx)?;
             return Ok(LocalExpansion {
                 valuation: 0,
                 coeffs,
@@ -1845,7 +1780,7 @@ fn expansion_matched_laurent(
     let vd = match unipoly_valuation(&d_uni) {
         Some(v) => v,
         None => {
-            let coeffs = taylor_coefficients(shifted, xi, order, pool)?;
+            let coeffs = taylor_coefficients(shifted, xi, order, pool, ctx)?;
             return Ok(LocalExpansion {
                 valuation: 0,
                 coeffs,
@@ -1860,7 +1795,7 @@ fn expansion_matched_laurent(
 
     let d0c = d0.coefficients();
     if d0c.is_empty() || d0c[0] == 0 {
-        let coeffs = taylor_coefficients(shifted, xi, order, pool)?;
+        let coeffs = taylor_coefficients(shifted, xi, order, pool, ctx)?;
         return Ok(LocalExpansion {
             valuation: 0,
             coeffs,
@@ -1887,7 +1822,7 @@ fn expansion_matched_laurent(
         });
     }
 
-    let coeffs = taylor_coefficients(g, xi, num_taylor, pool)?;
+    let coeffs = taylor_coefficients(g, xi, num_taylor, pool, ctx)?;
     Ok(LocalExpansion {
         valuation,
         coeffs,
@@ -1971,6 +1906,9 @@ mod tests {
     /// A wall-clock trip predicted by an earlier call used to survive until
     /// the next `limit`, so a later *unbudgeted* `series` that hit the node
     /// ceiling reported that stale `E-BUDGET-*` instead of `E-SERIES-003`.
+    /// The trip now lives in the call's own context, so there is nothing for
+    /// an earlier call to leave behind: an unbudgeted refusal names the work
+    /// ceiling, and a successful call leaves no refusal pending.
     #[test]
     fn series_does_not_report_a_stale_predicted_wall_trip() {
         use crate::errors::AlkahestError;
@@ -1978,12 +1916,13 @@ mod tests {
         let t = p.symbol("t", Domain::Real);
         let inner = p.add(vec![p.pow(t, p.integer(-2)), p.pow(t, p.integer(-1))]);
         let ex = p.func("sqrt", vec![inner]);
-        PREDICTED_WALL_TRIP.with(|c| {
-            c.set(Some(crate::budget::BudgetError::WallClock {
-                limit: std::time::Duration::from_millis(1),
-                elapsed: std::time::Duration::from_millis(2),
-            }))
-        });
+        {
+            // A budgeted call that may well predict a wall trip first.
+            let _b = crate::budget::enter(
+                crate::budget::Budget::new().with_wall(std::time::Duration::from_millis(1)),
+            );
+            let _ = series(ex, t, p.integer(0), 32, &p);
+        }
         match series(ex, t, p.integer(0), 32, &p) {
             Ok(_) => assert_eq!(take_series_refusal(), None),
             Err(_) => {
@@ -1992,10 +1931,8 @@ mod tests {
                 assert_eq!(refusal.budget(), None, "no budget was active");
             }
         }
-        // And a successful series clears it too.
-        PREDICTED_WALL_TRIP.with(|c| c.set(Some(crate::budget::BudgetError::Cancelled)));
         series(p.func("exp", vec![t]), t, p.integer(0), 3, &p).unwrap();
-        assert_eq!(take_predicted_wall_trip(), None);
+        assert_eq!(take_series_refusal(), None);
     }
 
     /// The carrier variant keeps its original meaning: `order == 0` is a user
@@ -2393,7 +2330,15 @@ mod tests {
         assert_eq!(exp.valuation + exp.coeffs.len() as i32, 5);
         let values = coeff_values(e, x, p.integer(0), 5, &p);
         assert_close(&values[lead..], &[-1.0 / 6.0, 0.0, -7.0 / 360.0, 0.0]);
-        let general = without_tps(|| local_expansion(e, x, p.integer(0), 5, &p).unwrap());
+        let general = local_expansion_with(
+            e,
+            x,
+            p.integer(0),
+            5,
+            &p,
+            &mut LimitCtx::unbounded().without_tps(),
+        )
+        .unwrap();
         assert_eq!(general.valuation, 1);
     }
 
@@ -2800,8 +2745,11 @@ mod tps_differential {
         // composition can make one coefficient's `simplify` run for minutes),
         // so every run gets a wall clock; a trip reads `E-BUDGET`.
         let _budget = crate::budget::enter(crate::budget::Budget::new().with_wall(wall));
-        let go = || series(e, x, point, order, p);
-        let r = if general { without_tps(go) } else { go() };
+        let r = if general {
+            series_without_tps(e, x, point, order, p)
+        } else {
+            series(e, x, point, order, p)
+        };
         let r = match r {
             Ok(s) => Ok(s.expr()),
             Err(err) => Err(match take_series_refusal() {
@@ -3232,11 +3180,11 @@ mod tps_differential {
         let order = 9;
         let at = |steps: u64| {
             let _b = crate::budget::enter(crate::budget::Budget::new().with_max_steps(steps));
-            let r = without_tps(|| series(e, x, p.integer(0), order, &p)).ok();
+            let r = series_without_tps(e, x, p.integer(0), order, &p).ok();
             let _ = take_series_refusal();
             r.map(|s| s.expr())
         };
-        let full = without_tps(|| series(e, x, p.integer(0), order, &p))
+        let full = series_without_tps(e, x, p.integer(0), order, &p)
             .unwrap()
             .expr();
         let (mut lo, mut hi) = (1_u64, 1_u64 << 40);
