@@ -759,6 +759,7 @@ fn numeric_evidence_contradicts(
     };
 
     let claimed = constant_f64(result, pool);
+    let claims_infinity = is_pos_infinity(result, pool) || is_neg_infinity(result, pool);
 
     // Cheap probe before the full analysis. The convergence test below costs up
     // to eight evaluations, and the overwhelming majority of calls are limits
@@ -768,7 +769,7 @@ fn numeric_evidence_contradicts(
     //
     // Skipping here can only make the check stay *silent*, never fire wrongly,
     // which is the direction a refutation check is allowed to be wrong in.
-    if !probe_looks_suspicious(expr, var, at, direction, claimed, pool) {
+    if !probe_looks_suspicious(expr, var, at, direction, claimed, claims_infinity, pool) {
         return false;
     }
 
@@ -786,16 +787,31 @@ fn numeric_evidence_contradicts(
         }
     }
 
-    // Any direction: compare the symbolic answer against the side(s) it claims
-    // to describe. Only meaningful when the answer is itself a finite number —
-    // `∞` and symbolic results are left alone.
-    let Some(claimed) = claimed else {
-        return false;
-    };
     let sides: [&Option<SideEstimate>; 2] = match direction {
         LimitDirection::Plus => [&right, &None],
         LimitDirection::Minus => [&left, &None],
         LimitDirection::Bidirectional => [&left, &right],
+    };
+    // A claimed `±∞` is refuted by a side whose samples have *stopped
+    // moving*: over the last decade of offsets they changed by at most `10⁻³`
+    // of their magnitude. A function that really diverges does not do that at
+    // these offsets — `1/x` grows tenfold per decade, `log x` moves by
+    // `ln 10`, even `log log log(1/x)` by about 8% — and a power `x^{−a}`
+    // settles this far only for `a < 5·10⁻⁴`. This is ten times stricter than
+    // the settling the finite comparison below accepts, because the claim it
+    // refutes is a statement about every smaller offset.
+    if claims_infinity {
+        return sides
+            .into_iter()
+            .flatten()
+            .any(|side| side.movement <= 1e-3 * (1.0 + side.value.abs()));
+    }
+
+    // Any direction: compare the symbolic answer against the side(s) it claims
+    // to describe. Only meaningful when the answer is itself a finite number —
+    // symbolic results are left alone.
+    let Some(claimed) = claimed else {
+        return false;
     };
     for side in sides.into_iter().flatten() {
         let tol = 1e-6 * (1.0 + claimed.abs()) + 20.0 * side.movement;
@@ -842,6 +858,7 @@ fn probe_looks_suspicious(
     at: f64,
     direction: LimitDirection,
     claimed: Option<f64>,
+    claims_infinity: bool,
     pool: &ExprPool,
 ) -> bool {
     // Two offsets a hundredfold apart, so the *trend* is visible.
@@ -875,6 +892,9 @@ fn probe_looks_suspicious(
             // heading for `claimed` clears it easily, while `x/|x|` (gap 1 at
             // both offsets) does not.
             Some(c) => (f_near - c).abs() > 0.75 * (f_far - c).abs(),
+            // A claimed infinity: suspicious when two decades barely moved
+            // the samples (the refutation in the caller is stricter).
+            None if claims_infinity => (f_near - f_far).abs() <= 1e-2 * (1.0 + f_near.abs()),
             None => false,
         }
     };
@@ -4073,6 +4093,38 @@ mod termination_tests {
                 _ => unreachable!(),
             };
             assert_eq!(r, want, "{src}: {}", p.display(r));
+        }
+    }
+
+    /// A claimed `±∞` used to be beyond the numeric refutation (it compared
+    /// only finite claims). Samples that have settled refute it; a genuine
+    /// divergence, however slow at these offsets, does not.
+    #[test]
+    fn numeric_evidence_refutes_a_claimed_infinity_that_settles() {
+        let p = ExprPool::new();
+        let zero = p.integer(0);
+        let (sinc, x) = parse_x("sin(x)/x", &p);
+        for claim in [p.pos_infinity(), neg_infinity(&p)] {
+            assert!(numeric_evidence_contradicts(
+                sinc,
+                x,
+                zero,
+                LimitDirection::Plus,
+                claim,
+                &p
+            ));
+        }
+        for (src, claim) in [
+            ("1/x", p.pos_infinity()),
+            ("log(x)", neg_infinity(&p)),
+            ("log(-log(x))", p.pos_infinity()),
+            ("x^(-1/100)", p.pos_infinity()),
+        ] {
+            let (e, x) = parse_x(src, &p);
+            assert!(
+                !numeric_evidence_contradicts(e, x, zero, LimitDirection::Plus, claim, &p),
+                "{src}"
+            );
         }
     }
 
