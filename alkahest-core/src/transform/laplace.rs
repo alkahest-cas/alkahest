@@ -219,10 +219,6 @@ impl crate::errors::AlkahestError for LaplaceError {
 // Small helpers
 // ===========================================================================
 
-fn is_free_of(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
-    crate::integrate::risch::poly_rde::is_free_of_var(expr, var, pool)
-}
-
 /// `n!` as an interned integer.
 fn factorial(n: u64, pool: &ExprPool) -> ExprId {
     let mut acc = Integer::from(1);
@@ -239,7 +235,7 @@ fn as_affine(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<(ExprId, Expr
     if expr == var {
         return Some((pool.integer(1_i32), pool.integer(0_i32)));
     }
-    if is_free_of(expr, var, pool) {
+    if !crate::kernel::subs::mentions_var(expr, var, pool) {
         return Some((pool.integer(0_i32), expr));
     }
     match pool.get(expr) {
@@ -256,7 +252,7 @@ fn as_affine(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<(ExprId, Expr
             let mut a_acc: Vec<ExprId> = Vec::new();
             let mut b_acc: Vec<ExprId> = Vec::new();
             for arg in args {
-                if is_free_of(arg, var, pool) {
+                if !crate::kernel::subs::mentions_var(arg, var, pool) {
                     b_acc.push(arg);
                 } else {
                     let (a, b) = as_affine_term(arg, var, pool)?;
@@ -288,7 +284,7 @@ fn as_affine_term(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<(ExprId,
     if expr == var {
         return Some((pool.integer(1_i32), pool.integer(0_i32)));
     }
-    if is_free_of(expr, var, pool) {
+    if !crate::kernel::subs::mentions_var(expr, var, pool) {
         return Some((pool.integer(0_i32), expr));
     }
     if let ExprData::Mul(args) = pool.get(expr) {
@@ -299,7 +295,10 @@ fn as_affine_term(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<(ExprId,
             .filter(|&(i, _)| i != pos)
             .map(|(_, &a)| a)
             .collect();
-        if others.iter().all(|&o| is_free_of(o, var, pool)) {
+        if others
+            .iter()
+            .all(|&o| !crate::kernel::subs::mentions_var(o, var, pool))
+        {
             let coeff = match others.len() {
                 0 => pool.integer(1_i32),
                 1 => others[0],
@@ -412,7 +411,7 @@ fn laplace_inner(
     }
 
     // Constant (free of t): L{c} = c/s.
-    if is_free_of(f, t, pool) {
+    if !crate::kernel::subs::mentions_var(f, t, pool) {
         return Ok(pool.mul(vec![f, recip(s, pool)]));
     }
 
@@ -485,8 +484,9 @@ fn laplace_mul(
     gen: &mut Genericity<'_>,
 ) -> Result<ExprId, LaplaceError> {
     // Pull out the constant (t-free) scalar prefactor.
-    let (consts, rest): (Vec<ExprId>, Vec<ExprId>) =
-        args.iter().partition(|&&a| is_free_of(a, t, pool));
+    let (consts, rest): (Vec<ExprId>, Vec<ExprId>) = args
+        .iter()
+        .partition(|&&a| !crate::kernel::subs::mentions_var(a, t, pool));
     let scalar = match consts.len() {
         0 => None,
         1 => Some(consts[0]),
@@ -1006,7 +1006,7 @@ fn split_s_free_scalar(big_f: ExprId, s: ExprId, pool: &ExprPool) -> Option<(Exp
     let mut free = Vec::new();
     let mut rest = Vec::new();
     for &fac in &factors {
-        if is_free_of(fac, s, pool) {
+        if !crate::kernel::subs::mentions_var(fac, s, pool) {
             free.push(fac);
         } else {
             rest.push(fac);
@@ -1105,7 +1105,7 @@ fn split_rational_term(term: ExprId, s: ExprId, pool: &ExprPool) -> Option<(Expr
         if let ExprData::Pow { base: b, exp } = pool.get(fac) {
             if let ExprData::Integer(e) = pool.get(exp) {
                 let ev = e.0;
-                if ev < 0 && !is_free_of(b, s, pool) {
+                if ev < 0 && crate::kernel::subs::mentions_var(b, s, pool) {
                     // negative power in `s` → part of denominator
                     if base.is_some() && base != Some(b) {
                         // Two distinct denominator factors — not a single PF term.
@@ -1147,7 +1147,7 @@ fn poly_degree(base: ExprId, s: ExprId, pool: &ExprPool) -> Option<u64> {
             Some(deg)
         }
         ExprData::Pow { .. } | ExprData::Mul(_) => monomial_degree(base, s, pool),
-        _ if is_free_of(base, s, pool) => Some(0),
+        _ if !crate::kernel::subs::mentions_var(base, s, pool) => Some(0),
         _ => None,
     }
 }
@@ -1156,7 +1156,7 @@ fn monomial_degree(term: ExprId, s: ExprId, pool: &ExprPool) -> Option<u64> {
     if term == s {
         return Some(1);
     }
-    if is_free_of(term, s, pool) {
+    if !crate::kernel::subs::mentions_var(term, s, pool) {
         return Some(0);
     }
     match pool.get(term) {
@@ -1182,7 +1182,7 @@ fn invert_linear_pole(
     pool: &ExprPool,
 ) -> Result<ExprId, LaplaceError> {
     // numer must be free of s (deg < deg(base) = 1).
-    if !is_free_of(numer, s, pool) {
+    if crate::kernel::subs::mentions_var(numer, s, pool) {
         return Err(LaplaceError::NotInvertible(format!(
             "linear-pole numerator depends on s: {}",
             pool.display(numer)

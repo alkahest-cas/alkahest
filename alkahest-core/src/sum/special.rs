@@ -85,19 +85,6 @@ pub(super) fn zeta_even_coefficient(m: u32) -> Rational {
     Rational::from(sign) * b_2m * Rational::from((two_pow_2m, denom))
 }
 
-/// True when `expr` is (or contains) `k`.
-fn depends_on(expr: ExprId, k: ExprId, pool: &ExprPool) -> bool {
-    if expr == k {
-        return true;
-    }
-    match pool.get(expr) {
-        ExprData::Add(xs) | ExprData::Mul(xs) => xs.iter().any(|&a| depends_on(a, k, pool)),
-        ExprData::Pow { base, exp } => depends_on(base, k, pool) || depends_on(exp, k, pool),
-        ExprData::Func { args, .. } => args.iter().any(|&a| depends_on(a, k, pool)),
-        _ => false,
-    }
-}
-
 /// `p` when `exp` is the literal negative integer `-p` (`p > 0`).
 fn negative_integer_exponent(exp: ExprId, pool: &ExprPool) -> Option<i64> {
     if let ExprData::Integer(n) = pool.get(exp) {
@@ -131,7 +118,7 @@ fn match_p_series_term(term: ExprId, k: ExprId, pool: &ExprPool) -> Option<(Expr
                         }
                     }
                 }
-                if depends_on(a, k, pool) {
+                if crate::kernel::subs::mentions_var(a, k, pool) {
                     return None;
                 }
                 coeff_factors.push(a);

@@ -185,27 +185,16 @@ fn pad_gbpoly(p: &GbPoly, new_n: usize) -> GbPoly {
     }
 }
 
-fn children(expr: ExprId, pool: &ExprPool) -> Vec<ExprId> {
-    pool.with(expr, |data| match data {
-        ExprData::Add(args) | ExprData::Mul(args) | ExprData::Func { args, .. } => args.clone(),
-        ExprData::Pow { base, exp } => vec![*base, *exp],
-        ExprData::BigO(inner) => vec![*inner],
-        _ => vec![],
-    })
-}
-
 fn collect_symbols(
     expr: ExprId,
     pool: &ExprPool,
     seen: &mut HashSet<ExprId>,
     out: &mut Vec<ExprId>,
 ) {
-    let is_sym = pool.with(expr, |d| matches!(d, ExprData::Symbol { .. }));
-    if is_sym && seen.insert(expr) {
-        out.push(expr);
-    }
-    for c in children(expr, pool) {
-        collect_symbols(c, pool, seen, out);
+    for s in crate::kernel::subs::symbols_in(expr, pool) {
+        if seen.insert(s) {
+            out.push(s);
+        }
     }
 }
 

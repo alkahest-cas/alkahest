@@ -106,10 +106,6 @@ fn simp(e: ExprId, pool: &ExprPool) -> ExprId {
     crate::simplify::engine::simplify(e, pool).value
 }
 
-fn mentions(e: ExprId, v: ExprId, pool: &ExprPool) -> bool {
-    crate::kernel::subs::mentions_var(e, v, pool)
-}
-
 /// `Pos`/`NonPos`/`Unknown` for a rate.
 fn rate_sign(a: ExprId, pool: &ExprPool) -> Option<bool> {
     match crate::pde::sturm_liouville::sign(a, pool) {
@@ -230,8 +226,9 @@ fn forward(
             return Ok(pool.add(out));
         }
         ExprData::Mul(xs) => {
-            let (consts, rest): (Vec<ExprId>, Vec<ExprId>) =
-                xs.iter().partition(|&&t| !mentions(t, x, pool));
+            let (consts, rest): (Vec<ExprId>, Vec<ExprId>) = xs
+                .iter()
+                .partition(|&&t| !crate::kernel::subs::mentions_var(t, x, pool));
             if !consts.is_empty() && !rest.is_empty() {
                 let body = if rest.len() == 1 {
                     rest[0]
@@ -288,7 +285,7 @@ fn shape(f: ExprId, x: ExprId, pool: &ExprPool) -> Option<Shape> {
                     pool.add(vec![base, neg(pool.pow(x, pool.integer(2)), pool)]),
                     pool,
                 );
-                if mentions(b, x, pool) || s.lorentz.is_some() {
+                if crate::kernel::subs::mentions_var(b, x, pool) || s.lorentz.is_some() {
                     return None;
                 }
                 s.lorentz = Some(b);
@@ -303,7 +300,7 @@ fn shape(f: ExprId, x: ExprId, pool: &ExprPool) -> Option<Shape> {
                     return None;
                 }
                 let lin = simp(neg(pool.mul(vec![arg, recip(x, pool)]), pool), pool);
-                if !mentions(lin, x, pool) {
+                if !crate::kernel::subs::mentions_var(lin, x, pool) {
                     if s.lin.is_some() {
                         return None;
                     }
@@ -314,7 +311,7 @@ fn shape(f: ExprId, x: ExprId, pool: &ExprPool) -> Option<Shape> {
                     neg(pool.mul(vec![arg, pool.pow(x, pool.integer(-2))]), pool),
                     pool,
                 );
-                if mentions(quad, x, pool) || s.quad.is_some() {
+                if crate::kernel::subs::mentions_var(quad, x, pool) || s.quad.is_some() {
                     return None;
                 }
                 s.quad = Some(quad);
@@ -423,7 +420,11 @@ fn unknown_rule(
     pool: &ExprPool,
 ) -> Option<Result<ExprId, SinCosError>> {
     let v = crate::diff::undefined::view(f, pool)?;
-    if !v.args.iter().any(|&a| mentions(a, x, pool)) {
+    if !v
+        .args
+        .iter()
+        .any(|&a| crate::kernel::subs::mentions_var(a, x, pool))
+    {
         return None;
     }
     let slots: Vec<usize> = (0..v.args.len()).filter(|&j| v.args[j] == x).collect();
@@ -431,7 +432,7 @@ fn unknown_rule(
         .args
         .iter()
         .enumerate()
-        .any(|(j, &a)| !slots.contains(&j) && mentions(a, x, pool));
+        .any(|(j, &a)| !slots.contains(&j) && crate::kernel::subs::mentions_var(a, x, pool));
     if slots.len() != 1 || others {
         return Some(Err(SinCosError::Unknown(format!(
             "{}: {} is not a single bare argument",

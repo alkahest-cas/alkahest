@@ -936,34 +936,7 @@ fn ranking_cmp(a: &JetCoordinate, b: &JetCoordinate) -> std::cmp::Ordering {
 }
 
 pub(crate) fn push_children(n: ExprId, pool: &ExprPool, stack: &mut Vec<ExprId>) {
-    pool.with(n, |d| match d {
-        ExprData::Add(xs) | ExprData::Mul(xs) => stack.extend_from_slice(xs),
-        ExprData::Func { args, .. } | ExprData::Predicate { args, .. } => {
-            stack.extend_from_slice(args)
-        }
-        ExprData::Pow { base, exp } => {
-            stack.push(*base);
-            stack.push(*exp);
-        }
-        ExprData::Piecewise { branches, default } => {
-            for &(c, v) in branches {
-                stack.push(c);
-                stack.push(v);
-            }
-            stack.push(*default);
-        }
-        ExprData::Forall { var, body } | ExprData::Exists { var, body } => {
-            stack.push(*var);
-            stack.push(*body);
-        }
-        ExprData::BigO(a) => stack.push(*a),
-        ExprData::RootSum { poly, var, body } => {
-            stack.push(*poly);
-            stack.push(*var);
-            stack.push(*body);
-        }
-        _ => {}
-    });
+    pool.with(n, |d| d.for_each_child(|c| stack.push(c)));
 }
 
 /// Every symbol node reachable from `expr` (bound ones included).

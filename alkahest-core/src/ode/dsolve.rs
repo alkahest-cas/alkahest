@@ -892,20 +892,10 @@ fn collect_symbol_names(
     pool: &ExprPool,
     out: &mut std::collections::HashSet<String>,
 ) {
-    pool.with(expr, |d| match d {
-        ExprData::Symbol { name, .. } => {
+    crate::kernel::subs::for_each_node(expr, pool, |_, d| {
+        if let ExprData::Symbol { name, .. } = d {
             out.insert(name.clone());
         }
-        ExprData::Add(args) | ExprData::Mul(args) | ExprData::Func { args, .. } => {
-            for &a in args {
-                collect_symbol_names(a, pool, out);
-            }
-        }
-        ExprData::Pow { base, exp } => {
-            collect_symbol_names(*base, pool, out);
-            collect_symbol_names(*exp, pool, out);
-        }
-        _ => {}
     });
 }
 
