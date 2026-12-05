@@ -310,19 +310,10 @@ fn value_at(
     (!has_singular_value(l, pool)).then_some(l)
 }
 
-thread_local! {
-    /// Denominators of the antiderivatives used since the last
-    /// [`take_denominators`]: the FTC value is invalid where one vanishes, so
-    /// the caller expands those index values separately.
-    static DENOMS: std::cell::RefCell<Vec<ExprId>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// The denominators recorded by [`definite`] since the last call.
-pub(crate) fn take_denominators() -> Vec<ExprId> {
-    DENOMS.with(|d| std::mem::take(&mut *d.borrow_mut()))
-}
-
-fn record_denominators(f: ExprId, pool: &ExprPool) {
+/// Append to `out` the denominators of the antiderivative `f` that depend
+/// on an integer symbol (a summation index): the FTC value is invalid where
+/// one vanishes, so the caller expands those index values separately.
+fn record_denominators(f: ExprId, pool: &ExprPool, out: &mut Vec<ExprId>) {
     let mut found = Vec::new();
     let mut stack = vec![f];
     let mut seen = std::collections::HashSet::new();
@@ -354,23 +345,25 @@ fn record_denominators(f: ExprId, pool: &ExprPool) {
         }
         push_children(n, pool, &mut stack);
     }
-    if !found.is_empty() {
-        DENOMS.with(|d| d.borrow_mut().extend(found));
-    }
+    out.extend(found);
 }
 
-/// `∫_{lo}^{hi} body d(var)` by an exactly checked antiderivative.
+/// `∫_{lo}^{hi} body d(var)` by an exactly checked antiderivative.  The
+/// index-dependent denominators of every antiderivative found are appended
+/// to `denominators` (see [`record_denominators`]), also when an endpoint
+/// value then fails.
 pub(crate) fn definite(
     body: ExprId,
     var: ExprId,
     lo: ExprId,
     hi: ExprId,
     pool: &ExprPool,
+    denominators: &mut Vec<ExprId>,
 ) -> Option<ExprId> {
     let Some(f) = antiderivative(body, var, pool) else {
-        return definite_piecewise(body, var, lo, hi, pool);
+        return definite_piecewise(body, var, lo, hi, pool, denominators);
     };
-    record_denominators(f, pool);
+    record_denominators(f, pool, denominators);
     let a = value_at(f, var, lo, true, pool)?;
     let b = value_at(f, var, hi, false, pool)?;
     Some(reduce_integer_trig(simp(sub(b, a, pool), pool), pool))
@@ -378,15 +371,16 @@ pub(crate) fn definite(
 
 /// The iterated integral `∫…∫ body dvars` (first variable innermost):
 /// `(value, closed)`.  Variables that do not close are kept as nested
-/// `Integral` placeholders.
+/// `Integral` placeholders.  Denominators as for [`definite`].
 pub(crate) fn iterated(
     body: ExprId,
     vars: &[(ExprId, ExprId, ExprId)],
     pool: &ExprPool,
+    denominators: &mut Vec<ExprId>,
 ) -> (ExprId, bool) {
     let mut cur = simp(body, pool);
     for (i, &(v, lo, hi)) in vars.iter().enumerate() {
-        match definite(cur, v, lo, hi, pool) {
+        match definite(cur, v, lo, hi, pool, denominators) {
             Some(val) => cur = val,
             None => {
                 // Term by term: close what closes, keep the rest.
@@ -395,7 +389,7 @@ pub(crate) fn iterated(
                     let mut parts = Vec::new();
                     let mut closed = true;
                     for t in xs {
-                        let (v2, c2) = iterated(t, &vars[i..], pool);
+                        let (v2, c2) = iterated(t, &vars[i..], pool, denominators);
                         closed &= c2;
                         parts.push(v2);
                     }
@@ -1036,12 +1030,13 @@ pub(crate) fn merge_integrals(e: ExprId, pool: &ExprPool) -> ExprId {
 /// integration variable and integrate each smooth piece (the branch is
 /// chosen at the piece's midpoint, with the parameters at sample positive
 /// values, and only when two different samples agree).
-pub(crate) fn definite_piecewise(
+fn definite_piecewise(
     body: ExprId,
     var: ExprId,
     lo: ExprId,
     hi: ExprId,
     pool: &ExprPool,
+    denominators: &mut Vec<ExprId>,
 ) -> Option<ExprId> {
     let mut pw = Vec::new();
     let mut stack = vec![body];
@@ -1158,7 +1153,7 @@ pub(crate) fn definite_piecewise(
             map.insert(p, chosen?);
         }
         let piece = simp(super::separate::replace_nodes(body, &map, pool), pool);
-        total.push(definite(piece, var, a, b, pool)?);
+        total.push(definite(piece, var, a, b, pool, denominators)?);
     }
     Some(simp(pool.add(total), pool))
 }

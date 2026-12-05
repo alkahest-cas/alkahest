@@ -233,6 +233,11 @@ struct Ctx<'a> {
     taken: Vec<String>,
 }
 
+/// The most mode groups one sub-problem may process: splits around
+/// exceptional index values and finite Legendre expansions add groups, and
+/// a pathological spectrum must not split without end.
+const MAX_MODE_GROUPS: usize = 400;
+
 /// What one sub-problem produced.
 #[derive(Default)]
 struct Part {
@@ -251,6 +256,13 @@ struct Part {
 }
 
 impl Part {
+    /// The hypotheses, notes and constants of a processed mode group.
+    fn add_delta(&mut self, d: GroupDelta) {
+        self.side.extend(d.side);
+        self.notes.extend(d.notes);
+        self.constants.extend(d.constants);
+    }
+
     fn merge(&mut self, mut o: Part) {
         let off = self.groups.len();
         for c in &mut o.checks {
@@ -1620,6 +1632,8 @@ fn members_of(
                 es.interval.0,
                 es.interval.1,
                 pool,
+                // Only the coefficients' denominators split index ranges.
+                &mut Vec::new(),
             )
         });
         out.push(DirMember {
@@ -2165,17 +2179,34 @@ fn core(p: &Prob, s: Option<usize>, ctx: &mut Ctx<'_>) -> Result<Part, PdeError>
     part.side.extend(side);
     part.notes.extend(notes);
     let mut work: Vec<Vec<DirMember>> = combos;
-    let mut guard = 0;
+    let mut processed = 0;
     while let Some(members) = work.pop() {
-        guard += 1;
-        if guard > 400 {
+        processed += 1;
+        if processed > MAX_MODE_GROUPS {
             return Err(PdeError::SeparationUnsupported(
                 "too many exceptional mode groups".into(),
             ));
         }
-        match process_group(p, &dirs, sdir.as_ref(), &members, kappa, ctx, &mut part)? {
-            GroupOutcome::Done => {}
-            GroupOutcome::Split(more) => work.extend(more),
+        let gi = part.groups.len();
+        match process_group(p, &dirs, sdir.as_ref(), &members, kappa, gi, ctx)? {
+            GroupResult::Accepted(acc) => {
+                let AcceptedGroup {
+                    delta,
+                    group,
+                    checks,
+                    projection,
+                } = *acc;
+                part.add_delta(delta);
+                part.projection.extend(projection);
+                part.checks.extend(checks);
+                part.value.push(group.value);
+                part.groups.push(group);
+            }
+            GroupResult::Empty(delta) => part.add_delta(delta),
+            GroupResult::Split { groups, notes } => {
+                part.notes.extend(notes);
+                work.extend(groups);
+            }
         }
     }
     part.groups.reverse();
@@ -2192,9 +2223,39 @@ fn core(p: &Prob, s: Option<usize>, ctx: &mut Ctx<'_>) -> Result<Part, PdeError>
     Ok(part)
 }
 
-enum GroupOutcome {
-    Done,
-    Split(Vec<Vec<DirMember>>),
+/// What processing one group adds to the answer besides the group itself:
+/// the hypotheses, notes and arbitrary constants its amplitudes rest on.
+#[derive(Default)]
+struct GroupDelta {
+    side: Vec<ExprId>,
+    notes: Vec<String>,
+    constants: Vec<ExprId>,
+}
+
+/// A verified group, its checks and its numeric projection checks.
+struct AcceptedGroup {
+    delta: GroupDelta,
+    group: ModeGroup,
+    checks: Vec<SeriesCheck>,
+    projection: Vec<ProjectionCheck>,
+}
+
+/// The outcome of [`process_group`].  Only `Accepted` and `Empty` carry a
+/// delta for the answer; a split group leaves no trace (no hypothesis, note,
+/// constant or fresh name of its own) and is replaced by its pieces, which
+/// are processed, and contribute their own, in its place.
+enum GroupResult {
+    /// A verified group.
+    Accepted(Box<AcceptedGroup>),
+    /// Every term of the group vanishes; its checks are dropped with it.
+    Empty(GroupDelta),
+    /// The group is replaced by `groups` (exceptional index values expanded
+    /// separately, or a finite Legendre expansion).
+    Split {
+        groups: Vec<Vec<DirMember>>,
+        /// Notes that explain the split (they hold for the pieces).
+        notes: Vec<String>,
+    },
 }
 
 /// The projection weights and integration ranges of a group.
@@ -2239,61 +2300,89 @@ fn cos_degree(e: ExprId, th: ExprId, pool: &ExprPool) -> Option<i64> {
     None
 }
 
-/// Bookkeeping of the projections of one group.
-struct Acc {
-    closed: bool,
-    not_closed: Vec<ExprId>,
-    checks: Vec<SeriesCheck>,
+/// The data-independent part of one group: its eigenvalues, indices,
+/// product eigenfunctions, projection ranges and the amplitude equation of
+/// the `s` direction.
+struct Prepared {
     gi: usize,
+    eig_subst: HashMap<ExprId, ExprId>,
+    eigenvalues: Vec<(ExprId, ExprId)>,
+    indices: Vec<(ExprId, ExprId)>,
+    uppers: Vec<ExprId>,
+    positive: Vec<ExprId>,
+    rng: Vec<(ExprId, ExprId, ExprId)>,
+    weight: ExprId,
+    /// `(Φ, ‖Φ‖²)` per product eigenfunction.
+    variants: Vec<(ExprId, Option<ExprId>)>,
+    var_idx: Vec<Vec<usize>>,
+    zero_map: HashMap<ExprId, ExprId>,
+    mode: Option<ModeOde>,
+    scale: ExprId,
 }
 
-impl Acc {
-    #[allow(clippy::too_many_arguments)]
-    fn track(
-        &mut self,
-        name: &str,
+impl Prepared {
+    /// `e` with the defining zeros of `RootOfFamily` members substituted.
+    fn at_roots(&self, e: ExprId, pool: &ExprPool) -> ExprId {
+        let e = super::project::tidy(
+            super::project::reduce_integer_trig(simp(e, pool), pool),
+            pool,
+        );
+        if self.zero_map.is_empty() {
+            return e;
+        }
+        let mut e = simp(
+            super::separate::replace_nodes(e, &self.zero_map, pool),
+            pool,
+        );
+        for &z in self.zero_map.keys() {
+            e = super::project::bessel_at_root(e, z, pool);
+        }
+        e
+    }
+
+    /// The coefficient `∫ W h Φ / ‖Φ‖²`: `(value, closed)`.  The
+    /// denominators of the antiderivatives used go to `denominators`.
+    fn project(
+        &self,
         h: ExprId,
-        proj: &dyn Fn(ExprId, ExprId, ExprId) -> (ExprId, bool),
         phi: ExprId,
         nrm: ExprId,
-        coefs: &mut Vec<(String, ExprId)>,
         pool: &ExprPool,
-    ) -> ExprId {
-        let (c, closed) = proj(h, phi, nrm);
-        if !closed {
-            self.not_closed.push(h);
+        denominators: &mut Vec<ExprId>,
+    ) -> (ExprId, bool) {
+        if is_zero_expr(h, pool) {
+            return (pool.integer(0), true);
         }
-        self.closed &= closed;
-        self.checks.push(SeriesCheck {
-            what: "coefficient",
-            group: self.gi,
-            // An unevaluated coefficient *is* the projection integral: it
-            // holds by definition.
-            status: ZeroStatus::ProvedZero,
-            method: if closed {
-                "ftc"
-            } else {
-                "projection_definition"
-            },
-            detail: format!("{name}: {}", pool.display(c)),
-        });
-        coefs.push((name.to_string(), c));
-        c
+        if self.rng.is_empty() {
+            return (simp(h, pool), true);
+        }
+        let (v, closed) = iterated(
+            pool.mul(vec![self.weight, h, phi]),
+            &self.rng,
+            pool,
+            denominators,
+        );
+        let c = self.at_roots(
+            div(self.at_roots(v, pool), self.at_roots(nrm, pool), pool),
+            pool,
+        );
+        let c = if closed && !super::project::contains_root_family(c, pool) {
+            simp(super::separate::expanded(c, pool), pool)
+        } else {
+            c
+        };
+        (c, closed)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn process_group(
+fn prepare(
     p: &Prob,
     dirs: &[Dir],
     sdir: Option<&SDir>,
     members: &[DirMember],
-    kappa: ExprId,
-    ctx: &mut Ctx<'_>,
-    part: &mut Part,
-) -> Result<GroupOutcome, PdeError> {
-    let pool = ctx.pool;
-    let gi = part.groups.len();
+    gi: usize,
+    pool: &ExprPool,
+) -> Result<Prepared, PdeError> {
     let mut eig_subst = HashMap::new();
     let mut eigenvalues = Vec::new();
     for (dir, m) in dirs.iter().zip(members) {
@@ -2353,36 +2442,6 @@ fn process_group(
         .iter()
         .flat_map(|m| m.zero_nodes.iter().map(|&z| (z, pool.integer(0))))
         .collect();
-    let at_roots = |e: ExprId| -> ExprId {
-        let e = super::project::tidy(
-            super::project::reduce_integer_trig(simp(e, pool), pool),
-            pool,
-        );
-        if zero_map.is_empty() {
-            return e;
-        }
-        let mut e = simp(super::separate::replace_nodes(e, &zero_map, pool), pool);
-        for &z in zero_map.keys() {
-            e = super::project::bessel_at_root(e, z, pool);
-        }
-        e
-    };
-    let proj = |h: ExprId, phi: ExprId, nrm: ExprId| -> (ExprId, bool) {
-        if is_zero_expr(h, pool) {
-            return (pool.integer(0), true);
-        }
-        if rng.is_empty() {
-            return (simp(h, pool), true);
-        }
-        let (v, closed) = iterated(pool.mul(vec![weight, h, phi]), &rng, pool);
-        let c = at_roots(div(at_roots(v), at_roots(nrm), pool));
-        let c = if closed && !super::project::contains_root_family(c, pool) {
-            simp(super::separate::expanded(c, pool), pool)
-        } else {
-            c
-        };
-        (c, closed)
-    };
     // The s-direction's amplitude equation with the eigenvalues in.
     let mut scale = pool.integer(1);
     let mode = match sdir {
@@ -2401,41 +2460,131 @@ fn process_group(
         }
         None => None,
     };
-    let mut checks = Vec::new();
+    Ok(Prepared {
+        gi,
+        eig_subst,
+        eigenvalues,
+        indices,
+        uppers,
+        positive,
+        rng,
+        weight,
+        variants,
+        var_idx,
+        zero_map,
+        mode,
+        scale,
+    })
+}
+
+/// Bookkeeping of the projections of one group.
+struct Acc {
+    closed: bool,
+    not_closed: Vec<ExprId>,
+    checks: Vec<SeriesCheck>,
+    gi: usize,
+    /// Denominators of the antiderivatives behind the coefficients and
+    /// norms: the FTC values are not valid where they vanish.
+    denominators: Vec<ExprId>,
+}
+
+impl Acc {
+    #[allow(clippy::too_many_arguments)]
+    fn track(
+        &mut self,
+        name: &str,
+        h: ExprId,
+        prep: &Prepared,
+        phi: ExprId,
+        nrm: ExprId,
+        coefs: &mut Vec<(String, ExprId)>,
+        pool: &ExprPool,
+    ) -> ExprId {
+        let (c, closed) = prep.project(h, phi, nrm, pool, &mut self.denominators);
+        if !closed {
+            self.not_closed.push(h);
+        }
+        self.closed &= closed;
+        self.checks.push(SeriesCheck {
+            what: "coefficient",
+            group: self.gi,
+            // An unevaluated coefficient *is* the projection integral: it
+            // holds by definition.
+            status: ZeroStatus::ProvedZero,
+            method: if closed {
+                "ftc"
+            } else {
+                "projection_definition"
+            },
+            detail: format!("{name}: {}", pool.display(c)),
+        });
+        coefs.push((name.to_string(), c));
+        c
+    }
+}
+
+/// The amplitudes and coefficients of every product eigenfunction of a
+/// group.
+struct Fitted {
+    amplitudes: Vec<ExprId>,
+    coefficients: Vec<Vec<(String, ExprId)>>,
+    norms: Vec<ExprId>,
+    phis: Vec<ExprId>,
+    /// `Σ amplitude·Φ`.
+    total: ExprId,
+    closed: bool,
+    /// The data whose projections did not close.
+    not_closed: Vec<ExprId>,
+    checks: Vec<SeriesCheck>,
+    /// Denominators of the antiderivatives behind the closed coefficients.
+    denominators: Vec<ExprId>,
+}
+
+fn fit_amplitudes(
+    p: &Prob,
+    sdir: Option<&SDir>,
+    kappa: ExprId,
+    prep: &Prepared,
+    ctx: &mut Ctx<'_>,
+    delta: &mut GroupDelta,
+) -> Result<Fitted, PdeError> {
+    let pool = ctx.pool;
+    let gi = prep.gi;
     let mut amplitudes = Vec::new();
     let mut coefficients = Vec::new();
     let mut norms = Vec::new();
     let mut phis = Vec::new();
     let mut terms = Vec::new();
-    super::project::take_denominators();
     let mut acc = Acc {
         closed: true,
         not_closed: Vec::new(),
         checks: Vec::new(),
         gi,
+        denominators: Vec::new(),
     };
-    for (phi, nrm) in &variants {
+    for (phi, nrm) in &prep.variants {
         let nrm = match nrm {
             Some(n) => *n,
             None => {
                 let (v, _c) = iterated(
-                    pool.mul(vec![weight, pool.pow(*phi, pool.integer(2))]),
-                    &rng,
+                    pool.mul(vec![prep.weight, pool.pow(*phi, pool.integer(2))]),
+                    &prep.rng,
                     pool,
+                    &mut acc.denominators,
                 );
                 simp(v, pool)
             }
         };
         let phi = *phi;
         let mut coefs: Vec<(String, ExprId)> = Vec::new();
-        let amp = match (sdir, mode) {
+        let amp = match (sdir, prep.mode) {
             (Some(sd), Some(mo)) => {
                 let s = p.vars[sd.slot];
                 let src_t = simp(neg(p.source, pool), pool);
                 let q = if is_zero_expr(src_t, pool) {
                     pool.integer(0)
                 } else {
-                    acc.track("source", src_t, &proj, phi, nrm, &mut coefs, pool)
+                    acc.track("source", src_t, prep, phi, nrm, &mut coefs, pool)
                 };
                 let data = if p.coords[sd.slot].kind == CoordKind::Time {
                     // Exactly one condition for each of u, …, ∂ₛ^{order−1}u:
@@ -2447,7 +2596,7 @@ fn process_group(
                         values.push(acc.track(
                             name,
                             simp(div(h, c, pool), pool),
-                            &proj,
+                            prep,
                             phi,
                             nrm,
                             &mut coefs,
@@ -2470,8 +2619,7 @@ fn process_group(
                                     at: f.at,
                                     alpha: f.coeffs.first().copied().unwrap_or(zero),
                                     beta: f.coeffs.get(1).copied().unwrap_or(zero),
-                                    data: acc
-                                        .track(name, f.data, &proj, phi, nrm, &mut coefs, pool),
+                                    data: acc.track(name, f.data, prep, phi, nrm, &mut coefs, pool),
                                 }
                             }
                         });
@@ -2492,10 +2640,10 @@ fn process_group(
                         right,
                     }
                 };
-                let sol = solve_mode(mo, s, &data, q, &positive, &mut ctx.taken, pool)?;
-                part.side.extend(sol.side_conditions.iter().copied());
-                part.notes.extend(sol.notes.iter().cloned());
-                part.constants.extend(sol.constants.iter().copied());
+                let sol = solve_mode(mo, s, &data, q, &prep.positive, &mut ctx.taken, pool)?;
+                delta.side.extend(sol.side_conditions.iter().copied());
+                delta.notes.extend(sol.notes.iter().cloned());
+                delta.constants.extend(sol.constants.iter().copied());
                 acc.closed &= sol.closed;
                 // Exact checks: the amplitude ODE and its data.
                 let with_int = has_integral(sol.value, pool);
@@ -2535,8 +2683,8 @@ fn process_group(
             }
             _ => {
                 // No s direction: L[Φ] = −κΦ, a = proj(source)/κ.
-                let kap = simp(subs(kappa, &eig_subst, pool), pool);
-                let sproj = acc.track("source", p.source, &proj, phi, nrm, &mut coefs, pool);
+                let kap = simp(subs(kappa, &prep.eig_subst, pool), pool);
+                let sproj = acc.track("source", p.source, prep, phi, nrm, &mut coefs, pool);
                 if is_zero_expr(kap, pool) {
                     if !is_zero_expr(sproj, pool) {
                         let st = crate::simplify::zero::zero_test(sproj, pool, None).status;
@@ -2547,15 +2695,16 @@ fn process_group(
                                 pool.display(sproj)
                             )));
                         }
-                        part.side
+                        delta
+                            .side
                             .push(pool.predicate(PredicateKind::Eq, vec![sproj, pool.integer(0)]));
                     }
                     let c = pool.symbol(
                         super::separate::fresh_name("C1", &mut ctx.taken),
                         Domain::Real,
                     );
-                    part.constants.push(c);
-                    part.notes.push(
+                    delta.constants.push(c);
+                    delta.notes.push(
                         "the solution is determined up to an additive constant (zero mode)".into(),
                     );
                     c
@@ -2564,29 +2713,58 @@ fn process_group(
                 }
             }
         };
-        let amp = at_roots(amp);
+        let amp = prep.at_roots(amp, pool);
         let term = simp(pool.mul(vec![amp, phi]), pool);
-        let nrm = at_roots(nrm);
+        let nrm = prep.at_roots(nrm, pool);
         amplitudes.push(amp);
         coefficients.push(coefs);
         norms.push(nrm);
         phis.push(phi);
         terms.push(term);
     }
-    let closed_all = acc.closed;
-    let not_closed_data = acc.not_closed;
-    checks.extend(acc.checks);
-    let total = simp(pool.add(terms.clone()), pool);
-    // Denominators of the antiderivatives: the FTC values are not valid
-    // where they vanish.
-    let denoms = super::project::take_denominators();
+    let total = simp(pool.add(terms), pool);
+    Ok(Fitted {
+        amplitudes,
+        coefficients,
+        norms,
+        phis,
+        total,
+        closed: acc.closed,
+        not_closed: acc.not_closed,
+        checks: acc.checks,
+        denominators: acc.denominators,
+    })
+}
+
+/// A replacement of the group by smaller groups.
+struct SplitPlan {
+    groups: Vec<Vec<DirMember>>,
+    notes: Vec<String>,
+}
+
+/// Exceptional index values (a closed-form coefficient whose denominator
+/// vanishes at an integer index) and finite Legendre expansions: `Some`
+/// when the group must be split.  Hypotheses `base ≠ 0` for denominators
+/// whose integer zeros cannot be decided go to `delta`.
+fn analyse_indices(
+    p: &Prob,
+    dirs: &[Dir],
+    members: &[DirMember],
+    prep: &Prepared,
+    fit: &Fitted,
+    delta: &mut GroupDelta,
+    pool: &ExprPool,
+) -> Result<Option<SplitPlan>, PdeError> {
+    let indices = &prep.indices;
     let probe = pool.add(
-        std::iter::once(total)
-            .chain(denoms.iter().map(|&b| pool.pow(b, pool.integer(-1))))
+        std::iter::once(fit.total)
+            .chain(
+                fit.denominators
+                    .iter()
+                    .map(|&b| pool.pow(b, pool.integer(-1))),
+            )
             .collect(),
     );
-    // Exceptional indices (closed-form coefficients whose denominator
-    // vanishes at an integer index).
     for (k, &(idx, first)) in indices.iter().enumerate() {
         let Some(f0) = pool.with(first, |dd| match dd {
             ExprData::Integer(n) => n.0.to_i64(),
@@ -2615,7 +2793,7 @@ fn process_group(
             });
             if let Some(b) = base {
                 if matches!(
-                    super::modes::sign_hint(b, &positive, pool),
+                    super::modes::sign_hint(b, &prep.positive, pool),
                     super::super::sturm_liouville::Sgn::Pos
                         | super::super::sturm_liouville::Sgn::Neg
                 ) {
@@ -2628,7 +2806,7 @@ fn process_group(
                     .filter(|&&(i, _)| mentions_var(b, i, pool))
                     .count()
                     > 1
-                    && vanishes_on_grid(b, &indices, pool)
+                    && vanishes_on_grid(b, indices, pool)
                 {
                     return Err(PdeError::SeparationUnsupported(format!(
                         "a coefficient is singular where {} = 0, which happens for some index \
@@ -2637,7 +2815,7 @@ fn process_group(
                     )));
                 }
             }
-            part.side.push(c);
+            delta.side.push(c);
         }
         if !exc.is_empty() {
             if exc.len() > 40 {
@@ -2677,11 +2855,14 @@ fn process_group(
             if last.map_or(true, |l| cur <= l) {
                 out.push(ranged(cur, last));
             }
-            return Ok(GroupOutcome::Split(out));
+            return Ok(Some(SplitPlan {
+                groups: out,
+                notes: Vec::new(),
+            }));
         }
     }
     // Finite Legendre expansions: data polynomial in cos θ.
-    if !closed_all {
+    if !fit.closed {
         for (dir, m) in dirs.iter().zip(members) {
             if m.kind != "legendre" || m.index.is_none() {
                 continue;
@@ -2694,7 +2875,7 @@ fn process_group(
             };
             let th = p.coords[dir.slot].var;
             let mut deg: Option<i64> = Some(-1);
-            for &h in &not_closed_data {
+            for &h in &fit.not_closed {
                 let hh = if f0 > 0 {
                     div(
                         h,
@@ -2721,25 +2902,48 @@ fn process_group(
                             .collect::<Vec<_>>(),
                     );
                 }
-                part.notes.push(format!(
+                let note = format!(
                     "the data is a polynomial of degree {dg} in cos θ, so its Legendre \
                      coefficients of degree above {dg} vanish (orthogonality): the expansion \
                      in {} is finite",
                     pool.display(idx)
-                ));
-                return Ok(GroupOutcome::Split(out));
+                );
+                return Ok(Some(SplitPlan {
+                    groups: out,
+                    notes: vec![note],
+                }));
             }
         }
     }
-    // The separation identity: every mode satisfies the PDE.
+    Ok(None)
+}
+
+/// The exact checks of a group (the separation identity, the eigenfunctions'
+/// boundary conditions) and the numeric projection check; a proved failure
+/// is an error.
+#[allow(clippy::too_many_arguments)]
+fn verify_group(
+    p: &Prob,
+    dirs: &[Dir],
+    sdir: Option<&SDir>,
+    members: &[DirMember],
+    kappa: ExprId,
+    prep: &Prepared,
+    fit: Fitted,
+    delta: GroupDelta,
+    ctx: &Ctx<'_>,
+) -> Result<GroupResult, PdeError> {
+    let pool = ctx.pool;
+    let gi = prep.gi;
+    let mut checks = fit.checks;
     check_separation(
         p,
         dirs,
         sdir,
         members,
-        &var_idx,
+        &prep.var_idx,
         kappa,
-        scale,
+        prep.scale,
         gi,
         &mut checks,
         pool,
@@ -2775,16 +2979,16 @@ fn process_group(
     }
     // Numeric projection check of the first members (also for a group whose
     // terms all vanish: a wrong zero is caught here).
-    let mut proj_checks = Vec::new();
+    let mut projection = Vec::new();
     if ctx.opts.check_members > 0 {
         let pc = super::numeric::projection_check(
-            &indices,
-            &uppers,
-            &rng,
-            weight,
-            &phis,
-            &norms,
-            &coefficients,
+            &prep.indices,
+            &prep.uppers,
+            &prep.rng,
+            prep.weight,
+            &fit.phis,
+            &fit.norms,
+            &fit.coefficients,
             &data_of(p, sdir, pool),
             ctx.opts.check_members,
             pool,
@@ -2794,39 +2998,71 @@ fn process_group(
                 if c.status == VerificationStatus::Refuted {
                     return Err(PdeError::SeparationProjectionRefuted(c.evidence.join("; ")));
                 }
-                proj_checks.push(c);
+                projection.push(c);
             }
         }
     }
     // Drop a group whose every term vanishes.
-    if is_zero_expr(total, pool) {
-        return Ok(GroupOutcome::Done);
+    if is_zero_expr(fit.total, pool) {
+        return Ok(GroupResult::Empty(delta));
     }
-    part.projection.extend(proj_checks);
     // Assemble the nested sum (innermost: the last index).
-    let mut value = total;
-    for (&(idx, first), &hi) in indices.iter().zip(&uppers).rev() {
+    let mut value = fit.total;
+    for (&(idx, first), &hi) in prep.indices.iter().zip(&prep.uppers).rev() {
         value = super::super::sum::sum(value, idx, first, hi, pool)?;
     }
     // A proved-nonzero check was refused above, so `Refuted` cannot occur.
     let status = VerificationStatus::from_checks(checks.iter().map(|c| c.status));
-    part.checks.extend(checks);
-    part.groups.push(ModeGroup {
-        indices,
-        upper: uppers,
-        eigenvalues,
-        eigenfunctions: phis,
-        weight,
-        norms_squared: norms,
-        coefficients,
-        amplitudes,
-        term: total,
+    let group = ModeGroup {
+        indices: prep.indices.clone(),
+        upper: prep.uppers.clone(),
+        eigenvalues: prep.eigenvalues.clone(),
+        eigenfunctions: fit.phis,
+        weight: prep.weight,
+        norms_squared: fit.norms,
+        coefficients: fit.coefficients,
+        amplitudes: fit.amplitudes,
+        term: fit.total,
         value,
-        closed: closed_all,
+        closed: fit.closed,
         status,
-    });
-    part.value.push(value);
-    Ok(GroupOutcome::Done)
+    };
+    Ok(GroupResult::Accepted(Box::new(AcceptedGroup {
+        delta,
+        group,
+        checks,
+        projection,
+    })))
+}
+
+/// One group: `prepare → fit_amplitudes → analyse_indices → verify_group`.
+/// Nothing is written to the answer here; the caller merges the delta of an
+/// accepted or empty group.
+#[allow(clippy::too_many_arguments)]
+fn process_group(
+    p: &Prob,
+    dirs: &[Dir],
+    sdir: Option<&SDir>,
+    members: &[DirMember],
+    kappa: ExprId,
+    gi: usize,
+    ctx: &mut Ctx<'_>,
+) -> Result<GroupResult, PdeError> {
+    let pool = ctx.pool;
+    let names = ctx.taken.len();
+    let prep = prepare(p, dirs, sdir, members, gi, pool)?;
+    let mut delta = GroupDelta::default();
+    let fit = fit_amplitudes(p, sdir, kappa, &prep, ctx, &mut delta)?;
+    if let Some(plan) = analyse_indices(p, dirs, members, &prep, &fit, &mut delta, pool)? {
+        // The group is discarded: so are its delta and the names its
+        // amplitudes took.
+        ctx.taken.truncate(names);
+        return Ok(GroupResult::Split {
+            groups: plan.groups,
+            notes: plan.notes,
+        });
+    }
+    verify_group(p, dirs, sdir, members, kappa, &prep, fit, delta, ctx)
 }
 
 /// Whether `b` vanishes (numerically, with positive sample parameters) on
