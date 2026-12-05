@@ -30,9 +30,9 @@
 //! with [`ZeroStatus::Unknown`].  The contract every pivot-selecting routine in
 //! this crate now follows is:
 //!
-//! * pivot **only** on [`ZeroStatus::NonZero`] — an entry proven not to vanish
+//! * pivot **only** on [`ZeroStatus::ProvedNonzero`] — an entry proven not to vanish
 //!   identically;
-//! * skip **only** on [`ZeroStatus::Zero`] — an entry proven to vanish;
+//! * skip **only** on [`ZeroStatus::ProvedZero`] — an entry proven to vanish;
 //! * refuse with a coded error on [`ZeroStatus::Unknown`].
 //!
 //! A refusal closes one branch of a search; a wrong rank poisons every
@@ -57,56 +57,17 @@
 //! on an entry that is identically zero, which is the case that turns a
 //! consistent system into an inconsistent-looking one.
 
-use crate::ball::{ArbBall, IntervalEval};
-use crate::eval::symbols::is_named_constant;
-use crate::kernel::{Domain, ExprData, ExprId, ExprPool};
+use crate::kernel::{ExprData, ExprId, ExprPool};
 use crate::simplify::engine::{
     simplify, simplify_expanded, simplify_log_exp, simplify_trig_normal_form,
 };
+use crate::simplify::zero;
 use rug::Rational;
-use std::collections::HashSet;
 use std::fmt;
-
-/// Working precision (bits) for the non-vanishing certificate.
-const PROBE_PREC: u32 = 128;
-
-/// Number of distinct sample points tried before giving up on a certificate.
-///
-/// More than one because a non-zero entry can still vanish *at* a point
-/// (`x − c` at `x = c`); the samples are chosen to make that unlikely, and a
-/// second and third point make it unlikely twice more.
-const PROBE_ROUNDS: usize = 3;
-
-/// Give up rather than probe a wide parameter space.
-///
-/// 144 is `12×12` distinct entries: enough that a fully symbolic matrix of the
-/// size controls work actually uses gets a verdict. At 16 a `5×5` matrix of
-/// distinct symbols — 25 of them — was already over the line, which is why
-/// `inverse()` on a symbolic `5×5` or `6×6` refused with `E-MAT-004`
-/// ("cannot decide whether the determinant is zero") about a determinant that
-/// is a 720-term polynomial and manifestly not the zero function. A `4×4`
-/// (16 symbols) answered.
-///
-/// Raising it cannot make a verdict wrong. `NonZero` is only ever returned on
-/// a **rigorous** enclosure that excludes `0` at a sample point, which is a
-/// proof that the expression is not identically zero however many symbols it
-/// has; the cap never contributed to soundness, only to cost. A sample that
-/// happens to land on a root yields no certificate and the answer stays
-/// `Unknown`, which is safe.
-const MAX_PROBE_SYMBOLS: usize = 144;
-
-/// Give up rather than probe a very large expression.
-///
-/// This is the bound that actually tracks cost: each round is one interval
-/// evaluation, whose work is proportional to the size of the expression DAG and
-/// not to the number of symbols in it. Bounding the symbol count was bounding
-/// the wrong quantity — it let a huge single-variable expression through and
-/// stopped a small many-variable one.
-const MAX_PROBE_NODES: usize = 250_000;
 
 /// Generator budget for the `cancel` rung of [`normalises_to_zero`].
 ///
-/// Deliberately far below [`MAX_PROBE_SYMBOLS`]: the non-vanishing probe costs
+/// Deliberately far below the pivot sampler's symbol cap: the non-vanishing probe costs
 /// one interval evaluation per round however many symbols there are, while
 /// `cancel` runs multivariate GCDs whose cost explodes with the generator
 /// count. 12 covers the eliminated-entry case this rung exists for.
@@ -115,29 +76,11 @@ const CANCEL_MAX_SYMBOLS: usize = 12;
 /// Expression-size budget for the `cancel` rung.
 const CANCEL_MAX_NODES: usize = 4_000;
 
-/// Whether an expression is identically zero, where "I cannot tell" is a
-/// first-class answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ZeroStatus {
-    /// Proven to be the zero expression by a sound normalisation.
-    Zero,
-    /// Proven **not** to be the zero expression: a rigorous enclosure at some
-    /// sample point excludes `0`, or the entry is a non-zero literal.
-    NonZero,
-    /// Neither could be established. Callers must not treat this as either.
-    Unknown,
-}
-
-impl ZeroStatus {
-    /// True only for [`ZeroStatus::Zero`].
-    ///
-    /// For call sites where an inconclusive answer is *safe* to treat as
-    /// "not zero" — a conservative test that only ever gives up an
-    /// optimisation, never a mathematical claim.
-    pub(crate) fn is_proven_zero(self) -> bool {
-        matches!(self, ZeroStatus::Zero)
-    }
-}
+/// The one zero-test verdict, [`crate::simplify::zero::ZeroStatus`]. A
+/// pivot search never sees `ProbablyZero` (the pivot sampler takes no
+/// evidence-only verdicts), but it is no proof either way and every caller
+/// treats it as `Unknown`.
+pub(crate) use crate::simplify::zero::ZeroStatus;
 
 // ---------------------------------------------------------------------------
 // Refusals, reported out of band
@@ -268,7 +211,7 @@ pub(crate) fn zero_status(pool: &ExprPool, e: ExprId) -> ZeroStatus {
 /// Is `e` non-zero as a **number**, rather than merely not identically zero?
 ///
 /// The distinction is the whole point, and it is not pedantry. For an
-/// expression mentioning a free symbol, [`ZeroStatus::NonZero`] means only "not
+/// expression mentioning a free symbol, [`ZeroStatus::ProvedNonzero`] means only "not
 /// identically zero as a function of it" — `ζ² − 1` qualifies, and still
 /// vanishes at `ζ = 1`. A caller about to *divide* by `e` needs the stronger
 /// claim, because dividing by something that vanishes somewhere produces an
@@ -285,7 +228,7 @@ pub(crate) fn settled_nonzero(e: ExprId, pool: &ExprPool) -> bool {
     if has_free_symbol(e, pool) {
         return false;
     }
-    matches!(zero_status(pool, e), ZeroStatus::NonZero)
+    matches!(zero_status(pool, e), ZeroStatus::ProvedNonzero)
 }
 
 fn has_free_symbol(expr: ExprId, pool: &ExprPool) -> bool {
@@ -307,8 +250,8 @@ fn status_of(pool: &ExprPool, e: ExprId, depth: u32) -> ZeroStatus {
     }
     // A non-vanishing certificate needs no normalisation at all, and in
     // elimination most surviving entries really are non-zero.
-    if probe_nonzero(pool, e) {
-        return ZeroStatus::NonZero;
+    if zero::numeric_status(e, pool, zero::Sampling::PIVOT) == ZeroStatus::ProvedNonzero {
+        return ZeroStatus::ProvedNonzero;
     }
     // A rational function of one `RootOf(p, k)` with `p` irreducible is an
     // element of the number field ℚ[x]/(p), where zero is decided exactly —
@@ -316,15 +259,19 @@ fn status_of(pool: &ExprPool, e: ExprId, depth: u32) -> ZeroStatus {
     // eigenvector over a `RootOf` could never be proven to satisfy `A v = λ v`.
     if let Some(zero) = crate::matrix::algebraic::root_of_rational_is_zero(e, pool) {
         return if zero {
-            ZeroStatus::Zero
+            ZeroStatus::ProvedZero
         } else {
-            ZeroStatus::NonZero
+            ZeroStatus::ProvedNonzero
         };
     }
     if normalises_to_zero(pool, e) {
-        return ZeroStatus::Zero;
+        return ZeroStatus::ProvedZero;
     }
-    ZeroStatus::Unknown
+    // Last, the exact rational normal form over atoms: `ProvedZero` from a
+    // zero numerator, `ProvedNonzero` from a non-zero rational function of
+    // algebraically independent atoms. After the ladder, so it only costs
+    // anything on an entry the ladder could not settle.
+    zero::exact_status(e, pool)
 }
 
 /// Verdicts that follow from the shape of `e` alone.
@@ -350,10 +297,10 @@ fn structural_status(pool: &ExprPool, e: ExprId, depth: u32) -> Option<ZeroStatu
                 .iter()
                 .map(|&a| status_of(pool, a, next))
                 .collect::<Vec<_>>();
-            if statuses.contains(&ZeroStatus::Zero) {
-                Some(ZeroStatus::Zero)
-            } else if statuses.iter().all(|s| *s == ZeroStatus::NonZero) {
-                Some(ZeroStatus::NonZero)
+            if statuses.contains(&ZeroStatus::ProvedZero) {
+                Some(ZeroStatus::ProvedZero)
+            } else if statuses.iter().all(|s| *s == ZeroStatus::ProvedNonzero) {
+                Some(ZeroStatus::ProvedNonzero)
             } else {
                 None
             }
@@ -362,14 +309,14 @@ fn structural_status(pool: &ExprPool, e: ExprId, depth: u32) -> Option<ZeroStatu
             Some(n) if n > 0 => decisive(status_of(pool, base, next)),
             // `z⁻ⁿ` is non-zero when `z` is; when `z` is zero it is undefined
             // rather than zero, so that case gets no verdict here.
-            Some(n) if n < 0 && status_of(pool, base, next) == ZeroStatus::NonZero => {
-                Some(ZeroStatus::NonZero)
+            Some(n) if n < 0 && status_of(pool, base, next) == ZeroStatus::ProvedNonzero => {
+                Some(ZeroStatus::ProvedNonzero)
             }
             _ => None,
         },
         ExprData::Func { ref name, ref args } if args.len() == 1 => match name.as_str() {
             "sqrt" => decisive(status_of(pool, args[0], next)),
-            "exp" if !has_opaque_constant(pool, args[0], 0) => Some(ZeroStatus::NonZero),
+            "exp" if !has_opaque_constant(pool, args[0], 0) => Some(ZeroStatus::ProvedNonzero),
             _ => None,
         },
         _ => None,
@@ -382,7 +329,7 @@ fn structural_status(pool: &ExprPool, e: ExprId, depth: u32) -> Option<ZeroStatu
 /// whole-expression probe and normalisation ladder, which may still decide the
 /// compound even when a part of it is undecided.
 fn decisive(status: ZeroStatus) -> Option<ZeroStatus> {
-    (status != ZeroStatus::Unknown).then_some(status)
+    matches!(status, ZeroStatus::ProvedZero | ZeroStatus::ProvedNonzero).then_some(status)
 }
 
 fn integer_exponent(pool: &ExprPool, e: ExprId) -> Option<i64> {
@@ -417,23 +364,32 @@ fn has_opaque_constant(pool: &ExprPool, e: ExprId, depth: u32) -> bool {
     }
 }
 
+/// A symbol that stands for no finite complex number the structural rules
+/// cover: the imaginary unit (kept out conservatively), the kernel's `∞`, or
+/// an `∞`/`nan` spelling.
+fn is_opaque_symbol(pool: &ExprPool, e: ExprId, name: &str) -> bool {
+    pool.is_imaginary_unit(e)
+        || crate::kernel::is_non_finite_atom(pool, e)
+        || zero::OPAQUE_SYMBOLS.contains(&name)
+}
+
 /// A verdict read straight off a numeric literal, if `e` is one.
 fn literal_status(pool: &ExprPool, e: ExprId) -> Option<ZeroStatus> {
     pool.with(e, |data| match data {
         ExprData::Integer(n) => Some(if n.0 == 0 {
-            ZeroStatus::Zero
+            ZeroStatus::ProvedZero
         } else {
-            ZeroStatus::NonZero
+            ZeroStatus::ProvedNonzero
         }),
         ExprData::Rational(r) => Some(if r.0 == 0 {
-            ZeroStatus::Zero
+            ZeroStatus::ProvedZero
         } else {
-            ZeroStatus::NonZero
+            ZeroStatus::ProvedNonzero
         }),
         ExprData::Float(f) => Some(if f.inner.is_zero() {
-            ZeroStatus::Zero
+            ZeroStatus::ProvedZero
         } else {
-            ZeroStatus::NonZero
+            ZeroStatus::ProvedNonzero
         }),
         _ => None,
     })
@@ -611,10 +567,11 @@ fn integer_of(pool: &ExprPool, e: ExprId) -> Option<rug::Integer> {
 /// eliminated matrix entry — and not for a dense symbolic determinant, which
 /// is left `Unknown` and hence a refusal.
 fn cancels_to_zero(pool: &ExprPool, e: ExprId) -> bool {
-    let Some((symbols, nodes)) = probe_symbols(pool, e) else {
-        return false;
-    };
-    if symbols.len() > CANCEL_MAX_SYMBOLS || nodes > CANCEL_MAX_NODES {
+    let symbols = zero::free_symbols(e, pool);
+    if symbols.len() > CANCEL_MAX_SYMBOLS
+        || zero::mentions_opaque(e, pool, &symbols)
+        || !zero::dag_size_at_most(e, pool, CANCEL_MAX_NODES)
+    {
         return false;
     }
     match crate::poly::cancel::cancel(e, Vec::new(), pool) {
@@ -624,203 +581,7 @@ fn cancels_to_zero(pool: &ExprPool, e: ExprId) -> bool {
 }
 
 fn is_literal_zero(pool: &ExprPool, e: ExprId) -> bool {
-    literal_status(pool, e) == Some(ZeroStatus::Zero)
-}
-
-/// Rigorously certify that `e` is not the zero expression.
-///
-/// Evaluates `e` in ball arithmetic at [`PROBE_ROUNDS`] sample points. A ball
-/// that excludes `0` is a proof that the true value there is non-zero, hence
-/// that `e` is not identically zero. Anything else — an unsupported node, a
-/// domain error, an enclosure straddling `0` — returns `false`, which the
-/// caller reads as "no certificate", never as "zero".
-fn probe_nonzero(pool: &ExprPool, e: ExprId) -> bool {
-    let Some((symbols, nodes)) = probe_symbols(pool, e) else {
-        return false;
-    };
-    if symbols.len() > MAX_PROBE_SYMBOLS || nodes > MAX_PROBE_NODES {
-        return false;
-    }
-    for round in 0..PROBE_ROUNDS {
-        let mut eval = IntervalEval::new(PROBE_PREC);
-        for (index, &sym) in symbols.iter().enumerate() {
-            eval.bind(sym, sample_ball(pool, sym, index, round));
-        }
-        if let Some(ball) = eval.eval(e, pool) {
-            if ball_excludes_zero(&ball) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// A ball that provably does not contain `0`.
-fn ball_excludes_zero(ball: &ArbBall) -> bool {
-    if !ball.rad.is_finite() || !ball.mid.is_finite() {
-        return false;
-    }
-    let lo = ball.lo();
-    let hi = ball.hi();
-    if lo.is_nan() || hi.is_nan() {
-        return false;
-    }
-    lo > 0.0 || hi < 0.0
-}
-
-/// The free symbols of `e`, or `None` when `e` must not be probed at all.
-///
-/// A symbol whose *value* is fixed by mathematics is never a free symbol.
-/// Binding `pi` (or `GoldenRatio`, `EulerGamma`, …) to an arbitrary sample
-/// would report `sin(pi)` or `log(GoldenRatio) − asinh(1/2)` as non-zero, so
-/// the named real constants of [`crate::eval::symbols::is_named_constant`] are
-/// left out of the list and the ball evaluator encloses them at their true
-/// values. Returns `None` — no certificate at all — when the expression
-/// mentions the imaginary unit (a real sample would report `I² + 1` as
-/// non-zero), a non-finite value (`∞`, a `NaN`/`inf` float), or one of the
-/// [`OPAQUE_CONSTANTS`] spellings.
-/// Returns the symbols together with the number of distinct DAG nodes walked,
-/// which is what [`MAX_PROBE_NODES`] bounds.
-fn probe_symbols(pool: &ExprPool, e: ExprId) -> Option<(Vec<ExprId>, usize)> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    collect_symbols(pool, e, &mut seen, &mut out)?;
-    out.sort_unstable();
-    Some((out, seen.len()))
-}
-
-/// Symbol names that denote a specific number and are not handled rigorously.
-///
-/// The kernel's own `∞` symbol is covered by the pool's non-finite flag (see
-/// [`is_opaque_symbol`]); these are the user-facing spellings that are plain
-/// symbols to the pool.
-const OPAQUE_CONSTANTS: &[&str] = &["oo", "inf", "infinity", "zoo", "nan", "NaN"];
-
-/// A symbol the probe must not bind to a sample *and* cannot enclose: the
-/// imaginary unit, the kernel's `∞`, or an [`OPAQUE_CONSTANTS`] spelling.
-fn is_opaque_symbol(pool: &ExprPool, e: ExprId, name: &str) -> bool {
-    pool.is_imaginary_unit(e)
-        || crate::kernel::is_non_finite_atom(pool, e)
-        || OPAQUE_CONSTANTS.contains(&name)
-}
-
-fn collect_symbols(
-    pool: &ExprPool,
-    e: ExprId,
-    seen: &mut HashSet<ExprId>,
-    out: &mut Vec<ExprId>,
-) -> Option<()> {
-    if !seen.insert(e) {
-        return Some(());
-    }
-    match pool.get(e) {
-        ExprData::Float(ref f) if !f.inner.is_finite() => None,
-        ExprData::Integer(_) | ExprData::Rational(_) | ExprData::Float(_) => Some(()),
-        ExprData::Symbol { ref name, .. } => {
-            if is_opaque_symbol(pool, e, name) {
-                return None;
-            }
-            // A named constant is resolved by the ball evaluator itself
-            // (`named_constant_ball`); binding it to a sample would turn a
-            // true zero into a "certified" non-zero.
-            if !is_named_constant(e, pool) {
-                out.push(e);
-            }
-            Some(())
-        }
-        ExprData::Add(args) | ExprData::Mul(args) => {
-            for a in args {
-                collect_symbols(pool, a, seen, out)?;
-            }
-            Some(())
-        }
-        ExprData::Pow { base, exp } => {
-            collect_symbols(pool, base, seen, out)?;
-            collect_symbols(pool, exp, seen, out)
-        }
-        ExprData::Func { args, .. } => {
-            for a in args {
-                collect_symbols(pool, a, seen, out)?;
-            }
-            Some(())
-        }
-        // Anything else (`Piecewise`, `BigO`, `RootSum`, quantifiers, …) is
-        // either unsupported by the ball evaluator or has binding structure
-        // that would make a free-symbol list meaningless.
-        _ => None,
-    }
-}
-
-/// The sample value bound to `sym` in probe round `round`.
-///
-/// Deterministic — the same matrix always produces the same verdict, and a
-/// refusal is reproducible rather than flaky. The points are ratios with a
-/// large prime-ish denominator so that no small algebraic relation between two
-/// symbols (`x − y`, `x − 2`, `2x − y`) holds accidentally.
-///
-/// # Why the numerator is scrambled rather than counted up
-///
-/// It used to be `733 + 269·index`, which is *linear in the index* — and that
-/// is itself an algebraic relation, just one between three symbols rather than
-/// two: `x_{k+1} − 2x_k + x_{k−1} = 0` holds identically for every consecutive
-/// triple. Any expression that vanishes on collinear inputs therefore vanished
-/// at every sample, in every round, since the round only shifted all the
-/// numerators by the same `1123·round` and scaled the denominator.
-///
-/// The expression that vanishes on collinear inputs is **the determinant of a
-/// dense matrix**. Binding the `n²` entries of a symbolic matrix in index order
-/// produced a probe matrix whose rows are in arithmetic progression, i.e. of
-/// rank 2, so `det` evaluated to exactly `0` for every `n ≥ 3` — verified
-/// directly: the probe matrices for `n = 3..6` and rounds `0..2` all have
-/// rank 2 and determinant 0. The probe could not certify a single dense
-/// symbolic determinant as non-vanishing, and `inverse`, `rank`, `rref` and
-/// `nullspace` refused the whole class with `E-MAT-004`/`E-LINALG-010`.
-///
-/// The scrambled sequence below is a xorshift keyed by `(index, round)`: still
-/// deterministic and still reproducible, but with no low-degree relation among
-/// the values. This is the substantive half of supporting the generic symbolic
-/// matrix; raising [`MAX_PROBE_SYMBOLS`] alone only got as far as *trying*.
-fn sample_ball(pool: &ExprPool, sym: ExprId, index: usize, round: usize) -> ArbBall {
-    let integral = pool.with(sym, |data| {
-        matches!(
-            data,
-            ExprData::Symbol {
-                domain: Domain::Integer,
-                ..
-            }
-        )
-    });
-    if integral {
-        // An integer-domain symbol must be sampled at an integer: identities
-        // such as `sin(pi·n) = 0` hold only there, and a fractional sample
-        // would "certify" them non-zero.
-        // Scrambled for the same reason as the rational branch: `7 + 11·index`
-        // is an arithmetic progression, and a determinant vanishes on one.
-        let n = 7 + scrambled(index, round) % 977;
-        return ArbBall::from_integer(&rug::Integer::from(n), PROBE_PREC);
-    }
-    let numer = 733 + scrambled(index, round);
-    let denom = 1021 + 7 * round as i64;
-    ArbBall::from_rational(&Rational::from((numer, denom)), PROBE_PREC)
-}
-
-/// A deterministic, low-structure offset for `(index, round)`.
-///
-/// xorshift64 over a seed mixing both, reduced to a few thousand. Deterministic
-/// by construction — no RNG state, no clock — so a verdict is reproducible; and
-/// unlike an arithmetic progression it satisfies no low-degree relation across
-/// consecutive indices, which is the property the probe actually needs.
-fn scrambled(index: usize, round: usize) -> i64 {
-    let mut x = (index as u64)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .wrapping_add((round as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
-        .wrapping_add(0x2545_F491_4F6C_DD1D);
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^= x >> 31;
-    (x % 7919) as i64
+    literal_status(pool, e) == Some(ZeroStatus::ProvedZero)
 }
 
 #[cfg(test)]
@@ -837,17 +598,20 @@ mod tests {
         let pool = p();
         assert_eq!(
             zero_status(&pool, pool.integer(0_i32)),
-            ZeroStatus::Zero,
+            ZeroStatus::ProvedZero,
             "the literal 0"
         );
-        assert_eq!(zero_status(&pool, pool.integer(3_i32)), ZeroStatus::NonZero);
+        assert_eq!(
+            zero_status(&pool, pool.integer(3_i32)),
+            ZeroStatus::ProvedNonzero
+        );
     }
 
     #[test]
     fn symbol_is_generically_nonzero() {
         let pool = p();
         let x = pool.symbol("x", Domain::Real);
-        assert_eq!(zero_status(&pool, x), ZeroStatus::NonZero);
+        assert_eq!(zero_status(&pool, x), ZeroStatus::ProvedNonzero);
     }
 
     #[test]
@@ -859,7 +623,7 @@ mod tests {
         let lhs = pool.mul(vec![ea, ea]);
         let rhs = pool.func("exp", vec![pool.add(vec![a, a])]);
         let diff = pool.add(vec![lhs, pool.mul(vec![pool.integer(-1_i32), rhs])]);
-        assert_eq!(zero_status(&pool, diff), ZeroStatus::Zero);
+        assert_eq!(zero_status(&pool, diff), ZeroStatus::ProvedZero);
     }
 
     #[test]
@@ -870,7 +634,7 @@ mod tests {
         let ea = pool.func("exp", vec![a]);
         let lhs = pool.mul(vec![ea, ea]);
         let diff = pool.add(vec![lhs, pool.mul(vec![pool.integer(-1_i32), ea])]);
-        assert_eq!(zero_status(&pool, diff), ZeroStatus::NonZero);
+        assert_eq!(zero_status(&pool, diff), ZeroStatus::ProvedNonzero);
     }
 
     #[test]
@@ -879,7 +643,7 @@ mod tests {
         let pool = p();
         let pi = pool.symbol("pi", Domain::Real);
         let e = pool.func("sin", vec![pi]);
-        assert_ne!(zero_status(&pool, e), ZeroStatus::NonZero);
+        assert_ne!(zero_status(&pool, e), ZeroStatus::ProvedNonzero);
     }
 
     #[test]
@@ -888,7 +652,7 @@ mod tests {
         let pool = p();
         let i = pool.imaginary_unit();
         let e = pool.add(vec![pool.mul(vec![i, i]), pool.integer(1_i32)]);
-        assert_ne!(zero_status(&pool, e), ZeroStatus::NonZero);
+        assert_ne!(zero_status(&pool, e), ZeroStatus::ProvedNonzero);
     }
 
     /// `log(φ) = asinh(1/2)` exactly. Sampling `GoldenRatio` as a free
@@ -905,20 +669,24 @@ mod tests {
                 pool.func("asinh", vec![pool.rational(1_i32, 2_i32)]),
             ]),
         ]);
-        assert_ne!(zero_status(&pool, e), ZeroStatus::NonZero);
+        assert_ne!(zero_status(&pool, e), ZeroStatus::ProvedNonzero);
         // φ² − φ − 1 = 0 likewise.
         let quad = pool.add(vec![
             pool.pow(phi, pool.integer(2_i32)),
             pool.mul(vec![pool.integer(-1_i32), phi]),
             pool.integer(-1_i32),
         ]);
-        assert_ne!(zero_status(&pool, quad), ZeroStatus::NonZero);
+        assert_ne!(zero_status(&pool, quad), ZeroStatus::ProvedNonzero);
         // The constants are still evaluated — at their true values — so a
         // genuinely non-zero constant expression keeps its certificate.
         for name in ["GoldenRatio", "EulerGamma", "Catalan", "pi"] {
             let c = pool.symbol(name, Domain::Real);
             let e = pool.add(vec![c, pool.integer(-3_i32)]);
-            assert_eq!(zero_status(&pool, e), ZeroStatus::NonZero, "{name} - 3");
+            assert_eq!(
+                zero_status(&pool, e),
+                ZeroStatus::ProvedNonzero,
+                "{name} - 3"
+            );
         }
         // And `γ − 0.5772156649` is tiny but non-zero; a sampled `γ` could
         // only get this right by accident.
@@ -930,7 +698,7 @@ mod tests {
                 pool.rational(5_772_156_649_i64, 10_000_000_000_i64),
             ]),
         ]);
-        assert_eq!(zero_status(&pool, near), ZeroStatus::NonZero);
+        assert_eq!(zero_status(&pool, near), ZeroStatus::ProvedNonzero);
     }
 
     /// The kernel's `∞` has no ball; `exp(∞)` must not be called non-zero by
@@ -941,7 +709,12 @@ mod tests {
         let inf = pool.pos_infinity();
         let x = pool.symbol("x", Domain::Real);
         let e = pool.add(vec![inf, pool.mul(vec![pool.integer(-1_i32), x])]);
-        assert!(probe_symbols(&pool, e).is_none());
+        assert!(zero::mentions_opaque(
+            e,
+            &pool,
+            &zero::free_symbols(e, &pool)
+        ));
+        assert_ne!(zero_status(&pool, e), ZeroStatus::ProvedNonzero);
         let neg = pool.mul(vec![pool.integer(-1_i32), inf]);
         assert!(has_opaque_constant(&pool, pool.func("exp", vec![neg]), 0));
     }
@@ -956,7 +729,7 @@ mod tests {
         // the two arguments are written differently; what matters is that the
         // answer is not a confident `NonZero`.
         let diff = pool.add(vec![f, pool.mul(vec![pool.integer(-1_i32), g])]);
-        assert_ne!(zero_status(&pool, diff), ZeroStatus::NonZero);
+        assert_ne!(zero_status(&pool, diff), ZeroStatus::ProvedNonzero);
     }
 
     /// The determinant of a dense matrix of distinct symbols is certified
@@ -991,42 +764,10 @@ mod tests {
                 crate::simplify::engine::simplify_expanded(m.det(&pool).unwrap(), &pool).value;
             assert_eq!(
                 zero_status(&pool, det),
-                ZeroStatus::NonZero,
+                ZeroStatus::ProvedNonzero,
                 "det of a dense symbolic {n}×{n} is a sum of {n}! distinct monomials \
                  and cannot be the zero function"
             );
-        }
-    }
-
-    /// The samples themselves are in general position.
-    ///
-    /// Stated on the generator rather than on a consequence of it, so a future
-    /// change to the sequence is checked against the property that matters
-    /// rather than against one matrix that happens to exercise it: no three
-    /// consecutive numerators may be collinear, which is exactly the relation
-    /// `x_{k+1} − 2x_k + x_{k−1} = 0` that an arithmetic progression satisfies
-    /// and that a determinant vanishes on.
-    #[test]
-    fn probe_samples_are_not_collinear_in_the_index() {
-        for round in 0..PROBE_ROUNDS {
-            let vals: Vec<i64> = (0..40).map(|i| scrambled(i, round)).collect();
-            let mut collinear = 0usize;
-            for w in vals.windows(3) {
-                if w[2] - 2 * w[1] + w[0] == 0 {
-                    collinear += 1;
-                }
-            }
-            assert!(
-                collinear < 3,
-                "round {round}: {collinear} of 38 consecutive triples are collinear; \
-                 an arithmetic progression would give 38"
-            );
-            // And they must stay distinct, or two symbols get the same value and
-            // `x − y` looks like zero.
-            let mut sorted = vals.clone();
-            sorted.sort_unstable();
-            sorted.dedup();
-            assert_eq!(sorted.len(), vals.len(), "round {round}: duplicate samples");
         }
     }
 
@@ -1048,7 +789,7 @@ mod tests {
             pool.mul(vec![b, inv]),
             pool.integer(-1_i32),
         ]);
-        assert_eq!(zero_status(&pool, e), ZeroStatus::Zero);
+        assert_eq!(zero_status(&pool, e), ZeroStatus::ProvedZero);
     }
 
     /// `√c·√c − c` is proven zero for a non-negative rational `c`.
@@ -1071,7 +812,7 @@ mod tests {
                 ]);
                 assert_eq!(
                     zero_status(&pool, e),
-                    ZeroStatus::Zero,
+                    ZeroStatus::ProvedZero,
                     "√{c}·√{c} − {c} = 0"
                 );
             }
