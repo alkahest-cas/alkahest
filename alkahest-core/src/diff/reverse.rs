@@ -336,9 +336,7 @@ fn add_adj(node: ExprId, contribution: ExprId, adjoints: &mut IdMap<ExprId>, poo
 /// The primitive registry used for reverse-mode dispatch (unprobed: only the
 /// `diff_reverse` slot is called, and `None` means "no reverse rule").
 fn reverse_registry() -> &'static crate::primitive::PrimitiveRegistry {
-    static REGISTRY: std::sync::OnceLock<crate::primitive::PrimitiveRegistry> =
-        std::sync::OnceLock::new();
-    REGISTRY.get_or_init(crate::primitive::PrimitiveRegistry::dispatch_registry)
+    crate::primitive::builtin()
 }
 
 /// The cotangent `adj · ∂f/∂aᵢ` for each argument `aᵢ` of `name(args)` that

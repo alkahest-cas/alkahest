@@ -117,7 +117,7 @@ impl AlkahestError for ParseError {
             1 => Some("only ASCII arithmetic expressions are supported"),
             2 => Some("check parentheses and operator placement"),
             4 => Some("flatten the expression — deeply nested parentheses, prefix signs or function calls exceed the parser's recursion budget"),
-            _ => Some("use a known function: sin, cos, tan, sec, csc, cot, sinh, cosh, tanh, sech, csch, coth, asin, acos, atan, asinh, acosh, atanh, atan2, exp, log, sqrt, cbrt, abs, sign, floor, ceil, round, erf, erfc, gamma, lambert_w, lambert_wm1, digamma, trigamma, Ei, li, Si, Ci, Shi, Chi, fresnels, fresnelc, dilog, legendre_p, assoc_legendre_p, hermite_h, hermite_he, laguerre_l, assoc_laguerre_l, chebyshev_t, chebyshev_u, gegenbauer_c, jacobi_p, bessel_j, bessel_y, bessel_i, bessel_k, spherical_jn, spherical_yn, airy_ai, airy_bi, airy_ai_prime, airy_bi_prime, zeta, hurwitz_zeta, polylog"),
+            _ => Some(known_funcs_remediation()),
         }
     }
 
@@ -349,141 +349,42 @@ fn negate_literal(id: ExprId, pool: &ExprPool) -> Option<ExprId> {
 // Known function names
 // ---------------------------------------------------------------------------
 
-const KNOWN_FUNCS: &[&str] = &[
-    "sin",
-    "cos",
-    "tan",
-    "sinh",
-    "cosh",
-    "tanh",
-    "asin",
-    "acos",
-    "atan",
-    "asinh",
-    "acosh",
-    "atanh",
-    "atan2",
-    "exp",
-    "log",
-    "sqrt",
-    "abs",
-    "sign",
-    "floor",
-    "ceil",
-    "round",
-    "erf",
-    "erfc",
-    "erfi",
-    "gamma",
-    "lambert_w",
-    "lambert_wm1",
-    "digamma",
-    "bessel_j0",
-    "bessel_j1",
-    "EllipticK",
-    "EllipticE",
-    "EllipticF",
-    "EllipticPi",
-    // Jacobi elliptic functions and Weierstrass ℘ (`primitive::elliptic_fn`).
-    "JacobiSN",
-    "JacobiCN",
-    "JacobiDN",
-    "JacobiAmplitude",
-    "WeierstrassP",
-    "WeierstrassPPrime",
-    // The non-elementary output basis (3.10.0).  Without these the integrator
-    // can emit an antiderivative that neither parser can read back, so
-    // `parse(str(integrate(f)))` is not a round trip — which is how a printed
-    // result stops being usable input.  Every one is a registered primitive
-    // with a derivative rule and an `f64` kernel; see
-    // `alkahest_cas::primitive::{expint, fresnel, polylog}`.
-    "Ei",
-    "li",
-    "Si",
-    "Ci",
-    "Shi",
-    "Chi",
-    "fresnels",
-    "fresnelc",
-    "dilog",
-    "trigamma",
-    // Orthogonal polynomials (G11a; `alkahest_cas::orthopoly`).  Parsed as the
-    // unevaluated node — `str(legendre_p(n, x))` must read back as itself —
-    // and arity-checked by `known_func_arity` like every other built-in.
-    "legendre_p",
-    "assoc_legendre_p",
-    "hermite_h",
-    "hermite_he",
-    "laguerre_l",
-    "assoc_laguerre_l",
-    "chebyshev_t",
-    "chebyshev_u",
-    "gegenbauer_c",
-    "jacobi_p",
-    // Bessel, Airy, zeta, polylog (G11b; `alkahest_cas::specfun`), parsed as
-    // the node like the orthogonal polynomials.
-    "bessel_j",
-    "bessel_y",
-    "bessel_i",
-    "bessel_k",
-    "spherical_jn",
-    "spherical_yn",
-    "airy_ai",
-    "airy_bi",
-    "airy_ai_prime",
-    "airy_bi_prime",
-    "zeta",
-    "hurwitz_zeta",
-    "polylog",
-    // Polygamma and the generalized hypergeometric function (G11c):
-    // `polygamma(n, x)`, `hyper(p, q, a1..ap, b1..bq, z)`.
-    "polygamma",
-    "hyper",
-    // F24: `zeta_prime(s)` and the Hankel pair, parsed as the node.
-    "zeta_prime",
-    "hankel1",
-    "hankel2",
-    // `zeta_deriv(n, s)`, the n-th derivative of zeta.
-    "zeta_deriv",
-    // Beta and the incomplete gamma functions (F11).
-    "beta",
-    "uppergamma",
-    "lowergamma",
-    // F25: the log-gamma function.
-    "loggamma",
-    // Reciprocal trig / hyperbolic functions.  These are *desugared* in
-    // `parse_funcall` to their elementary reciprocal definitions (e.g.
-    // `sec(x) → cos(x)^(-1)`); no `sec`/`csc`/… node ever enters the pool.
+/// The names the parser reads that are *not* registered primitives: each is
+/// desugared at parse time to its definition, so none ever becomes a node.
+///
+/// Every registered primitive (and each of its aliases, `ln` for `log`) is
+/// known to the parser through the registry — see [`is_known_func`]; this
+/// list is only the spellings the registry does not have.
+///
+/// * Reciprocal trig / hyperbolic functions, desugared in `parse_funcall` to
+///   their elementary reciprocal definitions (`sec(x) → cos(x)^(-1)`).
+/// * `cbrt(u) → u^(1/3)`.  It is not a registered primitive and is not being
+///   made one — the power node already differentiates, evaluates, simplifies
+///   and integrates, so a primitive would only add a second spelling of the
+///   same object.  The one thing the desugar does not reproduce is
+///   `libm::cbrt`'s real branch on negatives: `cbrt(-8)` is `(-8)^(1/3)`,
+///   which the numeric interpreter reports as no-value rather than as `-2`.
+///   That is a refusal, not a wrong answer, and it is the principal-branch
+///   convention the rest of the pool already uses for fractional powers.
+/// * Desugared in `desugar_call`: the Python API has a constructor for each,
+///   and SymPy-syntax input uses these spellings, but none is a node of its
+///   own.  `factorial(n) → gamma(n + 1)`, `binomial(n, k) →
+///   Γ(n+1)/(Γ(k+1)Γ(n−k+1))` (exact integers for integer literals), as
+///   `alkahest.factorial` / `alkahest.binomial` build them; `harmonic(n) →
+///   digamma(n + 1) + EulerGamma`, `harmonic(n, m) → zeta(m) − hurwitz_zeta(m,
+///   n + 1)` (exact rationals for a literal `n`); the inverse reciprocal
+///   functions through their principal-branch identities on the reals:
+///   `acot(u) → atan(1/u)`, `asec(u) → acos(1/u)`, `acsc(u) → asin(1/u)`,
+///   `acoth(u) → atanh(1/u)`, `asech(u) → acosh(1/u)`, `acsch(u) →
+///   asinh(1/u)` (SymPy's conventions).
+pub(crate) const DESUGARED_FUNCS: &[&str] = &[
     "sec",
     "csc",
     "cot",
     "sech",
     "csch",
     "coth",
-    // Also desugared: `cbrt(u) → u^(1/3)`.  It is not a registered primitive
-    // and is not being made one — the power node already differentiates,
-    // evaluates, simplifies and integrates, so a primitive would only add a
-    // second spelling of the same object.  The one thing the desugar does not
-    // reproduce is `libm::cbrt`'s real branch on negatives: `cbrt(-8)` is
-    // `(-8)^(1/3)`, which the numeric interpreter reports as no-value rather
-    // than as `-2`.  That is a refusal, not a wrong answer, and it is the
-    // principal-branch convention the rest of the pool already uses for
-    // fractional powers.
     "cbrt",
-    // Desugared to their definitions in `desugar_call`: the Python API has a
-    // constructor for each, and SymPy-syntax input uses these spellings, but
-    // none is a node of its own.
-    //
-    // * `factorial(n) → gamma(n + 1)`, `binomial(n, k) → Γ(n+1)/(Γ(k+1)Γ(n−k+1))`
-    //   (exact integers for integer literals), as `alkahest.factorial` /
-    //   `alkahest.binomial` build them;
-    // * `harmonic(n) → digamma(n + 1) + EulerGamma`, `harmonic(n, m) →
-    //   zeta(m) − hurwitz_zeta(m, n + 1)` (exact rationals for a literal `n`);
-    // * the inverse reciprocal functions through their principal-branch
-    //   identities on the reals: `acot(u) → atan(1/u)`, `asec(u) → acos(1/u)`,
-    //   `acsc(u) → asin(1/u)`, `acoth(u) → atanh(1/u)`, `asech(u) →
-    //   acosh(1/u)`, `acsch(u) → asinh(1/u)` (SymPy's conventions);
-    // * the aliases `Abs → abs` and `ln → log`.
     "factorial",
     "binomial",
     "harmonic",
@@ -493,20 +394,26 @@ const KNOWN_FUNCS: &[&str] = &[
     "acoth",
     "asech",
     "acsch",
-    "Abs",
-    "ln",
-    // Complex parts and extrema: nodes of their own, with Python
-    // constructors, that the parser did not know.
-    "re",
-    "im",
-    "arg",
-    "conjugate",
-    "min",
-    "max",
 ];
 
+/// A registered primitive, an alias of one, or a [`DESUGARED_FUNCS`] spelling.
 fn is_known_func(name: &str) -> bool {
-    KNOWN_FUNCS.contains(&name)
+    crate::primitive::builtin().resolve(name).is_some() || DESUGARED_FUNCS.contains(&name)
+}
+
+/// Every name [`is_known_func`] accepts, sorted — the `E-PARSE-003`
+/// remediation lists exactly these, so it cannot fall behind the parser.
+fn known_funcs_remediation() -> &'static str {
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        let reg = crate::primitive::builtin();
+        let mut names: Vec<&str> = reg.names();
+        names.extend(reg.aliases().into_iter().map(|(alias, _)| alias));
+        names.extend_from_slice(DESUGARED_FUNCS);
+        names.sort_unstable_by_key(|n| (n.to_ascii_lowercase(), *n));
+        names.dedup();
+        format!("use a known function: {}", names.join(", "))
+    })
 }
 
 /// If `name` is a reciprocal trig/hyperbolic function, return the elementary
@@ -533,8 +440,8 @@ fn reciprocal_base(name: &str) -> Option<&'static str> {
 /// hundred-thousand-digit integer.
 const MAX_EXACT_FOLD: u64 = 10_000;
 
-/// The SymPy-spelling functions that are not nodes of their own; see the note
-/// at the end of [`KNOWN_FUNCS`].  `None` when `name` is not one of them,
+/// The SymPy-spelling functions that are not nodes of their own; see
+/// [`DESUGARED_FUNCS`].  `None` when `name` is not one of them,
 /// `Some(Err(message))` at the wrong arity or on a pole.
 fn desugar_call(name: &str, args: &[ExprId], pool: &ExprPool) -> Option<Result<ExprId, String>> {
     let arity = |lo: usize, hi: usize| -> Result<(), String> {
@@ -559,8 +466,6 @@ fn desugar_call(name: &str, args: &[ExprId], pool: &ExprPool) -> Option<Result<E
     let inv = |e: ExprId| pool.pow(e, pool.integer(-1_i32));
     let gamma_of_succ = |e: ExprId| pool.func("gamma", vec![pool.add(vec![e, one()])]);
     let r = match name {
-        "Abs" => arity(1, 1).map(|_| pool.func("abs", args.to_vec())),
-        "ln" => arity(1, 1).map(|_| pool.func("log", args.to_vec())),
         "acot" | "asec" | "acsc" | "acoth" | "asech" | "acsch" => arity(1, 1).map(|_| {
             let base = match name {
                 "acot" => "atan",
@@ -942,7 +847,7 @@ impl<'a> Parser<'a> {
             return Ok(self.pool.pow(inner, neg1));
         }
 
-        // Desugar `cbrt(u)` to `u^(1/3)`.  See the note in `KNOWN_FUNCS`.
+        // Desugar `cbrt(u)` to `u^(1/3)`.  See the note on `DESUGARED_FUNCS`.
         if name == "cbrt" {
             if args.len() != 1 {
                 return Err(ParseError::syntax(
@@ -961,10 +866,13 @@ impl<'a> Parser<'a> {
         // A built-in name at the wrong arity (`sin()`, `sin(x, x)`,
         // `EllipticPi(x)`) is not an expression: every consumer indexes a
         // built-in's arguments by position.  Refuse it here, as the
-        // reciprocal and `cbrt` desugars above already do for theirs.
-        self.pool
-            .try_func(name, args)
-            .map_err(|e| ParseError::syntax(e.to_string(), (offset, offset + name.len())))
+        // reciprocal and `cbrt` desugars above already do for theirs.  The
+        // check is on the spelling the user wrote (`ln takes 1 argument`), the
+        // node on the primitive it denotes (`ln(x)` is `log(x)`).
+        crate::kernel::FuncArityError::check(name, args.len())
+            .map_err(|e| ParseError::syntax(e.to_string(), (offset, offset + name.len())))?;
+        let head = crate::primitive::builtin().resolve(name).unwrap_or(name);
+        Ok(self.pool.func(head, args))
     }
 }
 
@@ -1700,6 +1608,90 @@ mod tests {
         let mut syms = HashMap::new();
         let err = parse("foo(x)", &pool, &mut syms).unwrap_err();
         assert_eq!(err.code(), "E-PARSE-003");
+    }
+
+    /// Every registered primitive is parseable under its node name, at its
+    /// minimum arity, and reads back as a node of that name. `heaviside` and
+    /// `diracdelta` were registered but unknown to the parser.
+    #[test]
+    fn every_registered_primitive_parses_as_itself() {
+        let reg = crate::primitive::PrimitiveRegistry::dispatch_registry();
+        for name in reg.names() {
+            let pool = ExprPool::new();
+            let mut syms = HashMap::new();
+            let (lo, _) = reg.arity(name).unwrap();
+            // `hyper(0, 1, b, z)` — the count must match `p + q + 3`.
+            let args = if name == "hyper" {
+                "0, 1, x, x".to_string()
+            } else {
+                vec!["x"; lo].join(", ")
+            };
+            let src = format!("{name}({args})");
+            let id = parse(&src, &pool, &mut syms).unwrap_or_else(|e| panic!("{src}: {e}"));
+            assert!(
+                matches!(pool.get(id), ExprData::Func { name: ref n, .. } if n == name),
+                "{src} parsed as {}",
+                pool.display(id)
+            );
+        }
+    }
+
+    /// The `E-PARSE-003` remediation names every function the parser accepts,
+    /// and only those.
+    #[test]
+    fn unknown_function_remediation_lists_every_known_function() {
+        let pool = ExprPool::new();
+        let mut syms = HashMap::new();
+        let err = parse("foo(x)", &pool, &mut syms).unwrap_err();
+        let text = err.remediation().unwrap();
+        let listed: Vec<&str> = text
+            .strip_prefix("use a known function: ")
+            .unwrap()
+            .split(", ")
+            .collect();
+        for name in &listed {
+            assert!(is_known_func(name), "remediation lists unknown {name}");
+        }
+        let reg = crate::primitive::builtin();
+        for name in reg
+            .names()
+            .into_iter()
+            .chain(reg.aliases().into_iter().map(|(a, _)| a))
+            .chain(DESUGARED_FUNCS.iter().copied())
+        {
+            assert!(listed.contains(&name), "remediation omits {name}");
+        }
+        for name in [
+            "heaviside",
+            "diracdelta",
+            "erfi",
+            "hyper",
+            "Abs",
+            "ln",
+            "cbrt",
+        ] {
+            assert!(listed.contains(&name), "remediation omits {name}");
+        }
+    }
+
+    /// An alias names the primitive it denotes; its arity is checked under
+    /// the spelling the user wrote.
+    #[test]
+    fn aliases_parse_to_the_primitive() {
+        let pool = ExprPool::new();
+        let mut syms = HashMap::new();
+        let x = parse("x", &pool, &mut syms).unwrap();
+        assert_eq!(
+            parse("ln(x)", &pool, &mut syms).unwrap(),
+            pool.func("log", vec![x])
+        );
+        assert_eq!(
+            parse("Abs(x)", &pool, &mut syms).unwrap(),
+            pool.func("abs", vec![x])
+        );
+        let err = parse("ln(x, x)", &pool, &mut syms).unwrap_err();
+        assert_eq!(err.code(), "E-PARSE-002");
+        assert!(err.to_string().contains("ln takes 1 argument"), "{err}");
     }
 
     #[test]

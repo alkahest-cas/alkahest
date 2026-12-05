@@ -142,9 +142,7 @@ pub fn is_undefined_function_name(name: &str) -> bool {
 }
 
 fn registry() -> &'static crate::primitive::PrimitiveRegistry {
-    static REGISTRY: std::sync::OnceLock<crate::primitive::PrimitiveRegistry> =
-        std::sync::OnceLock::new();
-    REGISTRY.get_or_init(crate::primitive::PrimitiveRegistry::dispatch_registry)
+    crate::primitive::builtin()
 }
 
 /// A decoded applied undefined function or derivative of one.

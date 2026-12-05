@@ -244,9 +244,7 @@ impl DiffMemo {
 /// surfaced as a ~14% regression on `test_series_sin_order12`, which
 /// differentiates.
 pub(super) fn diff_registry() -> &'static crate::primitive::PrimitiveRegistry {
-    static REGISTRY: std::sync::OnceLock<crate::primitive::PrimitiveRegistry> =
-        std::sync::OnceLock::new();
-    REGISTRY.get_or_init(crate::primitive::PrimitiveRegistry::dispatch_registry)
+    crate::primitive::builtin()
 }
 
 /// `true` for `var`, `var^n`, and `c·var^n` with numeric `c` — inputs the power
