@@ -52,6 +52,7 @@
 //! (`exp(2x) = t²`, `exp(-x) = t⁻¹`).
 
 use crate::deriv::log::{DerivationLog, RewriteStep};
+use crate::integrate::ctx::IntegrateCtx;
 use crate::integrate::engine::IntegrationError;
 use crate::kernel::{ExprId, ExprPool};
 use crate::simplify::engine::simplify;
@@ -111,6 +112,18 @@ pub fn integrate_exp_tower(
     pool: &ExprPool,
     log: &mut DerivationLog,
 ) -> Result<ExprId, IntegrationError> {
+    integrate_exp_tower_in(&mut IntegrateCtx::detached(), expr, level, var, pool, log)
+}
+
+/// [`integrate_exp_tower`] on the integrator's context.
+pub(crate) fn integrate_exp_tower_in(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    level: &TowerLevel,
+    var: ExprId,
+    pool: &ExprPool,
+    log: &mut DerivationLog,
+) -> Result<ExprId, IntegrationError> {
     let exp_gen = level.generator; // ExprId of exp(η)
     let eta = match level.kind {
         super::tower::ExtensionKind::Exp { eta } => eta,
@@ -132,7 +145,8 @@ pub fn integrate_exp_tower(
     } else {
         // Delegate to the rule-based engine for the rational part.
         let mut inner_log = DerivationLog::new();
-        match crate::integrate::engine::integrate_raw(rational_part, var, pool, &mut inner_log) {
+        match crate::integrate::engine::integrate_raw(ctx, rational_part, var, pool, &mut inner_log)
+        {
             Ok(r) => {
                 *log = log.clone().merge(inner_log);
                 r

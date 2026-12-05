@@ -26,6 +26,7 @@
 //! principal branch (an `asin` with no `√F` left in it, say) fails there and
 //! the route declines.
 
+use crate::integrate::ctx::IntegrateCtx;
 use rug::Rational;
 
 use super::super::risch::alg_field::{RatFn, RationalFunctionField};
@@ -338,6 +339,7 @@ fn real_logs(e: ExprId, pool: &ExprPool) -> ExprId {
 /// square root of a polynomial — the standard path's job — or anything that
 /// is not rational in `x` and at most two square roots of rational functions).
 pub(super) fn try_radical_normalize(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -412,7 +414,7 @@ pub(super) fn try_radical_normalize(
     let mut total = Vec::new();
     for piece in pieces {
         let piece = simplify(piece, pool).value;
-        let r = crate::integrate::engine::integrate(piece, var, pool).ok()?;
+        let r = crate::integrate::engine::integrate_sub(ctx, piece, var, pool).ok()?;
         total.push(r.value);
     }
     let mut f = match total.len() {
@@ -424,7 +426,8 @@ pub(super) fn try_radical_normalize(
         f = back_substitute(f, fpoly, *back, var, pool);
     }
     for (rat, sigma) in sign_pieces {
-        let r = crate::integrate::engine::integrate(simplify(rat, pool).value, var, pool).ok()?;
+        let r = crate::integrate::engine::integrate_sub(ctx, simplify(rat, pool).value, var, pool)
+            .ok()?;
         // σ flips sign between components, so the rational antiderivative
         // must be real on all of them: `log u` → `½·log(u²)`.
         let g = real_logs(r.value, pool);
@@ -554,7 +557,9 @@ mod tests {
         let x = pool.symbol("x", Domain::Real);
         let mut syms = std::collections::HashMap::from([("x".to_owned(), x)]);
         let e = crate::parse::parse(src, &pool, &mut syms).ok()?;
-        try_radical_normalize(e, x, &pool)?.ok().map(|d| d.value)
+        try_radical_normalize(&mut IntegrateCtx::detached(), e, x, &pool)?
+            .ok()
+            .map(|d| d.value)
     }
 
     #[test]

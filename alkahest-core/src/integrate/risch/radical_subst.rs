@@ -37,6 +37,7 @@
 //! Anything else → `None` (the caller falls through).  A wrong substitution can
 //! only *fail the numeric gate* → `None`; it never produces a wrong answer.
 
+use crate::integrate::ctx::IntegrateCtx;
 use std::collections::HashMap;
 
 use crate::deriv::log::{DerivationLog, DerivedExpr, RewriteStep};
@@ -56,6 +57,16 @@ use super::tower::find_generators;
 /// antiderivative, or `None` if the substituted rational integral declines or
 /// the gate fails.
 pub fn try_integrate_radical_over_exp_subst(
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Option<Result<DerivedExpr<ExprId>, IntegrationError>> {
+    try_integrate_radical_over_exp_subst_in(&mut IntegrateCtx::detached(), expr, var, pool)
+}
+
+/// [`try_integrate_radical_over_exp_subst`] on the integrator's context.
+pub(crate) fn try_integrate_radical_over_exp_subst_in(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -144,7 +155,7 @@ pub fn try_integrate_radical_over_exp_subst(
     let integrand_u = rationalize_in(integrand_u, u, pool).unwrap_or(integrand_u);
 
     // 5. Integrate the rational function in u with the ordinary engine.
-    let antideriv_u = match crate::integrate::engine::integrate(integrand_u, u, pool) {
+    let antideriv_u = match crate::integrate::engine::integrate_sub(ctx, integrand_u, u, pool) {
         Ok(d) => d.value,
         Err(_) => return None,
     };

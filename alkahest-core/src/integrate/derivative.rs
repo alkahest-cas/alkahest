@@ -20,10 +20,11 @@
 //! coded refusal; no unevaluated-integral node is produced.  The integrals are
 //! formal: they presume `f` is smooth enough for the derivatives that appear.
 
-use super::engine::{integrate, IntegrationError};
+use super::engine::{integrate_sub, IntegrationError};
 use crate::deriv::log::{DerivationLog, DerivedExpr, RewriteStep};
 use crate::diff::diff;
 use crate::diff::undefined::{var_dependent_nodes, view};
+use crate::integrate::ctx::IntegrateCtx;
 use crate::kernel::subs::{mentions_var, subs};
 use crate::kernel::{Domain, ExprData, ExprId, ExprPool};
 use crate::simplify::engine::simplify;
@@ -38,17 +39,23 @@ fn refuse<T>(msg: impl Into<String>) -> Result<T, IntegrationError> {
 
 /// `Some(result)` when `expr` has an undefined function (or a derivative of
 /// one) of `var`.
-pub(crate) fn try_integrate(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<IntResult> {
+pub(crate) fn try_integrate(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Option<IntResult> {
     if var_dependent_nodes(expr, var, pool).is_empty() {
         return None;
     }
-    Some(integrate_undefined(expr, var, pool))
+    Some(integrate_undefined(ctx, expr, var, pool))
 }
 
 /// Definite integral `∫_lower^upper expr d var` of an integrand with an
 /// undefined function: `F(upper) − F(lower)` of the exact antiderivative.
 /// Infinite bounds are refused (nothing is known about `f` there).
 pub(crate) fn try_definite(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     lower: ExprId,
@@ -67,7 +74,7 @@ pub(crate) fn try_definite(
                  about the function at infinity",
             );
         }
-        let f = integrate_undefined(expr, var, pool)?;
+        let f = integrate_undefined(ctx, expr, var, pool)?;
         let at = |p: ExprId| {
             let mut m = HashMap::new();
             m.insert(var, p);
@@ -96,7 +103,12 @@ fn d(e: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
         .map(|r| simplify(r.value, pool).value)
 }
 
-fn integrate_undefined(expr: ExprId, var: ExprId, pool: &ExprPool) -> IntResult {
+fn integrate_undefined(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> IntResult {
     let e = simplify(expr, pool).value;
     let mut terms = match pool.get(e) {
         ExprData::Add(a) => a,
@@ -121,7 +133,7 @@ fn integrate_undefined(expr: ExprId, var: ExprId, pool: &ExprPool) -> IntResult 
     // expanded and retried, since `f′·(f + 1)` is one chain-rule term but
     // `t·(f′ + f″)` only closes termwise.
     while let Some(term) = terms.pop() {
-        match integrate_term(term, var, pool) {
+        match integrate_term(ctx, term, var, pool) {
             Ok(f) => total.push(f),
             Err(err) => {
                 let ex = simplify_expanded(term, pool).value;
@@ -144,7 +156,12 @@ fn integrate_undefined(expr: ExprId, var: ExprId, pool: &ExprPool) -> IntResult 
     Ok(DerivedExpr::with_log(sum, log))
 }
 
-fn integrate_term(term: ExprId, var: ExprId, pool: &ExprPool) -> Result<ExprId, IntegrationError> {
+fn integrate_term(
+    ctx: &mut IntegrateCtx,
+    term: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Result<ExprId, IntegrationError> {
     // Factors free of `var` (and of undefined functions of it) are constants.
     let factors = match pool.get(term) {
         ExprData::Mul(a) => a,
@@ -163,10 +180,10 @@ fn integrate_term(term: ExprId, var: ExprId, pool: &ExprPool) -> Result<ExprId, 
     let r = simplify(r, pool).value;
     if var_dependent_nodes(r, var, pool).is_empty() {
         // Not an undefined-function term at all (e.g. `t`): ordinary engine.
-        let f = integrate(r, var, pool)?.value;
+        let f = integrate_sub(ctx, r, var, pool)?.value;
         return Ok(simplify(pool.mul(vec![c, f]), pool).value);
     }
-    let f = chain_rule(r, var, pool).ok_or_else(|| {
+    let f = chain_rule(ctx, r, var, pool).ok_or_else(|| {
         IntegrationError::NotImplemented(format!(
             "integrate: {} has no closed form in terms of its undefined function(s): only \
                  exact derivatives integrate (f′ → f, f·f′ → f²/2, f′/f → log f, \
@@ -209,7 +226,7 @@ fn candidates(r: ExprId, var: ExprId, pool: &ExprPool) -> Vec<ExprId> {
     out
 }
 
-fn chain_rule(r: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
+fn chain_rule(ctx: &mut IntegrateCtx, r: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
     let s = pool.symbol("__alkahest_int_w", Domain::Real);
     for w in candidates(r, var, pool) {
         let dw = d(w, var, pool)?;
@@ -223,7 +240,7 @@ fn chain_rule(r: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
         if mentions_var(h, var, pool) || crate::diff::undefined::has_undefined_function(h, pool) {
             continue;
         }
-        let g = integrate(h, s, pool).ok()?.value;
+        let g = integrate_sub(ctx, h, s, pool).ok()?.value;
         if mentions_var(g, var, pool) {
             continue;
         }
@@ -328,6 +345,7 @@ fn linear_exact(sum: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
 mod tests {
     use super::*;
     use crate::diff::undefined::derivative_of;
+    use crate::integrate::engine::integrate;
 
     fn setup() -> (ExprPool, ExprId, ExprId) {
         let pool = ExprPool::new();

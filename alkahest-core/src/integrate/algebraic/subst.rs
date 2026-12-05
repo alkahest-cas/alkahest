@@ -82,6 +82,7 @@
 //!   actually sampled.  This is the same convention the rest of the integrator
 //!   uses.
 
+use crate::integrate::ctx::IntegrateCtx;
 use std::collections::HashMap;
 
 use crate::deriv::log::{DerivationLog, DerivedExpr, RewriteStep};
@@ -118,15 +119,16 @@ const U_NAME: &str = "$subst_u$";
 /// unchanged), and `Some(Err(..))` only when a route was applicable but could
 /// not be closed — never a wrong answer, and never a non-elementarity claim.
 pub(super) fn try_rationalizing_substitution(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
 ) -> Option<Result<DerivedExpr<ExprId>, IntegrationError>> {
-    let rational = rationalizing_route(expr, var, pool);
+    let rational = rationalizing_route(ctx, expr, var, pool);
     if matches!(rational, Some(Ok(_))) {
         return rational;
     }
-    let generator = super::generator_subst::try_generator_substitution(expr, var, pool);
+    let generator = super::generator_subst::try_generator_substitution(ctx, expr, var, pool);
     if matches!(generator, Some(Ok(_))) {
         return generator;
     }
@@ -135,6 +137,7 @@ pub(super) fn try_rationalizing_substitution(
 
 /// Route 1: `uⁿ = g(x)` with `g′ = R(g)` rational, giving a rational `u`-integrand.
 fn rationalizing_route(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -171,7 +174,7 @@ fn rationalizing_route(
 
     // ── Propose antiderivatives in `u` ─────────────────────────────────────
     let mut proposals: Vec<ExprId> = Vec::new();
-    if let Some(f_u) = engine_antiderivative(u_integrand, u, pool) {
+    if let Some(f_u) = engine_antiderivative(ctx, u_integrand, u, pool) {
         proposals.push(f_u);
     }
     if let Some(f_u) = real_form_antiderivative(&num_f, &den_f, u, pool) {
@@ -547,12 +550,18 @@ fn nth_root_expr(g: ExprId, n: usize, pool: &ExprPool) -> ExprId {
 /// gate's numeric tier and opaque to `simplify`, so it could never clear the
 /// gate — building one would be pure waste, and the guard makes the engine
 /// decline early instead.  When it declines, proposer 2 takes over.
-fn engine_antiderivative(u_integrand: ExprId, u: ExprId, pool: &ExprPool) -> Option<ExprId> {
-    let _guard = crate::integrate::risch::rational_integrate::RootSumSuppressed::enter();
-    crate::integrate::integrate(u_integrand, u, pool)
-        .ok()
-        .map(|d| d.value)
-        .filter(|&f| !contains_root_sum(f, pool))
+fn engine_antiderivative(
+    ctx: &mut IntegrateCtx,
+    u_integrand: ExprId,
+    u: ExprId,
+    pool: &ExprPool,
+) -> Option<ExprId> {
+    ctx.with_root_sum(crate::integrate::ctx::RootSumUse::Discard, |ctx| {
+        crate::integrate::engine::integrate_sub(ctx, u_integrand, u, pool)
+    })
+    .ok()
+    .map(|d| d.value)
+    .filter(|&f| !contains_root_sum(f, pool))
 }
 
 fn contains_root_sum(expr: ExprId, pool: &ExprPool) -> bool {
@@ -835,7 +844,9 @@ mod tests {
     fn bare_x_outside_the_radical_is_refused() {
         let (pool, x) = setup();
         let e = pool.mul(vec![x, pool.func("sqrt", vec![pool.func("tan", vec![x])])]);
-        assert!(try_rationalizing_substitution(e, x, &pool).is_none());
+        assert!(
+            try_rationalizing_substitution(&mut IntegrateCtx::detached(), e, x, &pool).is_none()
+        );
     }
 
     /// A polynomial radicand belongs to the genus-0/1 machinery; this route
@@ -845,7 +856,9 @@ mod tests {
         let (pool, x) = setup();
         let p = pool.add(vec![pool.pow(x, pool.integer(3_i32)), pool.integer(1_i32)]);
         let e = pool.func("sqrt", vec![p]);
-        assert!(try_rationalizing_substitution(e, x, &pool).is_none());
+        assert!(
+            try_rationalizing_substitution(&mut IntegrateCtx::detached(), e, x, &pool).is_none()
+        );
         // …and `∫√(x³+1) dx` still reaches the elliptic route unchanged.
         let got = crate::integrate::integrate(e, x, &pool);
         let s = got.map(|d| pool.display(d.value).to_string()).unwrap();
@@ -858,7 +871,9 @@ mod tests {
     fn sqrt_sin_declines() {
         let (pool, x) = setup();
         let e = pool.func("sqrt", vec![pool.func("sin", vec![x])]);
-        assert!(try_rationalizing_substitution(e, x, &pool).is_none());
+        assert!(
+            try_rationalizing_substitution(&mut IntegrateCtx::detached(), e, x, &pool).is_none()
+        );
     }
 
     /// The real-form proposer on the integral that motivates it:

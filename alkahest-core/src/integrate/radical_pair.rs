@@ -17,6 +17,7 @@
 //! integrator.  The answer is substituted back and gated against the original
 //! integrand; a miss is a decline and nothing more.
 
+use crate::integrate::ctx::IntegrateCtx;
 use std::collections::HashMap;
 
 use rug::Rational;
@@ -29,7 +30,7 @@ use crate::integrate::risch::rational_rde::{expr_to_qrational, poly_sub};
 use crate::kernel::{ExprData, ExprId, ExprPool};
 use crate::simplify::engine::simplify;
 
-use super::engine::{integrate, is_free_of, verify_antiderivative_status};
+use super::engine::{integrate_sub, is_free_of, verify_antiderivative_status};
 
 pub(crate) const RADICAL_PAIR_RULE: &str = "int_radical_pair_substitution";
 
@@ -161,6 +162,7 @@ fn cancel_args(e: ExprId, s: ExprId, pool: &ExprPool) -> ExprId {
 }
 
 pub(crate) fn try_radical_pair(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -222,7 +224,7 @@ pub(crate) fn try_radical_pair(
         return None;
     }
     crate::budget::check().ok()?;
-    let inner = integrate(g, s, pool).ok()?;
+    let inner = integrate_sub(ctx, g, s, pool).ok()?;
     // s = √R₁ + √R₂
     let rad = |r: &Radicand| {
         pool.pow(
@@ -256,7 +258,7 @@ mod tests {
         let x = pool.symbol("x", Domain::Real);
         let mut syms = HashMap::from([("x".to_string(), x)]);
         let f = crate::parse::parse("-asin(sqrt(x) - sqrt(x + 1))", &pool, &mut syms).unwrap();
-        let r = try_radical_pair(f, x, &pool).expect("closes");
+        let r = try_radical_pair(&mut IntegrateCtx::detached(), f, x, &pool).expect("closes");
         assert!(verify_antiderivative_status(r.value, f, x, &pool).is_some());
     }
 
@@ -268,7 +270,7 @@ mod tests {
         let x = pool.symbol("x", Domain::Real);
         let mut syms = HashMap::from([("x".to_string(), x)]);
         let f = crate::parse::parse("sqrt(1/x + 1)*sqrt(1/x - 1)/x", &pool, &mut syms).unwrap();
-        let r = try_radical_pair(f, x, &pool).expect("closes");
+        let r = try_radical_pair(&mut IntegrateCtx::detached(), f, x, &pool).expect("closes");
         assert!(verify_antiderivative_status(r.value, f, x, &pool).is_some());
     }
 
@@ -285,7 +287,10 @@ mod tests {
             "sqrt(x)*sqrt(1/x + 1)",
         ] {
             let f = crate::parse::parse(src, &pool, &mut syms).unwrap();
-            assert!(try_radical_pair(f, x, &pool).is_none(), "{src}");
+            assert!(
+                try_radical_pair(&mut IntegrateCtx::detached(), f, x, &pool).is_none(),
+                "{src}"
+            );
         }
     }
 }

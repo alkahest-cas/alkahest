@@ -359,17 +359,18 @@ pub fn try_special_derived(
 /// substitutions closed by the full integrator.  Every candidate goes through
 /// the same gate as the table entries above; `None` is a decline.
 pub(crate) fn try_special_composite_derived(
+    ctx: &mut super::ctx::IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
 ) -> Option<DerivedExpr<ExprId>> {
     // Each candidate costs a full recursive integration; at a nested level
     // that multiplies through every by-parts and substitution sub-problem.
-    if !super::engine::in_outermost_integrate() {
+    if !ctx.is_caller_like() {
         return None;
     }
     crate::budget::check().ok()?;
-    for candidate in super::special_subst::composite_candidates(expr, var, pool) {
+    for candidate in super::special_subst::composite_candidates(ctx, expr, var, pool) {
         crate::budget::check().ok()?;
         let f = simplify(candidate, pool).value;
         if verify_antiderivative_status_parametric(f, expr, var, pool).is_some() {

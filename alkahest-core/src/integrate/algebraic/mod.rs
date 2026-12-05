@@ -65,6 +65,7 @@ mod trager_log;
 pub mod vanhoeij;
 
 use crate::deriv::log::{DerivationLog, DerivedExpr, RewriteStep};
+use crate::integrate::ctx::IntegrateCtx;
 use crate::integrate::engine::IntegrationError;
 use crate::kernel::{ExprData, ExprId, ExprPool};
 use crate::simplify::engine::simplify;
@@ -252,12 +253,22 @@ pub fn integrate_algebraic(
     var: ExprId,
     pool: &ExprPool,
 ) -> Result<DerivedExpr<ExprId>, IntegrationError> {
+    integrate_algebraic_in(&mut IntegrateCtx::detached(), expr, var, pool)
+}
+
+/// [`integrate_algebraic`] on the integrator's context.
+pub(crate) fn integrate_algebraic_in(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Result<DerivedExpr<ExprId>, IntegrationError> {
     // M2: genus-0 reduction by rational parametrization.  A single radical with a
     // *linear* radicand `(a·x+b)^{1/n}` parametrizes as `x = (sⁿ−b)/a`, turning the
     // integrand rational in `s` (always elementary — incl. the logarithmic part the
     // simple-radical integral part below cannot finish).  Tried first so it fixes
     // those cases (and their previously wrong `NonElementary`).
-    if let Some(res) = parametrize::try_parametrize_genus0(expr, var, pool) {
+    if let Some(res) = parametrize::try_parametrize_genus0(ctx, expr, var, pool) {
         return res;
     }
 
@@ -265,13 +276,13 @@ pub fn integrate_algebraic(
     // genus-0 sqrt engine below only covers degree 2; the simple-radical
     // integral part handles higher degrees (squarefree radicand).  Returns
     // `None` when not applicable, so degree-2 and unsupported cases fall through.
-    if let Some(res) =
-        crate::integrate::risch::simple_radical::try_integrate_simple_radical(expr, var, pool)
-    {
+    if let Some(res) = crate::integrate::risch::simple_radical::try_integrate_simple_radical_in(
+        ctx, expr, var, pool,
+    ) {
         let res = downgrade_unproved_certificate(res);
         if res.is_err() {
             // Binomial differential `x^m (a + b x^n)^p`: Chebyshev's cases.
-            if let Some(d) = binomial::try_binomial(expr, var, pool) {
+            if let Some(d) = binomial::try_binomial(ctx, expr, var, pool) {
                 return Ok(d);
             }
             if matches!(res, Err(IntegrationError::NotImplemented(_))) {
@@ -297,7 +308,7 @@ pub fn integrate_algebraic(
     }
     // Same family with a rational weight: split off the polynomial part so its
     // `asin` stays an `asin` (see `try_arcsin_rational_split`).
-    if let Some(res) = parametrize::try_arcsin_rational_split(expr, var, pool) {
+    if let Some(res) = parametrize::try_arcsin_rational_split(ctx, expr, var, pool) {
         return res;
     }
 
@@ -307,26 +318,26 @@ pub fn integrate_algebraic(
     // substitution, which rationalizes the whole `∫ R(x,√(quadratic)) dx`.  The
     // decompose path is tried first so polynomial-coefficient cases keep their
     // nicer closed forms.
-    let result = match integrate_via_decompose(expr, var, pool) {
+    let result = match integrate_via_decompose(ctx, expr, var, pool) {
         Err(IntegrationError::NotImplemented(_)) => {
-            if let Some(res) = parametrize::try_euler_quadratic(expr, var, pool) {
+            if let Some(res) = parametrize::try_euler_quadratic(ctx, expr, var, pool) {
                 return res;
             }
             // Completed-square generalization: `√(a x²+b x+c)` with `a > 0` but
             // neither `a` nor `c` a rational square (`√(2x²+3)`, `√(3x²+2x+2)`,
             // …), which `try_euler_quadratic` above cannot rationalize.  Tried
             // last so the nicer closed forms of the earlier paths are preserved.
-            if let Some(res) = parametrize::try_euler_quadratic_general(expr, var, pool) {
+            if let Some(res) = parametrize::try_euler_quadratic_general(ctx, expr, var, pool) {
                 return res;
             }
             // Any *other* rational point of the conic (see the fn docs): what the
             // two routes above leave is `a < 0` with irrational `√c`.
-            if let Some(res) = parametrize::try_euler_conic_point(expr, var, pool) {
+            if let Some(res) = parametrize::try_euler_conic_point(ctx, expr, var, pool) {
                 return res;
             }
             // Two square roots, or a square root of a rational function:
             // normalise exactly in ℚ(x)(√P, √Q) into single-radical pieces.
-            if let Some(res) = radical_normal::try_radical_normalize(expr, var, pool) {
+            if let Some(res) = radical_normal::try_radical_normalize(ctx, expr, var, pool) {
                 return res;
             }
             // Rationalizing substitution `uⁿ = g(x)` for a *non-polynomial*
@@ -334,10 +345,10 @@ pub fn integrate_algebraic(
             // polynomial-radicand route has declined, so nothing that already
             // worked can change; every emission is gate-verified against the
             // original integrand in `x`.
-            if let Some(res) = subst::try_rationalizing_substitution(expr, var, pool) {
+            if let Some(res) = subst::try_rationalizing_substitution(ctx, expr, var, pool) {
                 return res;
             }
-            integrate_via_decompose(expr, var, pool)
+            integrate_via_decompose(ctx, expr, var, pool)
         }
         other => other,
     };
@@ -348,15 +359,16 @@ pub fn integrate_algebraic(
     // changes shape, and a `NonElementary` verdict is a theorem this route is not
     // allowed to overturn (see `pullback`).
     if matches!(result, Err(IntegrationError::NotImplemented(_))) {
-        if let Some(res) = pullback::try_power_pullback(expr, var, pool) {
+        if let Some(res) = pullback::try_power_pullback(ctx, expr, var, pool) {
             return Ok(res);
         }
-        if let Some(res) = binomial::try_binomial(expr, var, pool) {
+        if let Some(res) = binomial::try_binomial(ctx, expr, var, pool) {
             return Ok(res);
         }
         // Reciprocal pullback `t = x + c/x` for `x ↦ c/x`-symmetric quartics.
         if let Some((sqrt_id, p_expr)) = find_generator(expr, pool) {
-            if let Some(res) = reciprocal::try_reciprocal_pullback(expr, sqrt_id, p_expr, var, pool)
+            if let Some(res) =
+                reciprocal::try_reciprocal_pullback(ctx, expr, sqrt_id, p_expr, var, pool)
             {
                 return Ok(res);
             }
@@ -374,6 +386,7 @@ pub fn integrate_algebraic(
 /// integrand as `A(x) + B(x)·√P`, and integrate each part (with the genus-1
 /// capstone for `deg P ≥ 3`).
 fn integrate_via_decompose(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -481,14 +494,14 @@ fn integrate_via_decompose(
     let int_a = if is_zero_expr(a_part, pool) {
         zero
     } else {
-        crate::integrate::engine::integrate_raw(a_part, var, pool, &mut log)?
+        crate::integrate::engine::integrate_raw(ctx, a_part, var, pool, &mut log)?
     };
 
     // Step 5: Integrate the algebraic part ∫ B(x)·sqrt(P) dx
     let int_b = if is_zero_expr(b_part, pool) {
         zero
     } else {
-        integrate_with_sqrt(b_part, p_expr, sqrt_id, var, pool, &mut log)?
+        integrate_with_sqrt(ctx, b_part, p_expr, sqrt_id, var, pool, &mut log)?
     };
 
     // Step 6: Combine
@@ -511,11 +524,6 @@ fn integrate_via_decompose(
     Ok(DerivedExpr::with_log(simplified.value, log))
 }
 
-thread_local! {
-    /// Re-entry guard for [`try_rationalized_cofactor`].
-    static RATIONALIZING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// Engine hook: rationalise the algebraic cofactor of a transcendental
 /// integrand (`asin(x)/(1+√(1−x²))` → `asin(x)/x² − asin(x)·√(1−x²)/x²`, see
 /// [`radical_normal::rationalize_algebraic_cofactor`]) and integrate the
@@ -523,23 +531,21 @@ thread_local! {
 /// original integrand with [`crate::integrate::engine::verify_antiderivative_status`].
 /// Not re-entrant: a sub-integral never rationalises again.
 pub(crate) fn try_rationalized_cofactor(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
 ) -> Option<DerivedExpr<ExprId>> {
-    if RATIONALIZING.with(|r| r.get()) {
+    use crate::integrate::ctx::Pass;
+    if ctx.is_active(Pass::Rationalize) {
         return None;
     }
     let rewritten = radical_normal::rationalize_algebraic_cofactor(expr, var, pool)?;
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            RATIONALIZING.with(|r| r.set(false));
-        }
-    }
-    RATIONALIZING.with(|r| r.set(true));
-    let _reset = Reset;
-    let d = crate::integrate::engine::integrate(rewritten, var, pool).ok()?;
+    let d = ctx
+        .enter_pass(Pass::Rationalize, |ctx| {
+            crate::integrate::engine::integrate_sub(ctx, rewritten, var, pool)
+        })?
+        .ok()?;
     crate::integrate::engine::verify_antiderivative_status(d.value, expr, var, pool)?;
     let mut log = d.log;
     log.push(RewriteStep::simple(

@@ -546,8 +546,7 @@ fn bvp(
         pool.integer(1)
     } else {
         // `e^{∫dx/x}` is `x`, not `|x|`: a constant factor of μ is free.
-        let _principal = crate::integrate::real_log::PrincipalLogs::enter();
-        let anti = crate::integrate::integrate(ratio, x, pool)
+        let anti = crate::integrate::engine::integrate_principal_logs(ratio, x, pool)
             .map_err(|e| {
                 PdeError::GreenProblemUnsupported(format!(
                     "no integrating factor: ∫ a₁/a₂ did not close ({e})"

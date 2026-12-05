@@ -112,11 +112,8 @@ pub(crate) fn integ(e: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId> {
         return Some(simp(pool.mul(vec![s, v]), pool));
     }
     // Principal-branch logs, as for every quadrature feeding a family with a
-    // free function or constant (see `integrate::real_log::PrincipalLogs`).
-    let r = {
-        let _principal = crate::integrate::real_log::PrincipalLogs::enter();
-        crate::integrate::integrate(s, v, pool).ok()?
-    };
+    // free function or constant (see `integrate::engine::integrate_principal_logs`).
+    let r = { crate::integrate::engine::integrate_principal_logs(s, v, pool).ok()? };
     let r = simp(r.value, pool);
     // Belt and braces: the antiderivative must differentiate back.
     let back = d(r, v, pool).ok()?;
