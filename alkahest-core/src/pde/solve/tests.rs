@@ -300,6 +300,36 @@ fn unclassifiable_equation_is_not_treated_as_linear() {
 }
 
 #[test]
+fn second_order_region_is_a_side_condition() {
+    // x² u_xx − y² u_yy = 0: the M2 answer (with log(y/x), √(xy)) holds on
+    // a region, which is now a typed side condition, not only a step.
+    let f = fx();
+    let p = &f.pool;
+    let dxx = crate::diff::diff_impl::diff(dd(&f, f.x), f.x, p)
+        .unwrap()
+        .value;
+    let dyy = crate::diff::diff_impl::diff(dd(&f, f.y), f.y, p)
+        .unwrap()
+        .value;
+    let eq = p.add(vec![
+        p.mul(vec![p.pow(f.x, p.integer(2)), dxx]),
+        p.mul(vec![p.integer(-1), p.pow(f.y, p.integer(2)), dyy]),
+    ]);
+    let s = solve(&f, eq).unwrap();
+    assert_eq!(s.method, "second_order");
+    assert!(
+        s.side_conditions
+            .iter()
+            .any(|c| matches!(c, SideCondition::Positive(_))),
+        "{:?}",
+        s.side_conditions
+            .iter()
+            .map(|c| c.display_with(p).to_string())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn cauchy_data_on_a_curve_without_derivative_is_refused_as_such() {
     // u_x + u_y = 0 with u(x, re(x)) = sin(x): `re` cannot be
     // differentiated, so the non-characteristic test cannot be formed.  It
