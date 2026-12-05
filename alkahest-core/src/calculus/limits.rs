@@ -623,9 +623,28 @@ fn approach_side_is_outside_the_domain(
         }
     }
     // The witness that the expression itself is evaluable.
-    APPROACH_OFFSETS
+    if APPROACH_OFFSETS
         .iter()
         .any(|&offset| sample(-sign * offset).is_some_and(|v| v.is_finite()))
+    {
+        return true;
+    }
+    // A sum or product can be undefined on *both* sides (`log x · √(−x)` at
+    // 0): then each part being finite somewhere near the point is the witness
+    // that the interpreter knows every part, so the `NaN`s are domain facts.
+    let parts = match pool.get(expr) {
+        ExprData::Add(xs) | ExprData::Mul(xs) => xs,
+        _ => return false,
+    };
+    parts.iter().all(|&t| {
+        APPROACH_OFFSETS.iter().any(|&offset| {
+            [offset, -offset].iter().any(|&o| {
+                let mut env: HashMap<ExprId, f64> = HashMap::with_capacity(1);
+                env.insert(var, at + o);
+                crate::jit::eval_interp(t, &env, pool).is_some_and(|v| v.is_finite())
+            })
+        })
+    })
 }
 
 /// Offsets used to sample a function as it approaches a finite point.

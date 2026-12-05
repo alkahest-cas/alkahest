@@ -266,7 +266,7 @@ fn the_norm_is_multiplicative() {
     let residual = p.add(vec![lhs, p.mul(vec![p.integer(-1_i32), rhs])]);
     assert_eq!(
         crate::matrix::zero_test::zero_status(&p, residual),
-        crate::matrix::zero_test::ZeroStatus::Zero,
+        crate::matrix::zero_test::ZeroStatus::ProvedZero,
         "|q₁q₂|² − |q₁|²|q₂|² must be provably zero"
     );
 

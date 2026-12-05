@@ -425,9 +425,11 @@ fn find_pivot(
     for rr in r_at..rows {
         let e = simplify(a[rr][c], pool).value;
         match zero_test::zero_status(pool, e) {
-            zero_test::ZeroStatus::NonZero => return Ok(Some((rr, e))),
-            zero_test::ZeroStatus::Zero => a[rr][c] = zero,
-            zero_test::ZeroStatus::Unknown => undecided = undecided.or(Some(e)),
+            zero_test::ZeroStatus::ProvedNonzero => return Ok(Some((rr, e))),
+            zero_test::ZeroStatus::ProvedZero => a[rr][c] = zero,
+            zero_test::ZeroStatus::Unknown | zero_test::ZeroStatus::ProbablyZero => {
+                undecided = undecided.or(Some(e))
+            }
         }
     }
     match undecided {
@@ -792,13 +794,15 @@ pub(crate) fn qr_decomposition_with(
         // `‖v‖ ≠ 0` means we may divide by it. Guessing either way silently
         // changes the rank of Q.
         match zero_test::zero_status(pool, rjj) {
-            zero_test::ZeroStatus::Zero => {
+            zero_test::ZeroStatus::ProvedZero => {
                 r.set(j, j, pool.integer(0_i32));
                 q_cols.push(orthonormal_completion(&q_cols, n, pool));
                 continue;
             }
-            zero_test::ZeroStatus::NonZero => {}
-            zero_test::ZeroStatus::Unknown => return Err(inconclusive(pool, rjj, report)),
+            zero_test::ZeroStatus::ProvedNonzero => {}
+            zero_test::ZeroStatus::Unknown | zero_test::ZeroStatus::ProbablyZero => {
+                return Err(inconclusive(pool, rjj, report))
+            }
         }
         r.set(j, j, rjj);
         let inv = simplify(pool.pow(rjj, pool.integer(-1_i32)), pool).value;
@@ -852,7 +856,7 @@ fn orthonormal_completion(built: &[Matrix], n: usize, pool: &ExprPool) -> Matrix
         let Ok(norm) = norm_column(&v, pool) else {
             continue;
         };
-        if zero_test::zero_status(pool, norm) != zero_test::ZeroStatus::NonZero {
+        if zero_test::zero_status(pool, norm) != zero_test::ZeroStatus::ProvedNonzero {
             continue;
         }
         let inv = simplify(pool.pow(norm, pool.integer(-1_i32)), pool).value;
@@ -1750,11 +1754,13 @@ fn matrix_annihilated_by_uni(
     for e in acc.entries() {
         let entry = simplify(*e, pool).value;
         match zero_test::zero_status(pool, entry) {
-            zero_test::ZeroStatus::Zero => {}
-            zero_test::ZeroStatus::NonZero => return Ok(false),
+            zero_test::ZeroStatus::ProvedZero => {}
+            zero_test::ZeroStatus::ProvedNonzero => return Ok(false),
             // "p(M) might be 0" must not be reported as "p does not annihilate
             // M": that would return a non-minimal polynomial as the minimal one.
-            zero_test::ZeroStatus::Unknown => return Err(inconclusive(pool, entry, report)),
+            zero_test::ZeroStatus::Unknown | zero_test::ZeroStatus::ProbablyZero => {
+                return Err(inconclusive(pool, entry, report))
+            }
         }
     }
     Ok(true)
@@ -1872,11 +1878,8 @@ pub(crate) fn matrix_exponential_with(
         return diagonal_matrix_exp(m, pool);
     }
 
-    // The diagonalizable route, unchanged: it was never the broken one, it
-    // keeps symbolic answers in the `P·e^{D}·P⁻¹` form callers already read,
-    // and it settles the `λ_i − λ_j` question by construction — a matrix with a
-    // full eigenbasis needs no gap decision at all. It is checked by the same
-    // gate as the Putzer route.
+    // The diagonalizable route keeps symbolic answers in the `P·e^{D}·P⁻¹`
+    // form callers read. It is checked by the same gate as the Putzer route.
     if let Ok((p, d)) = eigen::diagonalize_inner(m, pool, false, report) {
         let exp_d = diagonal_matrix_exp(&d, pool)?;
         // `P⁻¹` is this answer's business, not a separate inverse call's: its
@@ -2255,8 +2258,8 @@ fn symbolic_inverse_by(
         None => (simplify_expanded(m.det(pool)?, pool).value, None),
     };
     match zero_test::zero_status(pool, det) {
-        zero_test::ZeroStatus::Zero => return Err(singular(report)),
-        zero_test::ZeroStatus::NonZero => {
+        zero_test::ZeroStatus::ProvedZero => return Err(singular(report)),
+        zero_test::ZeroStatus::ProvedNonzero => {
             // Proven not the zero *function*. That licenses `adj/det`, and it
             // is all it licenses: on `{det = 0}` there is no inverse. Record
             // the hypothesis unless the determinant is a non-zero rational
@@ -2265,7 +2268,7 @@ fn symbolic_inverse_by(
                 report.assume_det_nonzero(det);
             }
         }
-        zero_test::ZeroStatus::Unknown => {
+        zero_test::ZeroStatus::Unknown | zero_test::ZeroStatus::ProbablyZero => {
             report.refuse_zero_test(zero_test::refusal(
                 pool,
                 det,
@@ -2748,7 +2751,7 @@ mod tests {
             let prod = m.mul(v, p).expect("M·v");
             (0..prod.rows).all(|r| {
                 zero_test::zero_status(p, simplify(prod.get(r, 0), p).value)
-                    == zero_test::ZeroStatus::Zero
+                    == zero_test::ZeroStatus::ProvedZero
             })
         })
     }
