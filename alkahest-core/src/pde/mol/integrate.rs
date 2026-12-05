@@ -629,6 +629,163 @@ enum Lin {
 /// integration switches to the direct solver, when the band fits.
 const KRYLOV_FAILS_BEFORE_FALLBACK: usize = 3;
 
+/// What a step-size change does to the factored iteration matrix `M - c J`
+/// (`c = h / α_order`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LuPolicy {
+    /// Keep it: Newton converges with a slightly stale `c`.  Used after an
+    /// error-test rejection, where the iteration itself was fine.
+    Keep,
+    /// Refactor before the next Newton iteration.
+    Drop,
+}
+
+/// The state a BDF step-size or order change updates together: the
+/// backward differences `d`, the order, the step `h`, the count of steps
+/// taken at the current `(h, order)` and the iteration matrix factored for
+/// them.  Every change of `h` goes through [`Bdf::rescale`] or
+/// [`Bdf::rescale_to`], which rescale `d` and restart the equal-step count.
+struct Bdf {
+    d: Vec<Vec<f64>>,
+    order: usize,
+    h: f64,
+    n_equal: usize,
+    lu: Option<Lin>,
+}
+
+impl Bdf {
+    /// `h ← factor · h`.
+    fn rescale(&mut self, factor: f64, lu: LuPolicy) {
+        self.h *= factor;
+        self.restart(factor, lu);
+    }
+
+    /// `h ← h_new`.
+    fn rescale_to(&mut self, h_new: f64, lu: LuPolicy) {
+        let factor = h_new / self.h;
+        self.h = h_new;
+        self.restart(factor, lu);
+    }
+
+    fn restart(&mut self, factor: f64, lu: LuPolicy) {
+        change_d(&mut self.d, self.order, factor);
+        self.n_equal = 0;
+        if lu == LuPolicy::Drop {
+            self.lu = None;
+        }
+    }
+}
+
+/// Whether the Jacobian was evaluated during the current step attempt
+/// (a failed Newton iteration with a `Stale` one re-evaluates it first).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JacState {
+    Fresh,
+    Stale,
+}
+
+/// How the Newton iteration of one step attempt ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NewtonOutcome {
+    Converged {
+        iters: usize,
+    },
+    /// The rate test failed, the iteration count ran out, or the right-hand
+    /// side was not finite.
+    Diverged,
+    /// GMRES missed its tolerance.
+    SolverFailed,
+    /// The iteration matrix could not be factored.
+    Singular,
+}
+
+/// The data of one Newton solve `M Δ = c f(t, y) − M (ψ + Σ Δ)`.
+struct NewtonStep<'a> {
+    t_new: f64,
+    c: f64,
+    ypred: &'a [f64],
+    psi: &'a [f64],
+    mass: &'a [f64],
+    scale: &'a [f64],
+    weight: &'a [f64],
+    newton_tol: f64,
+    lin_tol: f64,
+}
+
+/// Work vectors of [`newton`].
+struct NewtonBufs {
+    ynew: Vec<f64>,
+    dcorr: Vec<f64>,
+    fbuf: Vec<f64>,
+    rhs: Vec<f64>,
+}
+
+/// Simplified Newton iteration with the factored `lin`; leaves the iterate
+/// in `buf.ynew` and the accumulated correction in `buf.dcorr`.
+fn newton(
+    ctx: &mut Ctx<'_>,
+    lin: &Lin,
+    solver: &MolSolverOptions,
+    step: &NewtonStep<'_>,
+    buf: &mut NewtonBufs,
+    krylov_fails_in_row: &mut usize,
+) -> Result<NewtonOutcome, MolError> {
+    let n = step.ypred.len();
+    let c = step.c;
+    buf.ynew.copy_from_slice(step.ypred);
+    buf.dcorr.iter_mut().for_each(|v| *v = 0.0);
+    let mut dy_norm_old: Option<f64> = None;
+    for kk in 0..NEWTON_MAXITER {
+        ctx.f(step.t_new, &buf.ynew, &mut buf.fbuf)?;
+        ctx.stats.newton_iters += 1;
+        if !finite(&buf.fbuf) {
+            return Ok(NewtonOutcome::Diverged);
+        }
+        for i in 0..n {
+            buf.rhs[i] = c * buf.fbuf[i] - step.mass[i] * (step.psi[i] + buf.dcorr[i]);
+        }
+        ctx.lin.linear_solves += 1;
+        match lin {
+            Lin::Banded(b) => b.solve(&mut buf.rhs),
+            Lin::Krylov { a, ilu } => {
+                let out = gmres(
+                    a,
+                    ilu,
+                    step.weight,
+                    &mut buf.rhs,
+                    step.lin_tol,
+                    solver.gmres_restart,
+                    solver.gmres_max_iters,
+                );
+                ctx.lin.krylov_iters += out.iterations;
+                if !out.converged {
+                    ctx.lin.krylov_failures += 1;
+                    *krylov_fails_in_row += 1;
+                    return Ok(NewtonOutcome::SolverFailed);
+                }
+            }
+        }
+        let dy_norm = rms((0..n).map(|i| buf.rhs[i] / step.scale[i]), n);
+        let rate = dy_norm_old.map(|o| dy_norm / o);
+        if let Some(r) = rate {
+            if r >= 1.0
+                || r.powi((NEWTON_MAXITER - kk) as i32) / (1.0 - r) * dy_norm > step.newton_tol
+            {
+                return Ok(NewtonOutcome::Diverged);
+            }
+        }
+        for i in 0..n {
+            buf.ynew[i] += buf.rhs[i];
+            buf.dcorr[i] += buf.rhs[i];
+        }
+        if dy_norm == 0.0 || rate.is_some_and(|r| r / (1.0 - r) * dy_norm < step.newton_tol) {
+            return Ok(NewtonOutcome::Converged { iters: kk + 1 });
+        }
+        dy_norm_old = Some(dy_norm);
+    }
+    Ok(NewtonOutcome::Diverged)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bdf(
     ctx: &mut Ctx<'_>,
@@ -669,7 +826,7 @@ fn bdf(
         consistent_init(ctx, t, &mut y, &alg, newton_tol * 1e-3)?;
     }
     ctx.f(t, &y, &mut f)?;
-    let mut h_abs = match opts.h0 {
+    let h0 = match opts.h0 {
         Some(h) => h,
         None => select_initial_step(ctx, t, &y, &f, 1.0, rtol, atol, Some(&alg))?,
     }
@@ -678,10 +835,15 @@ fn bdf(
     let mut d: Vec<Vec<f64>> = vec![vec![0.0; n]; MAX_ORDER + 3];
     d[0].copy_from_slice(&y);
     for i in 0..n {
-        d[1][i] = if alg[i] { 0.0 } else { f[i] * h_abs };
+        d[1][i] = if alg[i] { 0.0 } else { f[i] * h0 };
     }
-    let mut order = 1usize;
-    let mut n_equal_steps = 0usize;
+    let mut st = Bdf {
+        d,
+        order: 1,
+        h: h0,
+        n_equal: 0,
+        lu: None,
+    };
 
     let mut jac = ctx.prog.jacobian(t, &y)?;
     ctx.stats.jac_evals += 1;
@@ -711,8 +873,7 @@ fn bdf(
     });
     sol.band = Some((n, kl, ku));
     let it = Iteration { perm, kl, ku };
-    let mut lu: Option<Lin> = None;
-    let mut current_jac = true;
+    let mut jac_state = JacState::Fresh;
     let mut krylov_fails_in_row = 0usize;
     let lin_tol = solver.krylov_tol_factor * newton_tol;
 
@@ -723,49 +884,41 @@ fn bdf(
         next += 1;
     }
     let t_bound = *t_eval.last().expect("non-empty");
-    let mut fbuf = vec![0.0; n];
-    let mut rhs = vec![0.0; n];
     let mut ypred = vec![0.0; n];
     let mut psi = vec![0.0; n];
-    let mut ynew = vec![0.0; n];
-    let mut dcorr = vec![0.0; n];
     let mut scale = vec![0.0; n];
     let mut weight = vec![0.0; n];
+    let mut buf = NewtonBufs {
+        ynew: vec![0.0; n],
+        dcorr: vec![0.0; n],
+        fbuf: vec![0.0; n],
+        rhs: vec![0.0; n],
+    };
 
     while next < t_eval.len() {
         let min_step = 10.0 * (next_up(t) - t).abs();
-        if h_abs > opts.max_step {
-            change_d(&mut d, order, opts.max_step / h_abs);
-            h_abs = opts.max_step;
-            n_equal_steps = 0;
-            lu = None;
-        } else if h_abs < min_step {
-            change_d(&mut d, order, min_step / h_abs);
-            h_abs = min_step;
-            n_equal_steps = 0;
-            lu = None;
+        if st.h > opts.max_step {
+            st.rescale_to(opts.max_step, LuPolicy::Drop);
+        } else if st.h < min_step {
+            st.rescale_to(min_step, LuPolicy::Drop);
         }
-        let mut accepted = false;
-        let mut n_iter = 0usize;
-        let mut error_norm = 0.0;
-        let mut t_new = t;
-        while !accepted {
-            if h_abs < min_step {
+        // One step: attempts until the Newton iteration converges and the
+        // error test passes.
+        let (t_new, n_iter, error_norm) = loop {
+            if st.h < min_step {
                 return Err(fail(t, "step size underflow (BDF)"));
             }
-            let mut h = h_abs;
-            t_new = t + h;
+            let mut t_new = t + st.h;
             if t_new > t_bound {
                 t_new = t_bound;
-                change_d(&mut d, order, (t_new - t).abs() / h_abs);
-                n_equal_steps = 0;
-                lu = None;
+                st.rescale_to((t_new - t).abs(), LuPolicy::Drop);
             }
-            h = t_new - t;
-            h_abs = h.abs();
+            let h = t_new - t;
+            st.h = h.abs();
+            let order = st.order;
             for i in 0..n {
                 let mut s = 0.0;
-                for dk in d.iter().take(order + 1) {
+                for dk in st.d.iter().take(order + 1) {
                     s += dk[i];
                 }
                 ypred[i] = s;
@@ -774,7 +927,7 @@ fn bdf(
             for i in 0..n {
                 let mut s = 0.0;
                 for k in 1..=order {
-                    s += d[k][i] * gamma[k];
+                    s += st.d[k][i] * gamma[k];
                 }
                 psi[i] = s / alpha[order];
             }
@@ -784,144 +937,93 @@ fn bdf(
                     weight[i] = 1.0 / scale[i];
                 }
             }
-            let mut converged = false;
-            loop {
-                if lu.is_none() {
+            let outcome = loop {
+                if st.lu.is_none() {
                     let a = iteration_matrix(&jac, &mass, c);
                     ctx.stats.factorizations += 1;
                     if use_krylov {
                         ctx.lin.preconditioner_setups += 1;
                         match Ilu0::factor(&a) {
-                            Some(ilu) => lu = Some(Lin::Krylov { a, ilu }),
+                            Some(ilu) => st.lu = Some(Lin::Krylov { a, ilu }),
                             None if band_fits => {
                                 // ILU breakdown (a zero pivot): go direct.
                                 use_krylov = false;
                                 ctx.lin.direct_fallbacks += 1;
-                                lu = BandedLu::factor(&a, &it.perm, it.kl, it.ku).map(Lin::Banded);
+                                st.lu =
+                                    BandedLu::factor(&a, &it.perm, it.kl, it.ku).map(Lin::Banded);
                             }
                             None => {}
                         }
                     } else {
-                        lu = BandedLu::factor(&a, &it.perm, it.kl, it.ku).map(Lin::Banded);
-                    }
-                    if lu.is_none() {
-                        // Singular: shrink the step.
-                        break;
+                        st.lu = BandedLu::factor(&a, &it.perm, it.kl, it.ku).map(Lin::Banded);
                     }
                 }
-                let lu_ref = lu.as_ref().expect("factored");
-                // Newton iteration.
-                ynew.copy_from_slice(&ypred);
-                dcorr.iter_mut().for_each(|v| *v = 0.0);
-                let mut dy_norm_old: Option<f64> = None;
-                converged = false;
-                n_iter = 0;
-                for kk in 0..NEWTON_MAXITER {
-                    n_iter = kk + 1;
-                    ctx.f(t_new, &ynew, &mut fbuf)?;
-                    ctx.stats.newton_iters += 1;
-                    if !finite(&fbuf) {
-                        break;
-                    }
-                    for i in 0..n {
-                        rhs[i] = c * fbuf[i] - mass[i] * (psi[i] + dcorr[i]);
-                    }
-                    ctx.lin.linear_solves += 1;
-                    match lu_ref {
-                        Lin::Banded(b) => b.solve(&mut rhs),
-                        Lin::Krylov { a, ilu } => {
-                            let out = gmres(
-                                a,
-                                ilu,
-                                &weight,
-                                &mut rhs,
-                                lin_tol,
-                                solver.gmres_restart,
-                                solver.gmres_max_iters,
-                            );
-                            ctx.lin.krylov_iters += out.iterations;
-                            if !out.converged {
-                                ctx.lin.krylov_failures += 1;
-                                krylov_fails_in_row += 1;
-                                break;
-                            }
-                        }
-                    }
-                    let dy_norm = rms((0..n).map(|i| rhs[i] / scale[i]), n);
-                    let rate = dy_norm_old.map(|o| dy_norm / o);
-                    if let Some(r) = rate {
-                        if r >= 1.0
-                            || r.powi((NEWTON_MAXITER - kk) as i32) / (1.0 - r) * dy_norm
-                                > newton_tol
-                        {
-                            break;
-                        }
-                    }
-                    for i in 0..n {
-                        ynew[i] += rhs[i];
-                        dcorr[i] += rhs[i];
-                    }
-                    if dy_norm == 0.0 || rate.is_some_and(|r| r / (1.0 - r) * dy_norm < newton_tol)
-                    {
-                        converged = true;
-                        break;
-                    }
-                    dy_norm_old = Some(dy_norm);
-                }
-                if converged || current_jac {
-                    break;
+                let Some(lin) = st.lu.as_ref() else {
+                    break NewtonOutcome::Singular;
+                };
+                let step = NewtonStep {
+                    t_new,
+                    c,
+                    ypred: &ypred,
+                    psi: &psi,
+                    mass: &mass,
+                    scale: &scale,
+                    weight: &weight,
+                    newton_tol,
+                    lin_tol,
+                };
+                let out = newton(ctx, lin, solver, &step, &mut buf, &mut krylov_fails_in_row)?;
+                if matches!(out, NewtonOutcome::Converged { .. }) || jac_state == JacState::Fresh {
+                    break out;
                 }
                 jac = ctx.prog.jacobian(t_new, &ypred)?;
                 ctx.stats.jac_evals += 1;
-                current_jac = true;
-                lu = None;
-            }
-            if !converged {
+                jac_state = JacState::Fresh;
+                st.lu = None;
+            };
+            let NewtonOutcome::Converged { iters } = outcome else {
                 ctx.stats.rejected += 1;
-                h_abs *= 0.5;
-                change_d(&mut d, order, 0.5);
-                n_equal_steps = 0;
-                lu = None;
+                st.rescale(0.5, LuPolicy::Drop);
                 if use_krylov && band_fits && krylov_fails_in_row >= KRYLOV_FAILS_BEFORE_FALLBACK {
                     use_krylov = false;
                     ctx.lin.direct_fallbacks += 1;
                 }
                 continue;
-            }
+            };
             let safety =
-                0.9 * (2 * NEWTON_MAXITER + 1) as f64 / (2 * NEWTON_MAXITER + n_iter) as f64;
+                0.9 * (2 * NEWTON_MAXITER + 1) as f64 / (2 * NEWTON_MAXITER + iters) as f64;
             for i in 0..n {
-                scale[i] = atol + rtol * ynew[i].abs();
+                scale[i] = atol + rtol * buf.ynew[i].abs();
             }
-            error_norm = rms(
+            let error_norm = rms(
                 (0..n)
                     .filter(|&i| !alg[i])
-                    .map(|i| error_const[order] * dcorr[i] / scale[i]),
+                    .map(|i| error_const[order] * buf.dcorr[i] / scale[i]),
                 n_diff,
             );
             if error_norm > 1.0 {
                 ctx.stats.rejected += 1;
                 let factor = MIN_FACTOR.max(safety * error_norm.powf(-1.0 / (order as f64 + 1.0)));
-                h_abs *= factor;
-                change_d(&mut d, order, factor);
-                n_equal_steps = 0;
-            } else {
-                accepted = true;
+                st.rescale(factor, LuPolicy::Keep);
+                continue;
             }
-        }
+            break (t_new, iters, error_norm);
+        };
         ctx.stats.steps += 1;
         if ctx.stats.steps > opts.max_steps {
             return Err(fail(t, format!("more than {} steps", opts.max_steps)));
         }
-        n_equal_steps += 1;
+        st.n_equal += 1;
         t = t_new;
-        std::mem::swap(&mut y, &mut ynew);
-        current_jac = false;
+        std::mem::swap(&mut y, &mut buf.ynew);
+        jac_state = JacState::Stale;
         krylov_fails_in_row = 0;
+        let order = st.order;
+        let d = &mut st.d;
         // Update the differences.
         for i in 0..n {
-            d[order + 2][i] = dcorr[i] - d[order + 1][i];
-            d[order + 1][i] = dcorr[i];
+            d[order + 2][i] = buf.dcorr[i] - d[order + 1][i];
+            d[order + 1][i] = buf.dcorr[i];
         }
         for k in (0..=order).rev() {
             let (lo, hi) = d.split_at_mut(k + 1);
@@ -940,8 +1042,8 @@ fn bdf(
                 let mut p = 1.0;
                 let mut out = d[0].clone();
                 for j in 0..order {
-                    let shift = t - h_abs * j as f64;
-                    let denom = h_abs * (1 + j) as f64;
+                    let shift = t - st.h * j as f64;
+                    let denom = st.h * (1 + j) as f64;
                     p *= (te - shift) / denom;
                     for (o, dv) in out.iter_mut().zip(&d[j + 1]) {
                         *o += p * dv;
@@ -951,7 +1053,7 @@ fn bdf(
             }
             next += 1;
         }
-        if n_equal_steps < order + 1 {
+        if st.n_equal < order + 1 {
             continue;
         }
         let scale_n = |v: &[f64]| {
@@ -995,12 +1097,8 @@ fn bdf(
             }
         }
         let safety = 0.9 * (2 * NEWTON_MAXITER + 1) as f64 / (2 * NEWTON_MAXITER + n_iter) as f64;
-        order = (order as isize + best as isize - 1).clamp(1, max_order as isize) as usize;
-        let factor = MAX_FACTOR.min(safety * best_f);
-        h_abs *= factor;
-        change_d(&mut d, order, factor);
-        n_equal_steps = 0;
-        lu = None;
+        st.order = (order as isize + best as isize - 1).clamp(1, max_order as isize) as usize;
+        st.rescale(MAX_FACTOR.min(safety * best_f), LuPolicy::Drop);
     }
     Ok(())
 }
