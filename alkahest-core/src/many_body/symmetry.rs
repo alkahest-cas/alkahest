@@ -212,9 +212,15 @@ fn int_literal(e: ExprId, pool: &ExprPool) -> Option<rug::Integer> {
     })
 }
 
-const ODD_FUNCTIONS: &[&str] = &[
-    "sin", "tan", "sinh", "tanh", "asin", "atan", "asinh", "atanh", "erf", "cbrt", "sign",
-];
+/// A unary `f` with `f(−u) = −f(u)` (the registry's parity).
+fn is_odd_function(name: &str) -> bool {
+    crate::primitive::builtin().parity(name) == crate::primitive::Parity::Odd
+}
+
+/// A unary `f` with `f(−u) = f(u)`.
+fn is_even_function(name: &str) -> bool {
+    crate::primitive::builtin().parity(name) == crate::primitive::Parity::Even
+}
 
 /// Validate particle coordinates: equal dimension, distinct symbols.
 pub(crate) fn validate_particles(
@@ -519,11 +525,11 @@ impl<'a> Relator<'a> {
                 (ExprData::Func { name: n1, args: a1 }, ExprData::Func { name: n2, args: a2 })
                     if n1 == n2 && a1.len() == a2.len() =>
                 {
-                    if n1 == "abs" && a1.len() == 1 {
+                    if a1.len() == 1 && is_even_function(&n1) {
                         if self.rel(a1[0], a2[0], deep).is_some() {
                             return Some((1, "structural"));
                         }
-                    } else if a1.len() == 1 && ODD_FUNCTIONS.contains(&n1.as_str()) {
+                    } else if a1.len() == 1 && is_odd_function(&n1) {
                         if let Some((s, _)) = self.rel(a1[0], a2[0], deep) {
                             return Some((s, "structural"));
                         }
@@ -843,11 +849,11 @@ impl<'a> SymbolicSigner<'a> {
                 if name == "Indexed" {
                     return None;
                 }
-                if name == "abs" && args.len() == 1 {
+                if args.len() == 1 && is_even_function(&name) {
                     self.sign(args[0])?;
                     return Some(1);
                 }
-                if args.len() == 1 && ODD_FUNCTIONS.contains(&name.as_str()) {
+                if args.len() == 1 && is_odd_function(&name) {
                     return self.sign(args[0]);
                 }
                 for a in args {
