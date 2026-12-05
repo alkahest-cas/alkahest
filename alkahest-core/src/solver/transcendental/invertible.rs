@@ -50,9 +50,15 @@ pub fn with_complex_domain<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Are complex solutions wanted for `var`?
-pub(super) fn complex_mode(var: ExprId, pool: &ExprPool) -> bool {
+/// Did the caller ask for complex solutions with [`with_complex_domain`]?
+/// Read once, by a public solver entry point ([`SolveReport::for_call`]).
+pub(crate) fn complex_domain_requested() -> bool {
     COMPLEX_DOMAIN.with(|c| c.get())
+}
+
+/// Are complex solutions wanted for `var`?
+pub(super) fn complex_mode(var: ExprId, pool: &ExprPool, report: &SolveReport) -> bool {
+    report.complex_domain()
         || pool.with(var, |d| {
             matches!(
                 d,
@@ -319,6 +325,7 @@ fn invert(
     names: &mut IndexNames,
     indices: &mut Vec<ExprId>,
     pool: &ExprPool,
+    report: &mut SolveReport,
 ) -> Result<Inverted, String> {
     let pi = crate::eval::symbols::pi_symbol(pool);
     let neg = |e: ExprId| pool.mul(vec![pool.integer(-1_i32), e]);
@@ -342,7 +349,7 @@ fn invert(
                     return Ok(Inverted::Drop);
                 }
                 if !closed {
-                    crate::solver::assume_nonzero(u);
+                    report.assume_nonzero(u);
                 }
                 let shift = two_pi_i_k(names, indices);
                 let log_u = pool.add(vec![pool.func("log", vec![u]), shift]);
@@ -373,10 +380,10 @@ fn invert(
                     }
                 }
             } else {
-                crate::solver::record_side_condition(SideCondition::Positive(u));
+                report.record(SideCondition::Positive(u));
             }
             if let Inv::Power(b) = kind {
-                if require_positive(b, pool) == Some(false) {
+                if require_positive(b, pool, report) == Some(false) {
                     return Err(format!(
                         "the base {} is not positive, so its real powers are not defined",
                         pool.display(b)
@@ -459,6 +466,7 @@ pub(crate) fn solve_with_invertible_kernels(
     equations: &[ExprId],
     vars: &[ExprId],
     pool: &ExprPool,
+    report: &mut SolveReport,
 ) -> Option<Result<SolutionSet, SolverError>> {
     // One equation is the scalar transcendental solver's business (the
     // polynomial path keeps refusing it with its own code).
@@ -514,7 +522,14 @@ pub(crate) fn solve_with_invertible_kernels(
              function values, but {why}"
         ))))
     };
-    let inner = crate::solver::solve_polynomial_system(new_eqs, new_vars.clone(), pool);
+    let mut inner_report = report.nested();
+    let inner = crate::solver::solve_polynomial_system_with(
+        new_eqs,
+        new_vars.clone(),
+        pool,
+        &mut inner_report,
+    );
+    report.absorb_status(&inner_report);
     let set = match inner {
         Err(e) => return Some(Err(e)),
         Ok(SolutionSet::NoSolution) => return Some(Ok(SolutionSet::NoSolution)),
@@ -523,7 +538,7 @@ pub(crate) fn solve_with_invertible_kernels(
         }
         Ok(SolutionSet::Finite(s)) => s,
     };
-    let kept_conditions = crate::solver::take_solve_side_conditions();
+    let kept_conditions = inner_report.take_conditions();
 
     let mut names = IndexNames::new(equations, pool);
     let mut indices: Vec<ExprId> = Vec::new();
@@ -537,8 +552,16 @@ pub(crate) fn solve_with_invertible_kernels(
                 choices.push(vec![sol[i]]);
                 continue;
             };
-            let complex = complex_mode(v, pool);
-            match invert(p.kind, sol[i], complex, &mut names, &mut indices, pool) {
+            let complex = complex_mode(v, pool, report);
+            match invert(
+                p.kind,
+                sol[i],
+                complex,
+                &mut names,
+                &mut indices,
+                pool,
+                report,
+            ) {
                 Err(why) => return refuse(why),
                 Ok(Inverted::Drop) => {
                     dropped = true;
@@ -546,7 +569,7 @@ pub(crate) fn solve_with_invertible_kernels(
                 }
                 Ok(Inverted::Values(args)) => choices.push(
                     args.into_iter()
-                        .map(|arg| simp(solve_affine(&p.a, &p.b, arg, pool), pool))
+                        .map(|arg| simp(solve_affine(&p.a, &p.b, arg, pool, report), pool))
                         .collect(),
                 ),
             }
@@ -580,13 +603,10 @@ pub(crate) fn solve_with_invertible_kernels(
         }
     }
     for c in kept_conditions {
-        match c {
-            SideCondition::NonZero(e) => crate::solver::assume_nonzero(e),
-            other => crate::solver::record_side_condition(other),
-        }
+        report.record(c);
     }
     for k in indices {
-        crate::solver::record_side_condition(SideCondition::InDomain(k, Domain::Integer));
+        report.record(SideCondition::InDomain(k, Domain::Integer));
     }
     Some(Ok(SolutionSet::Finite(out)))
 }

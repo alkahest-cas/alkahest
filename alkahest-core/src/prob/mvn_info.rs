@@ -51,9 +51,10 @@ fn det(m: &Matrix, pool: &ExprPool) -> Result<ExprId, ProbError> {
 }
 
 fn inverse(m: &Matrix, pool: &ExprPool) -> Result<Matrix, ProbError> {
-    m.inverse(pool).map_err(|e| {
-        ProbError::Unsupported(format!("a covariance block could not be inverted: {e}"))
+    crate::matrix::report::unpublished(|r| {
+        crate::matrix::linear_algebra::matrix_inverse_with(m, pool, r)
     })
+    .map_err(|e| ProbError::Unsupported(format!("a covariance block could not be inverted: {e}")))
 }
 
 fn mul(a: &Matrix, b: &Matrix, pool: &ExprPool) -> Result<Matrix, ProbError> {

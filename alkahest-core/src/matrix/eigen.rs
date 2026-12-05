@@ -10,6 +10,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::kernel::{Domain, ExprData, ExprId, ExprPool};
+use crate::matrix::report::{published, MatrixReport};
 use crate::matrix::{spectrum, zero_test, Matrix};
 use crate::poly::error::ConversionError;
 use crate::poly::unipoly::UniPoly;
@@ -219,10 +220,17 @@ pub fn characteristic_polynomial_lambda_minus_m(
 /// `limit`'s value gate use — because refusing it would discard every
 /// symbolic-entry spectrum on the strength of an evaluator's function table.
 pub fn eigenvalues(m: &Matrix, pool: &ExprPool) -> Result<Vec<(ExprId, usize)>, EigenError> {
+    published(|r| eigenvalues_with(m, pool, r))
+}
+
+pub(crate) fn eigenvalues_with(
+    m: &Matrix,
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> Result<Vec<(ExprId, usize)>, EigenError> {
     // No `UnsupportedIrreducibleDegree` this call returns may inherit the
-    // `E-EIGEN-008` of an earlier one on the same thread — cf.
-    // [`zero_test::forget_refusal`].
-    spectrum::forget_refusal();
+    // `E-EIGEN-008` of an earlier one on the same thread.
+    report.forget_spectrum();
     let pairs = eigenvalues_unchecked(m, pool)?;
     // Flatten to a list with multiplicity: the identity being tested is between
     // two degree-`n` polynomials, so every root has to appear as often as it is
@@ -237,7 +245,7 @@ pub fn eigenvalues(m: &Matrix, pool: &ExprPool) -> Result<Vec<(ExprId, usize)>, 
         Ok(_) => Ok(pairs),
         Err(refusal) => {
             let degree = flat.len();
-            spectrum::record_refusal(refusal);
+            report.refuse_spectrum(refusal);
             Err(EigenError::UnsupportedIrreducibleDegree { degree })
         }
     }
@@ -641,7 +649,7 @@ pub fn eigenvectors(
     m: &Matrix,
     pool: &ExprPool,
 ) -> Result<Vec<(ExprId, usize, Vec<Matrix>)>, EigenError> {
-    eigenvectors_inner(m, pool, true)
+    published(|r| eigenvectors_inner(m, pool, true, r))
 }
 
 /// [`eigenvectors`]; with `root_of = false` a `RootOf` eigenvalue is refused
@@ -650,8 +658,9 @@ fn eigenvectors_inner(
     m: &Matrix,
     pool: &ExprPool,
     root_of: bool,
+    report: &mut MatrixReport,
 ) -> Result<Vec<(ExprId, usize, Vec<Matrix>)>, EigenError> {
-    let vals = eigenvalues(m, pool)?;
+    let vals = eigenvalues_with(m, pool, report)?;
     let mut out = Vec::with_capacity(vals.len());
     for (lambda, mult) in vals {
         // An eigenvalue given as a `RootOf` is exact, but the elimination
@@ -682,10 +691,10 @@ fn eigenvectors_inner(
                 .flatten()
             {
                 Some(v) => {
-                    zero_test::forget_refusal();
+                    report.forget_zero_test();
                     v
                 }
-                None => return Err(kernel_failure_to_eigen(f, pool)),
+                None => return Err(kernel_failure_to_eigen(f, pool, report)),
             },
         };
         out.push((lambda, mult, vecs));
@@ -702,10 +711,14 @@ fn eigenvectors_inner(
 /// [`EigenError::KernelComputationFailed`] carries the refusal and the specific
 /// cause travels out of band for
 /// [`take_zero_test_refusal`](crate::matrix::take_zero_test_refusal).
-fn kernel_failure_to_eigen(f: KernelFailure, pool: &ExprPool) -> EigenError {
+fn kernel_failure_to_eigen(
+    f: KernelFailure,
+    pool: &ExprPool,
+    report: &mut MatrixReport,
+) -> EigenError {
     match f {
         KernelFailure::Undecidable(e) => {
-            zero_test::record_refusal(pool, e, zero_test::RefusalSite::Pivot);
+            report.refuse_zero_test(zero_test::refusal(pool, e, zero_test::RefusalSite::Pivot));
             EigenError::KernelComputationFailed
         }
     }
@@ -713,7 +726,7 @@ fn kernel_failure_to_eigen(f: KernelFailure, pool: &ExprPool) -> EigenError {
 
 /// Returns `(P, D)` with `M·P == P·D` (same convention as SymPy: columns of `P` are eigenvectors).
 pub fn diagonalize(m: &Matrix, pool: &ExprPool) -> Result<(Matrix, Matrix), EigenError> {
-    diagonalize_inner(m, pool, true)
+    published(|r| diagonalize_inner(m, pool, true, r))
 }
 
 /// [`diagonalize`]; `root_of` as in [`eigenvectors_inner`]. `matrix_exp`
@@ -723,8 +736,9 @@ pub(crate) fn diagonalize_inner(
     m: &Matrix,
     pool: &ExprPool,
     root_of: bool,
+    report: &mut MatrixReport,
 ) -> Result<(Matrix, Matrix), EigenError> {
-    let evecs = eigenvectors_inner(m, pool, root_of)?;
+    let evecs = eigenvectors_inner(m, pool, root_of, report)?;
     for (_lambda, alg_m, vecs) in &evecs {
         if vecs.len() != *alg_m {
             return Err(EigenError::NonDiagonalizable);
@@ -744,10 +758,9 @@ pub(crate) fn diagonalize_inner(
     }
     // `KernelComputationFailed` for its *original* meaning — the eigenvector
     // columns do not assemble into a matrix. Clear any zero-test refusal left
-    // on this thread so this error cannot inherit its `E-LINALG-010`; see
-    // [`zero_test::forget_refusal`].
+    // so this error cannot inherit its `E-LINALG-010`.
     let p_mat = concatenate_columns(&cols, pool).map_err(|_| {
-        zero_test::forget_refusal();
+        report.forget_zero_test();
         EigenError::KernelComputationFailed
     })?;
     // Verify full rank geometrically via det / invertibility later

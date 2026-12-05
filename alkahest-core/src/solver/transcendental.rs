@@ -36,6 +36,7 @@
 //! roots of `exp(·)` that are non-positive are discarded (no real `ln`);
 //! `sin`/`cos` with `|c| > 1` yield an empty solution set.
 
+use super::SolveReport;
 use crate::kernel::{ExprData, ExprId, ExprPool};
 use crate::simplify::assumptions::Sign;
 use rug::Rational;
@@ -44,8 +45,8 @@ use std::collections::{BTreeMap, HashMap};
 mod invertible;
 mod trigpoly;
 
-pub(crate) use invertible::solve_with_invertible_kernels;
 pub use invertible::with_complex_domain;
+pub(crate) use invertible::{complex_domain_requested, solve_with_invertible_kernels};
 
 /// Maximum recursion depth while walking an expression tree (cycle / runaway
 /// guard — the pool is a DAG but defence-in-depth is cheap).
@@ -119,30 +120,36 @@ pub fn solve_transcendental(
     var: ExprId,
     pool: &ExprPool,
 ) -> TranscendentalOutcome {
-    let _ = super::take_solve_side_conditions();
-    let _ = take_transcendental_refusal();
-    let out = solve_transcendental_inner(equation, var, pool);
+    let mut report = SolveReport::for_call();
+    let out = solve_transcendental_with(equation, var, pool, &mut report);
+    report.publish(super::report::Owns::TRANSCENDENTAL);
+    out
+}
+
+/// [`solve_transcendental`], reporting into `report` (hypotheses of a returned
+/// answer, and the reason for declining a recognised equation) instead of the
+/// thread-local accessors.
+pub(crate) fn solve_transcendental_with(
+    equation: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+    report: &mut SolveReport,
+) -> TranscendentalOutcome {
+    let out = solve_transcendental_inner(equation, var, pool, report);
     if let TranscendentalOutcome::Solved(values) = &out {
         for &v in values {
             if super::opaque::spot_check(&[equation], &[var], &[v], &[], pool)
                 == super::opaque::SpotCheck::Failed
             {
-                let _ = super::take_solve_side_conditions();
+                report.clear_conditions();
                 return TranscendentalOutcome::Unsupported;
             }
         }
     } else {
         // Nothing returned, so nothing was assumed.
-        let _ = super::take_solve_side_conditions();
+        report.clear_conditions();
     }
     out
-}
-
-thread_local! {
-    /// Why the most recent [`solve_transcendental`] on this thread declined an
-    /// equation it *recognised* — as opposed to one outside its slice.
-    static LAST_REFUSAL: std::cell::RefCell<Option<String>> =
-        const { std::cell::RefCell::new(None) };
 }
 
 /// The reason the most recent [`solve_transcendental`] call on this thread
@@ -154,12 +161,12 @@ thread_local! {
 ///
 /// Out of band because [`TranscendentalOutcome`] is a public exhaustive enum.
 pub fn take_transcendental_refusal() -> Option<String> {
-    LAST_REFUSAL.with(|c| c.borrow_mut().take())
+    super::report::take_published_transcendental_refusal()
 }
 
 /// Decline a recognised equation, saying why.
-fn refuse(reason: String) -> Option<TranscendentalOutcome> {
-    LAST_REFUSAL.with(|c| *c.borrow_mut() = Some(reason));
+fn refuse(reason: String, report: &mut SolveReport) -> Option<TranscendentalOutcome> {
+    report.set_transcendental_refusal(reason);
     Some(TranscendentalOutcome::Unsupported)
 }
 
@@ -167,44 +174,51 @@ fn solve_transcendental_inner(
     equation: ExprId,
     var: ExprId,
     pool: &ExprPool,
+    report: &mut SolveReport,
 ) -> TranscendentalOutcome {
-    let complex = invertible::complex_mode(var, pool);
-    if let Some(out) = try_trig_solve(equation, var, pool) {
+    let complex = invertible::complex_mode(var, pool, report);
+    if let Some(out) = try_trig_solve(equation, var, pool, report) {
         return out;
     }
     // Over ℂ a Lambert-W equation has a root on every branch Wₖ; only W₀ (and
     // the real W₋₁) exist here, so the complex solution set cannot be listed.
-    let lambert = try_lambert_solve(equation, var, pool)
-        .or_else(|| try_lambert_log(equation, var, pool))
-        .or_else(|| try_self_power(equation, var, pool));
+    let lambert = try_lambert_solve(equation, var, pool, report)
+        .or_else(|| try_lambert_log(equation, var, pool, report))
+        .or_else(|| try_self_power(equation, var, pool, report));
     if let Some(out) = lambert {
         if complex {
-            let _ = super::take_solve_side_conditions();
+            report.clear_conditions();
             return refuse(
                 "its complex solutions lie on infinitely many branches of Lambert W, which \
                  cannot be listed; solve over the reals instead"
                     .into(),
+                report,
             )
             .unwrap_or(TranscendentalOutcome::Unsupported);
         }
         return out;
     }
-    match solve_exp_log(equation, var, pool) {
+    match solve_exp_log(equation, var, pool, report) {
         TranscendentalOutcome::Unsupported => {}
         solved => return solved,
     }
-    let _ = super::take_solve_side_conditions();
-    if let Some(out) = try_log_reducible(equation, var, pool) {
+    report.clear_conditions();
+    if let Some(out) = try_log_reducible(equation, var, pool, report) {
         return out;
     }
-    if let Some(out) = trigpoly::try_trig_polynomial(equation, var, complex, pool) {
+    if let Some(out) = trigpoly::try_trig_polynomial(equation, var, complex, pool, report) {
         return out;
     }
     TranscendentalOutcome::Unsupported
 }
 
 /// Existing exp/log kernel-substitution path.
-fn solve_exp_log(equation: ExprId, var: ExprId, pool: &ExprPool) -> TranscendentalOutcome {
+fn solve_exp_log(
+    equation: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+    report: &mut SolveReport,
+) -> TranscendentalOutcome {
     // Collect distinct transcendental kernels whose argument mentions `var`.
     let mut kernels: Vec<Kernel> = Vec::new();
     if !collect_kernels(equation, var, pool, 0, &mut kernels) {
@@ -252,7 +266,7 @@ fn solve_exp_log(equation: ExprId, var: ExprId, pool: &ExprPool) -> Transcendent
         Some(r) => r,
         None => return TranscendentalOutcome::Unsupported,
     };
-    let complex = invertible::complex_mode(var, pool);
+    let complex = invertible::complex_mode(var, pool, report);
     if complex && coeffs.len() == 3 && u_roots.is_empty() && coeffs[2] != 0 {
         // A negative discriminant: no real kernel value, but complex ones that
         // the rational root finder does not produce.
@@ -261,7 +275,7 @@ fn solve_exp_log(equation: ExprId, var: ExprId, pool: &ExprPool) -> Transcendent
     // Over ℂ, `exp(arg) = r` holds on the whole family `log r + 2πik`.
     let shift = (complex && kernel.kind == KernelKind::Exp).then(|| {
         let k = family_index(equation, pool);
-        super::record_side_condition(crate::deriv::log::SideCondition::InDomain(
+        report.record(crate::deriv::log::SideCondition::InDomain(
             k,
             crate::kernel::Domain::Integer,
         ));
@@ -304,7 +318,7 @@ fn solve_exp_log(equation: ExprId, var: ExprId, pool: &ExprPool) -> Transcendent
             }
         };
         // Solve a*var + b = rhs  ⟹  var = (rhs - b)/a.
-        let var_val = solve_affine(&a, &b, rhs, pool);
+        let var_val = solve_affine(&a, &b, rhs, pool, report);
         out.push(var_val);
         if out.len() >= MAX_SOLUTIONS {
             break;
@@ -326,7 +340,12 @@ fn solve_exp_log(equation: ExprId, var: ExprId, pool: &ExprPool) -> Transcendent
 /// At `c = ±1` the two sine (cosine) families coincide and one is returned.
 /// The formulas are complete over ℂ as well; a numeric `|c| > 1` for `sin` /
 /// `cos` returns no solution, the slice's real convention.
-fn try_trig_solve(equation: ExprId, var: ExprId, pool: &ExprPool) -> Option<TranscendentalOutcome> {
+fn try_trig_solve(
+    equation: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+    report: &mut SolveReport,
+) -> Option<TranscendentalOutcome> {
     let mut trigs: Vec<(TrigKind, ExprId, ExprId)> = Vec::new();
     if !collect_trig_kernels(equation, var, pool, 0, &mut trigs) {
         return None; // mixed / unsupported transcendentals — other paths may apply
@@ -355,12 +374,12 @@ fn try_trig_solve(equation: ExprId, var: ExprId, pool: &ExprPool) -> Option<Tran
     // u = -B/A — prefer a rational when both coeffs are numeric.
     let c = quotient_neg(coeff_0, coeff_u, pool);
 
-    if !invertible::complex_mode(var, pool) {
+    if !invertible::complex_mode(var, pool, report) {
         if let Some(false) = trig_rhs_real_ok(kind, c, pool) {
             return Some(TranscendentalOutcome::Solved(vec![]));
         }
     }
-    note_nonzero(coeff_u, pool);
+    note_nonzero(coeff_u, pool, report);
 
     let k = family_index(equation, pool);
     let pi = crate::eval::symbols::pi_symbol(pool);
@@ -388,13 +407,13 @@ fn try_trig_solve(equation: ExprId, var: ExprId, pool: &ExprPool) -> Option<Tran
         }
         TrigKind::Tan => vec![pool.add(vec![pool.func("atan", vec![c]), pi_k])],
     };
-    super::record_side_condition(crate::deriv::log::SideCondition::InDomain(
+    report.record(crate::deriv::log::SideCondition::InDomain(
         k,
         crate::kernel::Domain::Integer,
     ));
     let out = branches
         .into_iter()
-        .map(|rhs| solve_affine(&a, &b, rhs, pool))
+        .map(|rhs| solve_affine(&a, &b, rhs, pool, report))
         .collect();
     Some(TranscendentalOutcome::Solved(out))
 }
@@ -493,35 +512,35 @@ fn closed_value(e: ExprId, pool: &ExprPool) -> Option<f64> {
 /// A product is non-zero when every factor is, and `b⁻ⁿ` is non-zero wherever
 /// it is defined — which is `b ≠ 0` — so the hypothesis is stated on the
 /// factors and bases rather than as `a⁻¹ ≠ 0`.
-fn note_nonzero(e: ExprId, pool: &ExprPool) {
+fn note_nonzero(e: ExprId, pool: &ExprPool, report: &mut SolveReport) {
     let e = simp(e, pool);
     match pool.get(e) {
         ExprData::Mul(args) => {
             for a in args {
-                note_nonzero(a, pool);
+                note_nonzero(a, pool, report);
             }
             return;
         }
         ExprData::Pow { base, exp } if pool.with(exp, |d| matches!(d, ExprData::Integer(_))) => {
-            note_nonzero(base, pool);
+            note_nonzero(base, pool, report);
             return;
         }
         _ => {}
     }
     match sign_of(e, pool) {
         Some(Sign::Positive) | Some(Sign::Negative) => {}
-        _ => super::assume_nonzero(e),
+        _ => report.assume_nonzero(e),
     }
 }
 
 /// Is `e > 0`?  `Some(true)` proved, `Some(false)` refuted, `None` undecided —
 /// in which case the hypothesis `e > 0` has been recorded.
-fn require_positive(e: ExprId, pool: &ExprPool) -> Option<bool> {
+fn require_positive(e: ExprId, pool: &ExprPool, report: &mut SolveReport) -> Option<bool> {
     match sign_of(e, pool) {
         Some(Sign::Positive) => Some(true),
         Some(_) => Some(false),
         None => {
-            super::record_side_condition(crate::deriv::log::SideCondition::Positive(simp(e, pool)));
+            report.record(crate::deriv::log::SideCondition::Positive(simp(e, pool)));
             None
         }
     }
@@ -566,7 +585,7 @@ fn sign_vs_neg_inv_e(c: ExprId, pool: &ExprPool) -> Option<Sign> {
 }
 
 /// Classify the real equation `w·e^w = c` — see [`LambertReal`].
-fn lambert_branches(c: ExprId, pool: &ExprPool) -> LambertReal {
+fn lambert_branches(c: ExprId, pool: &ExprPool, report: &mut SolveReport) -> LambertReal {
     if let Some(r) = as_rational(c, pool) {
         if r >= 0 {
             return LambertReal::Principal;
@@ -582,7 +601,7 @@ fn lambert_branches(c: ExprId, pool: &ExprPool) -> LambertReal {
         Some(Sign::Positive) | Some(Sign::Zero) => LambertReal::Principal,
         Some(Sign::Negative) => negative_branches(c, pool),
         None => {
-            super::record_side_condition(crate::deriv::log::SideCondition::Positive(simp(c, pool)));
+            report.record(crate::deriv::log::SideCondition::Positive(simp(c, pool)));
             LambertReal::Principal
         }
     }
@@ -605,9 +624,9 @@ fn negative_branches(c: ExprId, pool: &ExprPool) -> LambertReal {
 
 /// Record `c + e⁻¹ > 0`, the condition for `W₋₁(c)` (and a second real root)
 /// to exist when `c < 0` is known.
-fn record_above_branch_point(c: ExprId, pool: &ExprPool) {
+fn record_above_branch_point(c: ExprId, pool: &ExprPool, report: &mut SolveReport) {
     let shifted = pool.add(vec![c, pool.func("exp", vec![pool.integer(-1_i32)])]);
-    super::record_side_condition(crate::deriv::log::SideCondition::Positive(simp(
+    report.record(crate::deriv::log::SideCondition::Positive(simp(
         shifted, pool,
     )));
 }
@@ -619,6 +638,7 @@ fn try_lambert_solve(
     equation: ExprId,
     var: ExprId,
     pool: &ExprPool,
+    report: &mut SolveReport,
 ) -> Option<TranscendentalOutcome> {
     let mut kernels: Vec<Kernel> = Vec::new();
     if !collect_exp_only(equation, var, pool, 0, &mut kernels) {
@@ -657,28 +677,31 @@ fn try_lambert_solve(
     // α · arg · exp(arg) + B = 0  ⟹  arg · exp(arg) = -B/α  ⟹  arg = W(-B/α)
     let c = quotient_neg(coeff_0, alpha, pool);
     // −1/e < c < 0 has a second real root on the lower branch W₋₁.
-    let branches: &[&str] = match lambert_branches(c, pool) {
+    let branches: &[&str] = match lambert_branches(c, pool, report) {
         LambertReal::Principal => &["lambert_w"],
         LambertReal::NoRoot => return Some(TranscendentalOutcome::Solved(vec![])),
         LambertReal::Both { conditional } => {
             if conditional {
-                record_above_branch_point(c, pool);
+                record_above_branch_point(c, pool, report);
             }
             &["lambert_w", "lambert_wm1"]
         }
         LambertReal::Undecided => {
-            return refuse(format!(
-                "u·exp(u) = c with c = {} too close to -1/e to decide whether it has one real \
+            return refuse(
+                format!(
+                    "u·exp(u) = c with c = {} too close to -1/e to decide whether it has one real \
                  solution or two",
-                pool.display(c)
-            ))
+                    pool.display(c)
+                ),
+                report,
+            )
         }
     };
-    note_nonzero(alpha, pool);
+    note_nonzero(alpha, pool, report);
 
     let values = branches
         .iter()
-        .map(|&w| solve_affine(&a, &b, pool.func(w, vec![c]), pool))
+        .map(|&w| solve_affine(&a, &b, pool.func(w, vec![c]), pool, report))
         .collect();
     Some(TranscendentalOutcome::Solved(values))
 }
@@ -719,6 +742,7 @@ fn try_lambert_log(
     equation: ExprId,
     var: ExprId,
     pool: &ExprPool,
+    report: &mut SolveReport,
 ) -> Option<TranscendentalOutcome> {
     let mut kernels: Vec<Kernel> = Vec::new();
     if !collect_kernels(equation, var, pool, 0, &mut kernels) {
@@ -759,33 +783,36 @@ fn try_lambert_log(
     ]);
     // A'/B > 0: z > 0, one real root on W₀.  A'/B < 0: z < 0, and the real
     // roots are W₀(z) and W₋₁(z) when z > −1/e, none below it.
-    let branches: &[&str] = if require_positive(ratio, pool) == Some(false) {
+    let branches: &[&str] = if require_positive(ratio, pool, report) == Some(false) {
         match negative_branches(simp(z, pool), pool) {
             LambertReal::Principal => &["lambert_w"],
             LambertReal::NoRoot => return Some(TranscendentalOutcome::Solved(vec![])),
             LambertReal::Both { conditional } => {
                 if conditional {
-                    record_above_branch_point(z, pool);
+                    record_above_branch_point(z, pool, report);
                 }
                 &["lambert_w", "lambert_wm1"]
             }
             LambertReal::Undecided => {
-                return refuse(format!(
-                    "A·y + B·log(y) + C = 0 with A/B = {} < 0: the Lambert argument is too \
+                return refuse(
+                    format!(
+                        "A·y + B·log(y) + C = 0 with A/B = {} < 0: the Lambert argument is too \
                      close to -1/e to decide whether there are one or two real solutions",
-                    pool.display(ratio)
-                ))
+                        pool.display(ratio)
+                    ),
+                    report,
+                )
             }
         }
     } else {
         &["lambert_w"]
     };
-    note_nonzero(k, pool);
+    note_nonzero(k, pool, report);
     let values = branches
         .iter()
         .map(|&w| {
             let y = pool.mul(vec![coeff_l, inv(a1), pool.func(w, vec![z])]);
-            simp(solve_affine(&k, &m, y, pool), pool)
+            simp(solve_affine(&k, &m, y, pool, report), pool)
         })
         .collect();
     Some(TranscendentalOutcome::Solved(values))
@@ -798,7 +825,12 @@ fn try_lambert_log(
 /// `W₋₁`, both returned); one at `c = e^{−1/e}`; none below it.  A symbolic `c`
 /// records `c − 1 > 0`, or — when `c < 1` is known — `log c + e⁻¹ > 0` and
 /// returns both.
-fn try_self_power(equation: ExprId, var: ExprId, pool: &ExprPool) -> Option<TranscendentalOutcome> {
+fn try_self_power(
+    equation: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+    report: &mut SolveReport,
+) -> Option<TranscendentalOutcome> {
     let node = pool.pow(var, var);
     if !contains_var(equation, node, pool, 0) {
         return None;
@@ -825,19 +857,22 @@ fn try_self_power(equation: ExprId, var: ExprId, pool: &ExprPool) -> Option<Tran
             Some((_, LambertReal::NoRoot)) => return Some(TranscendentalOutcome::Solved(vec![])),
             Some((_, LambertReal::Both { .. })) => &["lambert_w", "lambert_wm1"],
             Some((_, LambertReal::Undecided)) | None => {
-                return refuse(format!(
-                    "x^x = {}: c is too close to 1 or to e^(-1/e) to decide how many real \
+                return refuse(
+                    format!(
+                        "x^x = {}: c is too close to 1 or to e^(-1/e) to decide how many real \
                      solutions there are",
-                    pool.display(c)
-                ))
+                        pool.display(c)
+                    ),
+                    report,
+                )
             }
         },
         (_, Some(_)) => return Some(TranscendentalOutcome::Solved(vec![])),
         _ => {
             let gap = pool.add(vec![c, pool.integer(-1_i32)]);
-            if require_positive(gap, pool) == Some(false) {
+            if require_positive(gap, pool, report) == Some(false) {
                 // c < 1 known, log c + e⁻¹ > 0 recorded: both branches.
-                record_above_branch_point(log_c, pool);
+                record_above_branch_point(log_c, pool, report);
                 &["lambert_w", "lambert_wm1"]
             } else {
                 &["lambert_w"]
@@ -861,7 +896,12 @@ struct ExpTerm {
 /// Read `term` as a var-free coefficient times exponentials and var-free bases
 /// raised to affine powers: `c · e^{f} · bᵍ`, with `bᵍ = e^{g·log b}`.  A base
 /// that is not proved positive records `b > 0` (a real `bᵍ` needs it).
-fn as_exp_term(term: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExpTerm> {
+fn as_exp_term(
+    term: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+    report: &mut SolveReport,
+) -> Option<ExpTerm> {
     let factors: Vec<ExprId> = match pool.get(term) {
         ExprData::Mul(args) => args,
         _ => vec![term],
@@ -903,7 +943,7 @@ fn as_exp_term(term: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExpTerm> {
                 out.lb.push(b);
             }
             Some(base) => {
-                if require_positive(base, pool) == Some(false) {
+                if require_positive(base, pool, report) == Some(false) {
                     return None;
                 }
                 let lg = pool.func("log", vec![base]);
@@ -930,13 +970,14 @@ fn try_log_reducible(
     equation: ExprId,
     var: ExprId,
     pool: &ExprPool,
+    report: &mut SolveReport,
 ) -> Option<TranscendentalOutcome> {
     let terms: Vec<ExprId> = match pool.get(equation) {
         ExprData::Add(args) if args.len() == 2 => args,
         _ => return None,
     };
-    let mut t1 = as_exp_term(terms[0], var, pool)?;
-    let mut t2 = as_exp_term(terms[1], var, pool)?;
+    let mut t1 = as_exp_term(terms[0], var, pool, report)?;
+    let mut t2 = as_exp_term(terms[1], var, pool, report)?;
     if t1.la.is_empty() {
         // Put the term carrying the unknown first: `exp(x) − c` reads
         // `x = log c`, not `x = −log(1/c)`.
@@ -958,13 +999,13 @@ fn try_log_reducible(
     }
     let db = diff(&t1.lb, &t2.lb);
     let ratio = simp(quotient_neg(t2.coeff, t1.coeff, pool), pool);
-    if invertible::complex_mode(var, pool) {
+    if invertible::complex_mode(var, pool, report) {
         // Over ℂ: `e^{Δa·x + Δb} = ratio` for any `ratio ≠ 0`, on the whole
         // family `log(ratio) + 2πik`.
-        note_nonzero(t1.coeff, pool);
-        note_nonzero(t2.coeff, pool);
+        note_nonzero(t1.coeff, pool, report);
+        note_nonzero(t2.coeff, pool, report);
         let k = family_index(equation, pool);
-        super::record_side_condition(crate::deriv::log::SideCondition::InDomain(
+        report.record(crate::deriv::log::SideCondition::InDomain(
             k,
             crate::kernel::Domain::Integer,
         ));
@@ -976,16 +1017,16 @@ fn try_log_reducible(
         ]);
         let rhs = pool.add(vec![pool.func("log", vec![ratio]), shift]);
         return Some(TranscendentalOutcome::Solved(vec![solve_affine(
-            &da, &db, rhs, pool,
+            &da, &db, rhs, pool, report,
         )]));
     }
-    if require_positive(ratio, pool) == Some(false) {
+    if require_positive(ratio, pool, report) == Some(false) {
         return Some(TranscendentalOutcome::Solved(vec![]));
     }
-    note_nonzero(t1.coeff, pool);
+    note_nonzero(t1.coeff, pool, report);
     let rhs = pool.func("log", vec![ratio]);
     Some(TranscendentalOutcome::Solved(vec![solve_affine(
-        &da, &db, rhs, pool,
+        &da, &db, rhs, pool, report,
     )]))
 }
 
@@ -1893,8 +1934,14 @@ fn solve_poly_rational(coeffs: &[Rational]) -> Option<Vec<Rational>> {
 /// Solve `a·var + b = rhs` for `var`, returning `(rhs - b)/a` as an `ExprId`.
 ///
 /// Records `a ≠ 0` as a hypothesis unless it is settled.
-fn solve_affine(a: &ExprId, b: &ExprId, rhs: ExprId, pool: &ExprPool) -> ExprId {
-    note_nonzero(*a, pool);
+fn solve_affine(
+    a: &ExprId,
+    b: &ExprId,
+    rhs: ExprId,
+    pool: &ExprPool,
+    report: &mut SolveReport,
+) -> ExprId {
+    note_nonzero(*a, pool, report);
     let neg_one = pool.integer(-1_i32);
     let neg_b = pool.mul(vec![neg_one, *b]);
     let num = pool.add(vec![rhs, neg_b]);

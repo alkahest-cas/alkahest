@@ -40,6 +40,7 @@ mod opaque;
 pub mod polyhedral;
 mod rational;
 pub mod regular_chains;
+mod report;
 pub mod transcendental;
 mod verify;
 
@@ -69,6 +70,7 @@ use crate::kernel::{ExprData, ExprId, ExprPool};
 use crate::poly::collect_free_vars;
 use crate::poly::groebner::{GbPoly, GroebnerBasis, GroebnerProofStatus, MonomialOrder};
 use crate::poly::groebner::{ParamGbPoly, ParamPoly, QParam};
+pub(crate) use report::SolveReport;
 use rug::ops::Pow;
 use rug::Rational;
 use std::collections::{BTreeMap, BTreeSet};
@@ -217,27 +219,18 @@ impl AlkahestError for UndefinedEquation {
     }
 }
 
-thread_local! {
-    /// The refusal behind the `SolverError::NotPolynomial` this thread is about
-    /// to return, when that variant is a carrier rather than what it usually
-    /// means.
-    static LAST_UNDEFINED_EQUATION: std::cell::RefCell<Option<UndefinedEquation>> =
-        const { std::cell::RefCell::new(None) };
+impl UndefinedEquation {
+    pub(crate) fn new(detail: &str) -> Self {
+        UndefinedEquation {
+            detail: detail.to_string(),
+        }
+    }
 }
 
-/// Drop any recorded refusal, so a later unrelated `NotPolynomial` — a
-/// genuinely transcendental equation, say — is never re-attributed to it.
-fn forget_undefined_equation() {
-    LAST_UNDEFINED_EQUATION.with(|c| *c.borrow_mut() = None);
-}
-
-/// Build the carrier error and stash the refusal behind it.
-pub(crate) fn refuse_undefined_equation(detail: &str) -> SolverError {
-    let refusal = UndefinedEquation {
-        detail: detail.to_string(),
-    };
+/// Build the carrier error for `refusal` and record the refusal in `report`.
+fn refuse_undefined_equation(refusal: UndefinedEquation, report: &mut SolveReport) -> SolverError {
     let message = refusal.to_string();
-    LAST_UNDEFINED_EQUATION.with(|c| *c.borrow_mut() = Some(refusal));
+    report.set_undefined(refusal);
     SolverError::NotPolynomial(message)
 }
 
@@ -247,14 +240,9 @@ pub(crate) fn refuse_undefined_equation(detail: &str) -> SolverError {
 /// `SolverError::NotPolynomial` and raise the refusal's own `E-SOLVE-005` when
 /// it is present, so the caller is told the equation is undefined rather than
 /// merely non-polynomial. Consuming, so one refusal is reported once;
-/// thread-local.
+/// thread-local, and replaced by every [`solve_polynomial_system`] call.
 pub fn take_undefined_equation() -> Option<UndefinedEquation> {
-    LAST_UNDEFINED_EQUATION.with(|c| c.borrow_mut().take())
-}
-
-/// Is a refusal waiting behind the `NotPolynomial` that just came back?
-fn undefined_equation_pending() -> bool {
-    LAST_UNDEFINED_EQUATION.with(|c| c.borrow().is_some())
+    report::take_published_undefined()
 }
 
 // ---------------------------------------------------------------------------
@@ -932,36 +920,6 @@ fn active_solve_vars(poly: &GbPoly, n_solve: usize) -> Vec<usize> {
 // Assumed hypotheses, reported out of band
 // ---------------------------------------------------------------------------
 
-thread_local! {
-    /// Leading coefficients the back-solver divided by without being able to
-    /// prove them non-zero, for the [`solve_polynomial_system`] call in
-    /// progress. De-duplicated, in the order they were assumed.
-    static ASSUMED_NONZERO: std::cell::RefCell<Vec<ExprId>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-thread_local! {
-    /// Hypotheses of other shapes — `c > 0` for a real logarithm, `k ∈ ℤ` for
-    /// the index of a periodic family — recorded by the transcendental path.
-    static ASSUMED_OTHER: std::cell::RefCell<Vec<crate::deriv::log::SideCondition>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Record a hypothesis that is not a plain `≠ 0`.
-pub(crate) fn record_side_condition(cond: crate::deriv::log::SideCondition) {
-    ASSUMED_OTHER.with(|c| {
-        let mut v = c.borrow_mut();
-        if !v.contains(&cond) {
-            v.push(cond);
-        }
-    });
-}
-
-thread_local! {
-    /// Did the current `solve` rest on a basis that is only probabilistic?
-    static SOLVE_PROBABILISTIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// Whether any [`solve_polynomial_system`] on this thread since the last call
 /// to this function rested on a [`GroebnerProofStatus::Probabilistic`] basis.
 ///
@@ -976,21 +934,11 @@ thread_local! {
 /// Out of band for the reason [`take_solve_side_conditions`] is, and consuming
 /// in the same way.
 pub fn take_solve_proof_status() -> GroebnerProofStatus {
-    if SOLVE_PROBABILISTIC.with(|c| c.replace(false)) {
+    if report::take_published_probabilistic() {
         GroebnerProofStatus::Probabilistic
     } else {
         GroebnerProofStatus::Proved
     }
-}
-
-/// Record that the solver divided by `lead` without deciding it is non-zero.
-fn assume_nonzero(lead: ExprId) {
-    ASSUMED_NONZERO.with(|c| {
-        let mut v = c.borrow_mut();
-        if !v.contains(&lead) {
-            v.push(lead);
-        }
-    });
 }
 
 /// The hypotheses the solutions from the most recent [`solve_polynomial_system`]
@@ -1025,14 +973,7 @@ fn assume_nonzero(lead: ExprId) {
 /// [`SideCondition::InDomain`](crate::deriv::log::SideCondition::InDomain)`(k, Integer)`
 /// for the index of a periodic solution family (`x = asin(c) + 2πk`).
 pub fn take_solve_side_conditions() -> Vec<crate::deriv::log::SideCondition> {
-    let mut out: Vec<crate::deriv::log::SideCondition> = ASSUMED_NONZERO.with(|c| {
-        std::mem::take(&mut *c.borrow_mut())
-            .into_iter()
-            .map(crate::deriv::log::SideCondition::NonZero)
-            .collect()
-    });
-    out.extend(ASSUMED_OTHER.with(|c| std::mem::take(&mut *c.borrow_mut())));
-    out
+    report::take_published_conditions()
 }
 
 /// Can the degree-`d` coefficient be relied on to be non-zero at this partial
@@ -1048,7 +989,7 @@ pub fn take_solve_side_conditions() -> Vec<crate::deriv::log::SideCondition> {
 ///
 /// A coefficient still mentioning a free parameter is accepted, preserving the
 /// documented generic-parameter reading of `solve([a·x − b], [x]) → b/a` — but
-/// it is accepted as an **assumption**, recorded through [`assume_nonzero`] and
+/// it is accepted as an **assumption**, recorded through [`SolveReport::assume_nonzero`] and
 /// reported by [`take_solve_side_conditions`]. The reading is only defensible
 /// while the caller can see what was assumed: `b/a` is the solution for `a ≠ 0`
 /// and is wrong at `a = 0`, where the system has no solution, or every `x`.
@@ -1822,7 +1763,7 @@ fn check_against_original(
 ///   result is a genuine "no solution".
 /// * **Undecidable** (the condition still mentions a free parameter, so whether
 ///   it vanishes depends on values nobody supplied) — the root is returned
-///   under a `≠ 0` hypothesis recorded through [`assume_nonzero`] and reported
+///   under a `≠ 0` hypothesis recorded through [`SolveReport::assume_nonzero`] and reported
 ///   by [`take_solve_side_conditions`].  It is never assumed silently.
 ///
 /// Returns the surviving roots and whether any drop was
@@ -2096,14 +2037,29 @@ pub fn solve_polynomial_system(
     vars: Vec<ExprId>,
     pool: &ExprPool,
 ) -> Result<SolutionSet, SolverError> {
+    let mut report = SolveReport::for_call();
+    let out = solve_polynomial_system_with(equations, vars, pool, &mut report);
+    report.publish(report::Owns::POLYNOMIAL);
+    out
+}
+
+/// [`solve_polynomial_system`], reporting into `report` instead of the
+/// thread-local accessors. What every caller inside the crate uses: a nested
+/// solve's hypotheses then belong to whoever holds its report.
+pub(crate) fn solve_polynomial_system_with(
+    equations: Vec<ExprId>,
+    vars: Vec<ExprId>,
+    pool: &ExprPool,
+    report: &mut SolveReport,
+) -> Result<SolutionSet, SolverError> {
     let interrupts = crate::budget::arm();
-    let result = solve_polynomial_system_unguarded(equations, vars.clone(), pool);
+    let result = solve_polynomial_system_unguarded(equations, vars.clone(), pool, report);
     match interrupts.trip() {
         // Whatever came back was computed from a basis that stopped part-way.
         Some(trip) => Err(budget_stopped(trip)),
         None => match result {
             Ok(SolutionSet::Finite(sols)) => Ok(SolutionSet::Finite(filter_by_declared_domain(
-                sols, &vars, pool,
+                sols, &vars, pool, report,
             ))),
             other => other,
         },
@@ -2200,6 +2156,7 @@ fn filter_by_declared_domain(
     sols: Vec<Solution>,
     vars: &[ExprId],
     pool: &ExprPool,
+    report: &mut SolveReport,
 ) -> Vec<Solution> {
     use crate::kernel::Domain;
     let declared: Vec<Option<Domain>> = vars
@@ -2235,7 +2192,7 @@ fn filter_by_declared_domain(
             }
         }
         for c in conds {
-            record_side_condition(c);
+            report.record(c);
         }
         out.push(sol);
     }
@@ -2262,12 +2219,8 @@ fn solve_polynomial_system_unguarded(
     equations: Vec<ExprId>,
     vars: Vec<ExprId>,
     pool: &ExprPool,
+    report: &mut SolveReport,
 ) -> Result<SolutionSet, SolverError> {
-    // Hypotheses describe *this* call; a caller reading them after it must
-    // never see one left behind by an earlier solve.  Same for the refusal
-    // channel: a stale one would re-label an unrelated `NotPolynomial`.
-    let _ = take_solve_side_conditions();
-    forget_undefined_equation();
     let n_solve = vars.len();
     let vars_len = n_solve;
     let params = collect_parameters(&equations, &vars, pool);
@@ -2285,14 +2238,20 @@ fn solve_polynomial_system_unguarded(
     for eq in &equations {
         let cleared = match rational::clear_denominators(*eq, &all_vars, pool) {
             Ok(c) => c,
-            Err(SolverError::NotPolynomial(msg)) if !undefined_equation_pending() => {
+            Err(rational::ClearError::Undefined(refusal)) => {
+                return Err(refuse_undefined_equation(refusal, report));
+            }
+            Err(rational::ClearError::Solver(SolverError::NotPolynomial(msg))) => {
                 // A coefficient that is not polynomial — `sin(q₁)` multiplying
                 // `q̈₁` — is still a coefficient. Retry with every such
                 // sub-expression free of the unknowns frozen into a parameter;
                 // that path checks its own answers (see `opaque`).
-                if let Some(out) =
-                    opaque::solve_with_opaque_coefficients(&equations, &all_vars[..vars_len], pool)
-                {
+                if let Some(out) = opaque::solve_with_opaque_coefficients(
+                    &equations,
+                    &all_vars[..vars_len],
+                    pool,
+                    report,
+                ) {
                     return out;
                 }
                 // An unknown that occurs only inside one invertible function
@@ -2301,12 +2260,13 @@ fn solve_polynomial_system_unguarded(
                     &equations,
                     &all_vars[..vars_len],
                     pool,
+                    report,
                 ) {
                     return out;
                 }
                 return Err(SolverError::NotPolynomial(msg));
             }
-            Err(e) => return Err(e),
+            Err(rational::ClearError::Solver(e)) => return Err(e),
         };
         if !cleared.is_polynomial() {
             domains.push(cleared.domain);
@@ -2319,7 +2279,7 @@ fn solve_polynomial_system_unguarded(
     // Candidates are checked against the *input* equations rather than the
     // basis: that is the contract the caller stated, and it does not inherit
     // any mistake the basis computation might have made.
-    let finish = |candidates: Vec<Candidate>| -> Option<SolutionSet> {
+    let finish = |candidates: Vec<Candidate>, report: &mut SolveReport| -> Option<SolutionSet> {
         let had_candidates = !candidates.is_empty();
         let refined = refine_solutions(candidates, &polys, &all_vars, n_solve, pool);
         if had_candidates && refined.is_empty() {
@@ -2342,7 +2302,7 @@ fn solve_polynomial_system_unguarded(
         let mut out = Vec::with_capacity(kept.len());
         for (sol, hyps) in kept {
             for h in hyps {
-                assume_nonzero(h);
+                report.assume_nonzero(h);
             }
             out.push(sol);
         }
@@ -2358,7 +2318,7 @@ fn solve_polynomial_system_unguarded(
     // basis over ℚ[unknowns, params] is far larger than its factors' are.
     if has_params {
         if let Some(candidates) = solve_by_factor_branches(&polys, &all_vars, n_solve, pool)? {
-            if let Some(set) = finish(candidates) {
+            if let Some(set) = finish(candidates, report) {
                 return Ok(set);
             }
         }
@@ -2380,7 +2340,7 @@ fn solve_polynomial_system_unguarded(
         return Err(interrupted_error());
     }
     if gb.proof_status() == GroebnerProofStatus::Probabilistic {
-        SOLVE_PROBABILISTIC.with(|c| c.set(true));
+        report.mark_probabilistic();
     }
     let gens = gb.generators();
 
@@ -2397,7 +2357,7 @@ fn solve_polynomial_system_unguarded(
     if has_params {
         if let Some(cond) = parameter_condition(gens, n_solve) {
             for h in generic::nonzero_hypotheses(cond, &all_vars, pool) {
-                assume_nonzero(h);
+                report.assume_nonzero(h);
             }
             return Ok(SolutionSet::NoSolution);
         }
@@ -2405,7 +2365,7 @@ fn solve_polynomial_system_unguarded(
 
     match try_backsolve_generators(gens, &all_vars, n_solve, pool)? {
         BacksolveOutcome::Finite(solutions) => {
-            if let Some(set) = finish(solutions) {
+            if let Some(set) = finish(solutions, report) {
                 return Ok(set);
             }
         }
@@ -2422,7 +2382,7 @@ fn solve_polynomial_system_unguarded(
         if let BacksolveOutcome::Finite(solutions) =
             try_backsolve_generators(&chain.polys, &all_vars, n_solve, pool)?
         {
-            if let Some(set) = finish(solutions) {
+            if let Some(set) = finish(solutions, report) {
                 return Ok(set);
             }
         }
@@ -2433,7 +2393,7 @@ fn solve_polynomial_system_unguarded(
     // hand back a basis that quietly means something wider than it looks.
     for d in &domains {
         if let Some(e) = gbpoly_to_expr(d, &all_vars, pool) {
-            assume_nonzero(e);
+            report.assume_nonzero(e);
         }
     }
     Ok(SolutionSet::Parametric(gb))

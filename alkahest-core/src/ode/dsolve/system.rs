@@ -347,8 +347,9 @@ fn spectrum(a: &Matrix, pool: &ExprPool) -> Result<Vec<ExprId>, DsolveSystemErro
              symbolic entries, or write the system in triangular (compartment) form"
         )));
     }
-    let eigs = crate::matrix::eigenvalues(a, pool)
-        .map_err(|e| DsolveSystemError::UnsupportedSpectrum(e.to_string()))?;
+    let eigs =
+        crate::matrix::report::unpublished(|r| crate::matrix::eigen::eigenvalues_with(a, pool, r))
+            .map_err(|e| DsolveSystemError::UnsupportedSpectrum(e.to_string()))?;
     let mut out = Vec::with_capacity(n);
     for (lam, mult) in eigs {
         for _ in 0..mult {

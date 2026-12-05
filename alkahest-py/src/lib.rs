@@ -2195,8 +2195,10 @@ fn capture_matrix_exp_side_conditions(pool: &alkahest_core::ExprPool) {
 /// thread **assumed** in order to return the matrix it did — one string per
 /// condition, e.g. ``"(a + (b · -1)) ≠ 0"``.
 ///
-/// Exactly one thing lands here: a difference of two eigenvalues that the
-/// expansion divided by and could not prove non-zero.
+/// Two things land here: a difference of two eigenvalues that the expansion
+/// divided by and could not prove non-zero, and — for a diagonalisable matrix
+/// computed as ``P·e^D·P⁻¹`` — the determinant of a symbolic eigenvector
+/// matrix ``P`` (``Matrix([[1,a],[0,2]]).matrix_exp()`` rests on ``a ≠ 0``).
 /// ``Matrix([[a,1],[0,b]]).matrix_exp()`` has the off-diagonal
 /// ``(e^a − e^b)/(a − b)``, which is ``e^A`` *for* ``a ≠ b``; at ``a = b`` the
 /// matrix is defective and the entry is ``e^a``, the limit, not a quotient.
