@@ -6436,6 +6436,14 @@ fn subs_var(expr: ExprId, var: ExprId, value: ExprId, pool: &ExprPool) -> ExprId
 /// pathological inputs.
 const U_SUBST_MAX_DEPTH: u32 = 3;
 
+/// The substitution variable of nesting level `depth`.  Distinct per level: at
+/// `depth ≥ 1` the integration variable *is* the outer level's `u`, and reusing
+/// its symbol would make every inner `u = g(var)` replace `g` by `var` itself,
+/// so no nested substitution could ever apply.
+fn usub_symbol(depth: u32, pool: &ExprPool) -> ExprId {
+    pool.symbol(format!("__usub_u{depth}"), crate::kernel::Domain::Real)
+}
+
 /// Maximum number of candidate inner functions `g` tried per call, so degenerate
 /// inputs cannot cause combinatorial blow-up.
 const U_SUBST_MAX_CANDIDATES: usize = 12;
@@ -6535,7 +6543,7 @@ fn try_u_substitution(
 
             // Replace g with a fresh symbol u and check the quotient depends on
             // x only through g.
-            let u = pool.symbol("__usub_u", crate::kernel::Domain::Real);
+            let u = usub_symbol(depth, pool);
             let mut fwd = HashMap::new();
             fwd.insert(g, u);
             let replaced = crate::kernel::subs(quotient, &fwd, pool);
@@ -7178,6 +7186,24 @@ mod tests {
         let f = pool.pow(pool.add(vec![k2, pool.pow(m, two)]), pool.integer(-1_i32));
         let r = integrate(f, k, &pool).expect("1/(exp(2·log k) + m²) integrates");
         assert!(verify_antiderivative_status_parametric(r.value, f, k, &pool).is_some());
+    }
+
+    /// A nested derivative-divides step integrates in the outer level's `u`;
+    /// its own substitution variable must be a different symbol, or the
+    /// reduced integrand never loses `var` and every nested step is dead.
+    #[test]
+    fn nested_u_substitution_uses_a_fresh_variable() {
+        let pool = p();
+        let u0 = usub_symbol(0, &pool);
+        assert_ne!(usub_symbol(1, &pool), u0);
+        // ∫ 2·u0·cos(u0²) du0 at depth 1, as a depth-0 substitution hands it on.
+        let sq = pool.pow(u0, pool.integer(2_i32));
+        let f = pool.mul(vec![pool.integer(2_i32), u0, pool.func("cos", vec![sq])]);
+        let mut ctx = IntegrateCtx::detached();
+        let r = try_u_substitution(&mut ctx, f, u0, &pool, 1)
+            .expect("no budget")
+            .expect("u1 = u0² closes it");
+        assert!(verify_antiderivative(r, f, u0, &pool));
     }
 
     /// The route order is semantic (verification strength, ownership, cost of
