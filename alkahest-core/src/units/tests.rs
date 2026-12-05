@@ -470,3 +470,71 @@ fn log_scale_units_are_refused_with_a_pointer() {
         assert!(e.to_string().contains("logarithmic"), "{e}");
     }
 }
+
+/// Every registered primitive has a units rule (none falls through to
+/// `E-UNIT-005` for want of a list entry), and the rules the checker applies
+/// are the registry's. `trigamma`, `lambert_w`, `Shi`, `Chi`, `hyper` and the
+/// elliptic families used to be missing; `W`, `besselj` and `lambertw` — no
+/// primitive's name — used to be treated as pure-number functions, so a user
+/// function `W(t)` silently had a dimensionless value.
+#[test]
+fn units_rules_come_from_the_registry() {
+    use crate::primitive::{PrimitiveRegistry, UnitsRule};
+    let reg = PrimitiveRegistry::dispatch_registry();
+    for name in reg.names() {
+        assert!(reg.units_rule(name).is_some(), "{name}");
+    }
+    let p = ExprPool::new();
+    let r = p.symbol("r", Domain::Real);
+    let x = p.symbol("x", Domain::Real);
+    let t = p.symbol("t", Domain::Real);
+    let mut m = HashMap::new();
+    m.insert(r, u("1"));
+    m.insert(x, u("m"));
+    m.insert(t, u("s"));
+    for name in reg.names() {
+        let (lo, _) = reg.arity(name).unwrap();
+        let args = if name == "hyper" {
+            vec![p.integer(0), p.integer(1), r, r]
+        } else {
+            vec![r; lo]
+        };
+        let call = p.func(name, args);
+        let got = dimension_of(call, &m, &p);
+        match reg.units_rule(name).unwrap() {
+            UnitsRule::Unsupported => {
+                assert_eq!(got.unwrap_err().code(), "E-UNIT-005", "{name}")
+            }
+            _ => assert!(
+                got.as_ref().is_ok_and(|v| v.is_pure_number()),
+                "{name}: {got:?}"
+            ),
+        }
+    }
+    for name in [
+        "trigamma",
+        "lambert_w",
+        "lambert_wm1",
+        "Shi",
+        "Chi",
+        "EllipticK",
+    ] {
+        let e = dimension_of(p.func(name, vec![x]), &m, &p).unwrap_err();
+        assert_eq!(e.code(), "E-UNIT-004", "{name} of a length");
+    }
+    // Aliases and parser desugars keep their meaning.
+    assert!(dimension_of(p.func("ln", vec![r]), &m, &p).is_ok());
+    assert_eq!(
+        dimension_of(p.func("Abs", vec![x]), &m, &p).unwrap(),
+        u("m")
+    );
+    assert!(dimension_of(p.func("sec", vec![r]), &m, &p).is_ok());
+    // Not primitives: unknown, not silently pure.
+    for name in ["W", "besselj", "lambertw", "LambertW"] {
+        let e = dimension_of(p.func(name, vec![t]), &m, &p).unwrap_err();
+        assert_eq!(e.code(), "E-UNIT-005", "{name}");
+    }
+    // diracdelta(t) has unit 1/s; the checker refuses rather than guess.
+    let e = dimension_of(p.func("diracdelta", vec![t]), &m, &p).unwrap_err();
+    assert_eq!(e.code(), "E-UNIT-005");
+}

@@ -2,115 +2,28 @@
 
 use super::{Unit, UnitError};
 use crate::kernel::{ExprData, ExprId, ExprPool};
+use crate::primitive::UnitsRule;
 use rug::Rational;
 use std::collections::HashMap;
 
 /// Named constants that are pure numbers.
 const CONSTANT_SYMBOLS: &[&str] = &["pi", "E", "EulerGamma", "Catalan", "GoldenRatio", "I"];
 
-/// Functions whose arguments must be pure numbers (dimensionless, scale 1) and
-/// whose value is a pure number.
-const PURE_FUNCTIONS: &[&str] = &[
-    "exp",
-    "log",
-    "ln",
-    "log10",
-    "log2",
-    "sin",
-    "cos",
-    "tan",
-    "sec",
-    "csc",
-    "cot",
-    "asin",
-    "acos",
-    "atan",
-    "asec",
-    "acsc",
-    "acot",
-    "sinh",
-    "cosh",
-    "tanh",
-    "sech",
-    "csch",
-    "coth",
-    "asinh",
-    "acosh",
-    "atanh",
-    "asech",
-    "acsch",
-    "acoth",
-    "erf",
-    "erfc",
-    "erfi",
-    "gamma",
-    "lgamma",
-    "loggamma",
-    "digamma",
-    "polygamma",
-    "beta",
-    "uppergamma",
-    "lowergamma",
-    "zeta",
-    "lambertw",
-    "LambertW",
-    "W",
-    "besselj",
-    "bessely",
-    "besseli",
-    "besselk",
-    "bessel_j0",
-    "bessel_j1",
-    "Si",
-    "Ci",
-    "Ei",
-    "li",
-    "fresnels",
-    "fresnelc",
-    "dilog",
-    "polylog",
-    "zeta_prime",
-    "zeta_deriv",
-    "hankel1",
-    "hankel2",
-    "bessel_j",
-    "bessel_y",
-    "bessel_i",
-    "bessel_k",
-    "spherical_jn",
-    "spherical_yn",
-    "airy_ai",
-    "airy_bi",
-    "airy_ai_prime",
-    "airy_bi_prime",
-    "hurwitz_zeta",
-    "legendre_p",
-    "assoc_legendre_p",
-    "hermite_h",
-    "hermite_he",
-    "laguerre_l",
-    "assoc_laguerre_l",
-    "chebyshev_t",
-    "chebyshev_u",
-    "gegenbauer_c",
-    "jacobi_p",
-    "factorial",
-    "binomial",
-    "floor",
-    "ceiling",
-    "ceil",
-    "round",
-    "frac",
-    "sinc",
-    "elliptic_k",
-    "elliptic_e",
-];
-
-/// Functions of any argument whose value is a pure number.
-const SIGN_FUNCTIONS: &[&str] = &["sign", "sgn", "Heaviside", "heaviside", "arg"];
-
-/// Functions whose value carries the unit of their (single) argument.
-const SAME_UNIT_FUNCTIONS: &[&str] = &["abs", "Abs", "re", "im", "conjugate"];
+/// How the checker treats a call `name(args…)`: the registry's
+/// [`UnitsRule`] for a primitive or an alias of one (`ln`, `Abs`); for a
+/// spelling the parser desugars ([`crate::parse::DESUGARED_FUNCS`], which a
+/// pool can still hold as a node), its definition's rule. `None`: unknown.
+fn units_rule(name: &str) -> Option<UnitsRule> {
+    if let Some(rule) = crate::primitive::builtin().units_rule(name) {
+        return Some(rule);
+    }
+    match name {
+        // `u^(1/3)`.
+        "cbrt" => None,
+        _ if crate::parse::DESUGARED_FUNCS.contains(&name) => Some(UnitsRule::PureNumber),
+        _ => None,
+    }
+}
 
 struct Walker<'a> {
     pool: &'a ExprPool,
@@ -266,35 +179,40 @@ impl Walker<'_> {
             }
             ExprData::Func { name, args } => {
                 let n = name.as_str();
-                if PURE_FUNCTIONS.contains(&n) {
-                    for &a in &args {
-                        self.require_pure(a, format!("argument of {n} in `{}`", self.show(id)))?;
+                match units_rule(n) {
+                    Some(UnitsRule::PureNumber) => {
+                        for &a in &args {
+                            let context = format!("argument of {n} in `{}`", self.show(id));
+                            self.require_pure(a, context)?;
+                        }
+                        Ok(Unit::dimensionless())
                     }
-                    Ok(Unit::dimensionless())
-                } else if SIGN_FUNCTIONS.contains(&n) {
-                    for &a in &args {
-                        self.unit(a)?;
+                    Some(UnitsRule::PureValue) => {
+                        for &a in &args {
+                            self.unit(a)?;
+                        }
+                        Ok(Unit::dimensionless())
                     }
-                    Ok(Unit::dimensionless())
-                } else if SAME_UNIT_FUNCTIONS.contains(&n) && args.len() == 1 {
-                    self.unit(args[0])
-                } else if (n == "sqrt" || n == "cbrt") && args.len() == 1 {
-                    let q = Rational::from((1, if n == "sqrt" { 2 } else { 3 }));
-                    self.unit(args[0])?.pow(&q)
-                } else if matches!(n, "min" | "max" | "Min" | "Max") && !args.is_empty() {
-                    self.common(id, &args, "compare")
-                } else if matches!(n, "atan2") && args.len() == 2 {
-                    self.common(id, &args, "compare")?;
-                    Ok(Unit::dimensionless())
-                } else if n == crate::diff::undefined::DERIVATIVE_FUNC {
-                    self.derivative(id)
-                } else if n == "Integral" {
-                    self.integral(id, &args)
-                } else {
-                    Err(self.unknown(
+                    Some(UnitsRule::SameUnit) if args.len() == 1 => self.unit(args[0]),
+                    Some(UnitsRule::SquareRoot) if args.len() == 1 => {
+                        self.unit(args[0])?.pow(&Rational::from((1, 2)))
+                    }
+                    Some(UnitsRule::CommonUnit) if !args.is_empty() => {
+                        self.common(id, &args, "compare")
+                    }
+                    Some(UnitsRule::CommonThenPure) if args.len() == 2 => {
+                        self.common(id, &args, "compare")?;
+                        Ok(Unit::dimensionless())
+                    }
+                    _ if n == "cbrt" && args.len() == 1 => {
+                        self.unit(args[0])?.pow(&Rational::from((1, 3)))
+                    }
+                    _ if n == crate::diff::undefined::DERIVATIVE_FUNC => self.derivative(id),
+                    _ if n == "Integral" => self.integral(id, &args),
+                    _ => Err(self.unknown(
                         id,
                         "the function is not known to the units checker; give the applied function a unit in the units mapping",
-                    ))
+                    )),
                 }
             }
             ExprData::Piecewise { branches, default } => {
@@ -501,7 +419,10 @@ impl Unifier<'_> {
                     id
                 } else {
                     let mut new = self.rebuild_all(&args)?;
-                    if matches!(name.as_str(), "min" | "max" | "Min" | "Max" | "atan2") {
+                    if matches!(
+                        units_rule(&name),
+                        Some(UnitsRule::CommonUnit | UnitsRule::CommonThenPure)
+                    ) {
                         new = self.unify_terms(id, new, "compare")?;
                     }
                     pool.func(name, new)
