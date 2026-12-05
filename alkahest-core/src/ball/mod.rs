@@ -1615,6 +1615,27 @@ fn registry() -> &'static PrimitiveRegistry {
     REGISTRY.get_or_init(PrimitiveRegistry::dispatch_registry)
 }
 
+/// Per-call memo of [`IntervalEval::eval`]. A node's enclosure is stored
+/// the second time the node is reached — so a tree (no sharing) pays one
+/// cheap visited-set insert per node and no ball copies, and a DAG is still
+/// evaluated in linear time.
+///
+/// An expression at most [`SHALLOW`] levels deep is walked as a tree: sharing
+/// can repeat work there by at most a bounded factor, which costs less than
+/// the visited set.
+#[derive(Default)]
+struct Memo {
+    off: bool,
+    seen: crate::kernel::IdSet,
+    vals: crate::kernel::IdMap<Option<ArbBall>>,
+}
+
+/// Depth up to which [`IntervalEval::eval`] does not memoise.
+const SHALLOW: u32 = 6;
+
+/// Deepest expression [`IntervalEval::eval`] recurses over.
+const MAX_EVAL_DEPTH: u32 = 2000;
+
 /// Evaluates a symbolic expression using rigorous ball arithmetic.
 ///
 /// Each variable can be bound to an `ArbBall` interval.  The result is an
@@ -1642,25 +1663,37 @@ impl IntervalEval {
     ///
     /// Returns `None` if a node cannot be evaluated (e.g. division by zero,
     /// log of a non-positive ball, unbound variable).
+    ///
+    /// Each distinct node is evaluated once (the expression is a DAG: a tree
+    /// walk is exponential in the sharing, e.g. on a Chebyshev recurrence),
+    /// and an expression more than 2000 levels deep is declined rather than
+    /// recursed over.
     pub fn eval(&self, expr: ExprId, pool: &ExprPool) -> Option<ArbBall> {
-        self.eval_node(expr, pool)
+        if pool.depth(expr) > MAX_EVAL_DEPTH {
+            return None;
+        }
+        let mut memo = Memo {
+            off: pool.depth(expr) <= SHALLOW,
+            ..Memo::default()
+        };
+        self.eval_node(expr, pool, &mut memo)
     }
 
     /// Evaluate a predicate only when its truth value is uniform throughout
     /// every bound input ball.  `None` means the predicate changes (or may
     /// change) within an interval, so choosing a `Piecewise` branch would be
     /// unsound.
-    fn eval_predicate(&self, pred: ExprId, pool: &ExprPool) -> Option<bool> {
+    fn eval_predicate(&self, pred: ExprId, pool: &ExprPool, memo: &mut Memo) -> Option<bool> {
         let ExprData::Predicate { kind, args } = pool.get(pred) else {
             return None;
         };
         match kind {
             PredicateKind::True => Some(true),
             PredicateKind::False => Some(false),
-            PredicateKind::Not => Some(!self.eval_predicate(*args.first()?, pool)?),
+            PredicateKind::Not => Some(!self.eval_predicate(*args.first()?, pool, memo)?),
             PredicateKind::And => {
                 for &a in &args {
-                    if !self.eval_predicate(a, pool)? {
+                    if !self.eval_predicate(a, pool, memo)? {
                         return Some(false);
                     }
                 }
@@ -1668,7 +1701,7 @@ impl IntervalEval {
             }
             PredicateKind::Or => {
                 for &a in &args {
-                    if self.eval_predicate(a, pool)? {
+                    if self.eval_predicate(a, pool, memo)? {
                         return Some(true);
                     }
                 }
@@ -1683,8 +1716,8 @@ impl IntervalEval {
                 let [lhs, rhs] = args.as_slice() else {
                     return None;
                 };
-                let lhs = self.eval_node(*lhs, pool)?;
-                let rhs = self.eval_node(*rhs, pool)?;
+                let lhs = self.eval_node(*lhs, pool, memo)?;
+                let rhs = self.eval_node(*rhs, pool, memo)?;
                 let lhs_lo = lhs.lo();
                 let lhs_hi = lhs.hi();
                 let rhs_lo = rhs.lo();
@@ -1721,7 +1754,39 @@ impl IntervalEval {
         }
     }
 
-    fn eval_node(&self, expr: ExprId, pool: &ExprPool) -> Option<ArbBall> {
+    fn eval_node(&self, expr: ExprId, pool: &ExprPool, memo: &mut Memo) -> Option<ArbBall> {
+        if memo.off {
+            return self.eval_node_uncached(expr, pool, memo);
+        }
+        let atom = pool.with(expr, |d| {
+            matches!(
+                d,
+                ExprData::Integer(_)
+                    | ExprData::Rational(_)
+                    | ExprData::Float(_)
+                    | ExprData::Symbol { .. }
+            )
+        });
+        if atom {
+            return self.eval_node_uncached(expr, pool, memo);
+        }
+        if let Some(v) = memo.vals.get(&expr) {
+            return v.clone();
+        }
+        let shared = !memo.seen.insert(expr);
+        let v = self.eval_node_uncached(expr, pool, memo);
+        if shared {
+            memo.vals.insert(expr, v.clone());
+        }
+        v
+    }
+
+    fn eval_node_uncached(
+        &self,
+        expr: ExprId,
+        pool: &ExprPool,
+        memo: &mut Memo,
+    ) -> Option<ArbBall> {
         match pool.get(expr) {
             ExprData::Integer(n) => Some(ArbBall::from_integer(&n.0, self.prec)),
             ExprData::Rational(r) => Some(ArbBall::from_rational(&r.0, self.prec)),
@@ -1739,20 +1804,20 @@ impl IntervalEval {
             ExprData::Add(args) => {
                 let mut acc = ArbBall::from_f64(0.0, self.prec);
                 for &a in &args {
-                    acc = acc + self.eval_node(a, pool)?;
+                    acc = acc + self.eval_node(a, pool, memo)?;
                 }
                 Some(acc)
             }
             ExprData::Mul(args) => {
                 let mut acc = ArbBall::from_f64(1.0, self.prec);
                 for &a in &args {
-                    acc = acc * self.eval_node(a, pool)?;
+                    acc = acc * self.eval_node(a, pool, memo)?;
                 }
                 Some(acc)
             }
             ExprData::Pow { base, exp } => {
-                let b = self.eval_node(base, pool)?;
-                let e = self.eval_node(exp, pool)?;
+                let b = self.eval_node(base, pool, memo)?;
+                let e = self.eval_node(exp, pool, memo)?;
                 // Integer exponent path for exact results
                 if let ExprData::Integer(n) = pool.get(exp) {
                     let nv = n.0.to_i64()?;
@@ -1780,22 +1845,22 @@ impl IntervalEval {
             ExprData::Func { name, args } if !args.is_empty() => {
                 let mut vals = Vec::with_capacity(args.len());
                 for &a in &args {
-                    vals.push(self.eval_node(a, pool)?);
+                    vals.push(self.eval_node(a, pool, memo)?);
                 }
                 registry().numeric_ball(&name, &vals)
             }
             ExprData::Piecewise { branches, default } => {
                 for (c, v) in branches {
-                    match self.eval_predicate(c, pool) {
-                        Some(true) => return self.eval_node(v, pool),
+                    match self.eval_predicate(c, pool, memo) {
+                        Some(true) => return self.eval_node(v, pool, memo),
                         Some(false) => {}
                         None => return None,
                     }
                 }
-                self.eval_node(default, pool)
+                self.eval_node(default, pool, memo)
             }
             ExprData::Predicate { .. } => {
-                let v = if self.eval_predicate(expr, pool)? {
+                let v = if self.eval_predicate(expr, pool, memo)? {
                     1.0
                 } else {
                     0.0
@@ -1818,6 +1883,29 @@ mod tests {
 
     fn p() -> ExprPool {
         ExprPool::new()
+    }
+
+    /// `T₆₁(x)` by the Chebyshev recurrence shares every level twice: a tree
+    /// walk visits ~2⁶⁰ nodes, the memoised walk about 60.
+    #[test]
+    fn interval_eval_is_linear_on_a_shared_dag() {
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        let two = pool.integer(2_i32);
+        let (mut a, mut b) = (pool.integer(1_i32), x);
+        for _ in 0..60 {
+            let next = pool.add(vec![
+                pool.mul(vec![two, x, b]),
+                pool.mul(vec![pool.integer(-1_i32), a]),
+            ]);
+            a = b;
+            b = next;
+        }
+        let mut ev = IntervalEval::new(128);
+        ev.bind(x, ArbBall::from_f64(0.5, 128));
+        // T₆₁(cos θ) = cos(61θ): cos(61·π/3) = cos(π/3) = 1/2.
+        let v = ev.eval(b, &pool).expect("evaluates");
+        assert!(v.contains(0.5) && v.rad_f64() < 1e-10, "{v:?}");
     }
 
     #[test]

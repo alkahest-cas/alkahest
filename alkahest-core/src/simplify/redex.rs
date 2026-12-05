@@ -116,42 +116,13 @@ pub fn simplify_redex_with_config(
         crate::simplify::rules::clear_expand_limits();
     }
     let rules = rules_for_config(config);
-    let mut current = expr;
-    let mut full_log = DerivationLog::new();
-
-    for _ in 0..config.max_iterations {
-        let (value, log) = one_pass(current, pool, &rules);
-        full_log = full_log.merge(log);
-        if value == current {
-            break;
-        }
-        current = value;
-    }
-
-    if config.expand {
-        // Same as `simplify_with`: a bound that stopped an expansion is part of
-        // what happened, and belongs in the log rather than nowhere.
-        full_log = full_log.merge(crate::simplify::engine::expand_limit_log());
-    }
-
-    // The closing zero-sum sweep, mirroring `simplify_with`: without it the
-    // scheduler and the sequential engine disagree whenever the sweep proves
-    // a sum zero or collects like terms through a sum factor.
-    if super::zero::has_zero_marker(&rules) && crate::budget::check().is_ok() {
-        if let Some((v, zlog)) = super::zero::zero_sum_pass(current, pool) {
-            let rest = simplify_redex_with_config(v, pool, config);
-            return DerivedExpr::with_log(rest.value, full_log.merge(zlog).merge(rest.log));
-        }
-    }
-
-    // Assumption-driven (colored e-graph) pass, mirroring `simplify_with`.
-    let mut assumptions = config.assumptions.clone();
-    super::assumptions::collect_static_domain_facts(current, pool, &mut assumptions);
-    if !assumptions.is_empty() {
-        let colored = super::colored_egraph::apply_colored_if_needed(current, pool, &assumptions);
-        return DerivedExpr::with_log(colored.value, full_log.merge(colored.log));
-    }
-    DerivedExpr::with_log(current, full_log)
+    let current = crate::simplify::engine::fixpoint(expr, config.max_iterations, |e| {
+        let (value, log) = one_pass(e, pool, &rules);
+        DerivedExpr::with_log(value, log)
+    });
+    crate::simplify::engine::finish_pass(current, pool, &rules, config, |v| {
+        simplify_redex_with_config(v, pool, config)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -203,7 +174,10 @@ fn reduce_node(
     let rebuilt = pool.with(id, |data| rebuild(id, data, pool, table));
     let (current, log) = crate::simplify::engine::apply_rules(rebuilt, pool, rules);
     table.cell(id).store(current.0, Ordering::Relaxed);
-    log
+    // The bounded-expansion declines are recorded on the thread that ran the
+    // rules — a rayon worker for a wide level — so drain them here, as
+    // `parallel` does; the caller's closing drain would only see its own.
+    log.merge(crate::simplify::engine::expand_limit_log())
 }
 
 fn lookup(table: &Table, id: ExprId) -> ExprId {
