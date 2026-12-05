@@ -168,13 +168,19 @@ pub enum MolError {
     Integration(String),
     /// An argument does not match the program (wrong state length, ...).
     BadArgument(String),
+    /// The algebraic constraints are singular in the algebraic variables:
+    /// the DAE has differentiation index > 1, and the BDF integrator takes
+    /// index 1 only.
+    DaeIndex(String),
 }
 
 impl std::fmt::Display for MolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             MolError::InvalidProgram(m) => write!(f, "invalid method-of-lines program: {m}"),
-            MolError::Integration(m) => write!(f, "integration failed: {m}"),
+            MolError::Integration(m) | MolError::DaeIndex(m) => {
+                write!(f, "integration failed: {m}")
+            }
             MolError::BadArgument(m) => write!(f, "{m}"),
         }
     }

@@ -1221,11 +1221,10 @@ fn consistent_init(
         let (kl, ku) = BandedLu::bandwidths(&pat, &perm);
         let gz = add_zero_diagonal(&g);
         let lu = BandedLu::factor(&gz, &perm, kl, ku).ok_or_else(|| {
-            fail(
-                t,
-                "the algebraic constraints are singular in the algebraic variables \
-                 (differentiation index > 1)",
-            )
+            MolError::DaeIndex(format!(
+                "at t = {t}: the algebraic constraints are singular in the algebraic \
+                 variables (differentiation index > 1)"
+            ))
         })?;
         if res <= tol.max(1e-14) {
             return Ok(());
