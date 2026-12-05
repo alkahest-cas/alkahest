@@ -147,12 +147,68 @@ pub(crate) fn take_gate_tally() -> (usize, usize) {
 /// as soon as `simplify` changes.
 #[cfg(test)]
 pub(crate) fn certifies_symbolically(input: &OdeInput, y_of_x: ExprId, pool: &ExprPool) -> bool {
-    match build_residual(input, y_of_x, pool) {
-        Ok((residual, _)) => {
-            is_symbolic_zero(residual, pool)
-                || is_symbolic_zero(super::simp_plain(residual, pool), pool)
+    branch_proof(input, &super::SolutionForm::Explicit(y_of_x), pool)
+        == super::DsolveProof::Symbolic
+}
+
+/// Which half of the gate establishes a returned branch: [`DsolveProof`].
+///
+/// `Symbolic` only when the branch's own residual simplifies to the literal
+/// `0` here, so it can under-report (a candidate the gate certified
+/// symbolically in a form that has since been simplified) but never claim a
+/// proof that does not exist.
+///
+/// [`DsolveProof`]: super::DsolveProof
+pub(crate) fn branch_proof(
+    input: &OdeInput,
+    form: &super::SolutionForm,
+    pool: &ExprPool,
+) -> super::DsolveProof {
+    let residual = match *form {
+        super::SolutionForm::Explicit(y) => build_residual(input, y, pool).map(|(r, _)| r),
+        super::SolutionForm::Implicit(g) => implicit_residual(input, g, pool),
+    };
+    match residual {
+        Ok(r)
+            if is_symbolic_zero(r, pool) || is_symbolic_zero(super::simp_plain(r, pool), pool) =>
+        {
+            super::DsolveProof::Symbolic
         }
-        Err(_) => false,
+        _ => super::DsolveProof::Sampled,
+    }
+}
+
+/// The equation with an implicit relation `G(x, y) = 0` substituted through
+/// implicit differentiation: `y' = −Gₓ/G_y`, and at second order
+/// `y'' = (∂ₓ + y'∂_y) y'` — the residual [`implicit_relation_is_zero`] and
+/// `special_linear::second_order_implicit_is_zero` gate.
+fn implicit_residual(
+    input: &OdeInput,
+    relation: ExprId,
+    pool: &ExprPool,
+) -> Result<ExprId, DsolveError> {
+    let gx = ddx(relation, input.x, pool)?;
+    let gy = ddx(relation, input.y, pool)?;
+    let slope = simp(
+        super::div(pool.mul(vec![pool.integer(-1_i32), gx]), gy, pool),
+        pool,
+    );
+    match input.derivs.as_slice() {
+        [yp] => Ok(simp(subs1(input.equation, *yp, slope, pool), pool)),
+        [yp, ypp] => {
+            let curv = simp(
+                pool.add(vec![
+                    ddx(slope, input.x, pool)?,
+                    pool.mul(vec![slope, ddx(slope, input.y, pool)?]),
+                ]),
+                pool,
+            );
+            let r = subs1(subs1(input.equation, *ypp, curv, pool), *yp, slope, pool);
+            Ok(simp(r, pool))
+        }
+        _ => Err(DsolveError::VerificationFailed(
+            "implicit relations are only verified at first and second order".to_string(),
+        )),
     }
 }
 

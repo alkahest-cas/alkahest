@@ -34,6 +34,7 @@
 
 use rug::{Integer, Rational};
 
+use super::cascade::Outcome;
 use super::{
     contains, ddx, div, integrate_or_decline, residual_is_zero, simp, sub, subs1, ConstGen,
     DsolveBranch, DsolveError, OdeInput,
@@ -247,36 +248,33 @@ pub(super) fn bessel_basis(coeffs: &[ExprId], x: ExprId, pool: &ExprPool) -> Opt
 }
 
 /// `F(x, y', y'') = 0` with no `y`: `p = y'` reduces it to first order.
-pub(super) fn solve_y_absent(
-    input: &OdeInput,
-    gen: &mut ConstGen,
-    pool: &ExprPool,
-) -> Result<Option<Vec<DsolveBranch>>, DsolveError> {
+pub(super) fn solve_y_absent(input: &OdeInput, gen: &mut ConstGen, pool: &ExprPool) -> Outcome {
     if input.order() != 2 || contains(input.equation, input.y, pool) {
-        return Ok(None);
+        return Outcome::NoMatch;
     }
     let (yp, ypp) = (input.derivs[0], input.derivs[1]);
     if !contains(input.equation, ypp, pool) {
-        return Ok(None);
+        return Outcome::NoMatch;
     }
     let p = pool.symbol("__dsolve_p", Domain::Real);
     let (first, pp) = OdeInput::first_order(input.x, p, pool);
     let eq1 = subs1(subs1(input.equation, ypp, pp, pool), yp, p, pool);
     let first = first.with_equation(eq1);
-    let mark = gen.checkpoint();
     let branches = match super::first_order::solve(&first, gen, pool) {
         Ok(b) => b,
-        Err(_) => {
-            gen.rollback(mark, pool);
-            return Ok(None);
-        }
+        Err(e) => return Outcome::Declined(e),
     };
+    let mut why: Option<DsolveError> = None;
     for b in branches {
         let Some(p_of_x) = b.y_of_x() else {
             continue;
         };
-        let Ok(y0) = integrate_or_decline(p_of_x, input.x, pool) else {
-            continue;
+        let y0 = match integrate_or_decline(p_of_x, input.x, pool) {
+            Ok(v) => v,
+            Err(e) => {
+                why.get_or_insert(e);
+                continue;
+            }
         };
         let c2 = gen.fresh(pool);
         let y = simp(pool.add(vec![y0, c2]), pool);
@@ -284,19 +282,28 @@ pub(super) fn solve_y_absent(
         constants.push(c2);
         // The first-order solution was verified for p; verify y against the
         // second-order equation itself.
-        if ddx(y, input.x, pool).is_err() {
+        if let Err(e) = ddx(y, input.x, pool) {
+            why.get_or_insert(e);
             continue;
         }
-        if residual_is_zero(input, y, &constants, pool).is_ok() {
-            return Ok(Some(vec![DsolveBranch::explicit(
-                y,
-                constants,
-                "reduction_of_order_y_absent",
-            )]));
+        match residual_is_zero(input, y, &constants, pool) {
+            Ok(()) => {
+                return Outcome::Solved(DsolveBranch::explicit(
+                    y,
+                    constants,
+                    "reduction_of_order_y_absent",
+                ))
+            }
+            Err(e) => {
+                why.get_or_insert(e);
+            }
         }
     }
-    gen.rollback(mark, pool);
-    Ok(None)
+    Outcome::Declined(why.unwrap_or_else(|| {
+        DsolveError::Unsupported(
+            "y absent: the first-order equation for p = y' has no explicit solution".to_string(),
+        )
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -310,17 +317,13 @@ pub(super) fn solve_y_absent(
 /// implicit solution. Either form is verified against the original equation —
 /// the implicit one by implicit differentiation, see
 /// [`second_order_implicit_is_zero`].
-pub(super) fn solve_x_absent(
-    input: &OdeInput,
-    gen: &mut ConstGen,
-    pool: &ExprPool,
-) -> Result<Option<Vec<DsolveBranch>>, DsolveError> {
+pub(super) fn solve_x_absent(input: &OdeInput, gen: &mut ConstGen, pool: &ExprPool) -> Outcome {
     if input.order() != 2 || contains(input.equation, input.x, pool) {
-        return Ok(None);
+        return Outcome::NoMatch;
     }
     let (yp, ypp) = (input.derivs[0], input.derivs[1]);
     if !contains(input.equation, ypp, pool) || !contains(input.equation, input.y, pool) {
-        return Ok(None);
+        return Outcome::NoMatch;
     }
     let p = pool.symbol("__dsolve_p", Domain::Real);
     let (first, pp) = OdeInput::first_order(input.y, p, pool);
@@ -331,17 +334,9 @@ pub(super) fn solve_x_absent(
         pool,
     );
     let first = first.with_equation(simp(eq1, pool));
-    let mark = gen.checkpoint();
     let branches = match super::first_order::solve(&first, gen, pool) {
         Ok(b) => b,
-        Err(_e) => {
-            #[cfg(test)]
-            if std::env::var_os("ALKAHEST_DSOLVE_TRACE").is_some() {
-                eprintln!("X_ABSENT first-order in p(y) failed: {_e}");
-            }
-            gen.rollback(mark, pool);
-            return Ok(None);
-        }
+        Err(e) => return Outcome::Declined(e),
     };
     #[cfg(test)]
     if std::env::var_os("ALKAHEST_DSOLVE_TRACE").is_some() {
@@ -350,6 +345,7 @@ pub(super) fn solve_x_absent(
         }
     }
     let mut implicit: Option<DsolveBranch> = None;
+    let mut why: Option<DsolveError> = None;
     for b in branches {
         let Some(p_of_y) = b.y_of_x() else {
             continue;
@@ -363,11 +359,8 @@ pub(super) fn solve_x_absent(
         );
         let big_i = match integrate_or_decline(integrand, input.y, pool) {
             Ok(v) => v,
-            Err(_e) => {
-                #[cfg(test)]
-                if std::env::var_os("ALKAHEST_DSOLVE_TRACE").is_some() {
-                    eprintln!("X_ABSENT ∫dy/p failed: {_e}");
-                }
+            Err(e) => {
+                why.get_or_insert(e);
                 continue;
             }
         };
@@ -386,30 +379,47 @@ pub(super) fn solve_x_absent(
         // Explicit: invert I(y) = x + C₂.
         if let Some(y) = invert_for(big_i, input.y, target, pool) {
             let y = simp(y, pool);
-            if !contains(y, input.y, pool) && residual_is_zero(input, y, &constants, pool).is_ok() {
-                return Ok(Some(vec![DsolveBranch::explicit(
-                    y,
-                    constants,
-                    "autonomous_x_absent",
-                )]));
+            if !contains(y, input.y, pool) {
+                match residual_is_zero(input, y, &constants, pool) {
+                    Ok(()) => {
+                        return Outcome::Solved(DsolveBranch::explicit(
+                            y,
+                            constants,
+                            "autonomous_x_absent",
+                        ))
+                    }
+                    Err(e) => {
+                        why.get_or_insert(e);
+                    }
+                }
             }
         }
         if implicit.is_none() {
             let relation = simp(sub(big_i, target, pool), pool);
-            if second_order_implicit_is_zero(input, relation, &constants, pool).is_ok() {
-                implicit = Some(DsolveBranch::implicit(
-                    relation,
-                    constants,
-                    "autonomous_x_absent",
-                ));
+            match second_order_implicit_is_zero(input, relation, &constants, pool) {
+                Ok(()) => {
+                    implicit = Some(DsolveBranch::implicit(
+                        relation,
+                        constants,
+                        "autonomous_x_absent",
+                    ))
+                }
+                Err(e) => {
+                    why.get_or_insert(e);
+                }
             }
         }
     }
     if let Some(b) = implicit {
-        return Ok(Some(vec![b]));
+        return Outcome::Solved(b);
     }
-    gen.rollback(mark, pool);
-    Ok(None)
+    Outcome::Declined(why.unwrap_or_else(|| {
+        DsolveError::Unsupported(
+            "x absent: the first-order equation for p(y) = y' has no explicit, non-zero \
+             solution"
+                .to_string(),
+        )
+    }))
 }
 
 /// Solve `h(y) = target` for `y` when `y` occurs once in `h`, peeling one

@@ -1943,3 +1943,124 @@ fn clairaut_is_not_reported_parametrically() {
     let input = input.with_equation(eq);
     assert!(dsolve_parametric(&input, &p).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// Second-order cascade: declines carry their reason, one route's failure does
+// not end the cascade, failed routes release their constants
+// ---------------------------------------------------------------------------
+
+fn decline_of(order: usize, src: &str) -> DsolveError {
+    let pool = ExprPool::new();
+    let input = super::corpus::build_ode(order, src, &pool).expect("corpus source parses");
+    match solve_all(&input, &pool) {
+        Ok(r) => panic!(
+            "`{src}` was expected to decline, got {}",
+            r.solutions[0].render(&pool)
+        ),
+        Err(e) => e,
+    }
+}
+
+/// Euler–Cauchy recognises `x²y'' − 2y = e^{x²}`, but variation of parameters
+/// on its basis needs `∫ e^{x²}/x³`, which is not elementary. That `Err` used
+/// to end the whole second-order solve; it is now one route's decline, and the
+/// weighted-polynomial route closes the equation. Its constants are `C1, C2`:
+/// the two Euler–Cauchy spent are released.
+#[test]
+fn a_failed_route_does_not_end_the_second_order_cascade() {
+    let (pool, input, sol) = solve_src(2, "x^2*ypp - 2*y - exp(x^2)");
+    assert_eq!(sol.method, "weighted_polynomial_solution");
+    let names: Vec<String> = sol
+        .constants
+        .iter()
+        .map(|c| pool.display(*c).to_string())
+        .collect();
+    assert_eq!(names, ["C1", "C2"], "{}", sol.render(&pool));
+    assert_verifies(&input, &sol, &pool);
+}
+
+/// A nonlinear equation whose `y`-absent reduction is recognised and then
+/// fails on its quadrature used to report only "not linear in y and its
+/// derivatives". The route that recognised it is named, with its reason.
+#[test]
+fn nonlinear_second_order_decline_names_the_route() {
+    let e = decline_of(2, "ypp - exp(x^2)*yp^2");
+    let msg = e.to_string();
+    assert!(msg.contains("y_absent:"), "{msg}");
+    assert!(msg.contains("did not close"), "{msg}");
+}
+
+/// Linear, variable-coefficient, no route closes: every recognising route's
+/// reason is in the error, instead of "no first solution was found for
+/// reduction of order" — which was false whenever one had been.
+#[test]
+fn second_order_linear_decline_lists_each_route() {
+    let e = decline_of(2, "x^2*ypp - 2*y - exp(x)*sin(x)");
+    let msg = e.to_string();
+    assert!(msg.contains("euler_cauchy:"), "{msg}");
+    assert!(msg.contains("reduction_of_order:"), "{msg}");
+    assert!(!msg.contains("no first solution was found"), "{msg}");
+}
+
+/// A higher-order Euler–Cauchy equation whose forcing does not integrate was
+/// told it is "supported only in Euler–Cauchy form" — it is in that form.
+#[test]
+fn higher_order_euler_cauchy_decline_says_why() {
+    let e = decline_of(3, "x^3*yppp - exp(x^2)");
+    let msg = e.to_string();
+    assert!(msg.contains("euler_cauchy:"), "{msg}");
+    assert!(!msg.contains("supported only in Euler"), "{msg}");
+}
+
+/// The cascade releases what a declining class allocated, and keeps what the
+/// answering class allocated.
+#[test]
+fn cascade_attempt_rolls_back_a_declined_class() {
+    use super::cascade::{Cascade, Outcome};
+    let (p, x, y) = setup();
+    let (input, _, _) = OdeInput::second_order(x, y, &p);
+    let mut gen = ConstGen::new(&input, &p);
+    let mut cascade = Cascade::new("none", "declined");
+    let declined = cascade.attempt("first", &mut gen, &p, |gen| {
+        let _ = (gen.fresh(&p), gen.fresh(&p));
+        Outcome::Declined(DsolveError::Unsupported("no".into()))
+    });
+    assert!(declined.is_none());
+    let solved = cascade
+        .attempt("second", &mut gen, &p, |gen| {
+            let c = gen.fresh(&p);
+            Outcome::Solved(DsolveBranch::explicit(c, vec![c], "second"))
+        })
+        .expect("second class answers");
+    assert_eq!(p.display(solved[0].constants[0]).to_string(), "C1");
+}
+
+// ---------------------------------------------------------------------------
+// Proof status
+// ---------------------------------------------------------------------------
+
+#[test]
+fn proof_status_reports_a_symbolic_certificate() {
+    let (pool, input, sol) = solve_src(2, "ypp + y");
+    assert_eq!(sol.proof(&input, &pool), DsolveProof::Symbolic);
+    let plain = dsolve(&input, &pool).expect("solves");
+    assert_eq!(
+        plain.solutions[0].proof(&input, &pool),
+        DsolveProof::Symbolic
+    );
+}
+
+/// `y'' + y = tan x`: the variation-of-parameters answer carries
+/// `log(sec x + tan x)`-type terms whose residual the simplifier does not close
+/// to `0`; the gate accepted it on sampled residuals, and the status says so
+/// rather than letting it pass for a proof.
+#[test]
+fn proof_status_reports_acceptance_by_sampling() {
+    let (pool, input, sol) = solve_src(2, "ypp + y - tan(x)");
+    assert_eq!(sol.proof(&input, &pool), DsolveProof::Sampled);
+    assert!(!super::verify::certifies_symbolically(
+        &input,
+        explicit_of(&sol),
+        &pool
+    ));
+}
