@@ -1,6 +1,6 @@
 # Contributing to Alkahest
 
-Open work is tracked in [`ROADMAP.md`](ROADMAP.md) and GitHub issues. Changes are added to [`CHANGELOG`](CHANGELOG.md) after implementation.
+Open work is tracked in [`ROADMAP.md`](ROADMAP.md) and GitHub issues. User-visible changes are summarised in [`RELEASE_NOTES.md`](RELEASE_NOTES.md) (see [Release notes](#release-notes) below).
 
 ## Using AI for development
 
@@ -150,17 +150,36 @@ Why the split falls there:
 
 `tests/test_accessor_convention.py` enforces this. It pins the converted accessors at runtime and statically scans `alkahest-py/src/lib.rs` for zero-argument scalar-returning methods; if a new one is genuinely doing real work, add it to `REAL_WORK_EXEMPTIONS` there with a one-line reason. A handful of pre-3.8.0 getters return small collections (`AsymptoticReport.terms`, `CertifiedSolution.coordinates`, `PositivityCertificate.log`, …); they are grandfathered, not precedent.
 
-Changing an existing accessor's form is a **breaking change**: record it in `CHANGELOG.md` under the release's "Behaviour changes to plan for" with a before/after line, and update every caller in `tests/`, `examples/`, `benchmarks/`, `docs/mdbook/`, `alkahest-skill/alkahest.md` and the `.pyi` stubs.
+Changing an existing accessor's form is a **breaking change**: say so in the PR body's "Release note" section with a before/after line (the release PR carries it into `RELEASE_NOTES.md` as a behaviour change), and update every caller in `tests/`, `examples/`, `benchmarks/`, `docs/mdbook/`, `alkahest-skill/alkahest.md` and the `.pyi` stubs.
 
 ## Pull requests
 
 - Keep PRs focused on one item from `ROADMAP.md` or one issue.
 - Tier-1 CI must be green before review: unit tests, lightweight proptest/hypothesis, clippy, ruff, the silent-error gate (`pytest tests/silent_errors/`), and ASan scoped to the `alkahest-cas` package. ASan runs on a pull request only when the change touches the unsafe/FFI surface (the `asan` list in `.github/workflows/changes.yml`); add the `run-asan` label and push to force it. In the merge queue it runs for any Rust change, and it always runs on `main`. Note what that job is *not*: it runs `cargo +nightly test -p alkahest-cas`, i.e. the crate **below** the FFI boundary, with `LSAN_OPTIONS=detect_leaks=0`. No sanitizer runs `pytest`, so a leak, UAF or data race that only appears through PyO3 is not caught by CI — see [`TESTING.md` §3](TESTING.md#3-memory-safety--sanitizers). For the concurrency half of that gap the substitute is `tests/test_parallel_threadsafety.py` (invariant checks across real Python threads on a shared `ExprPool`) plus the nightly `tsan` shard, which since 3.8.0 actually builds `--features parallel` and runs `alkahest-core/tests/parallel_stress.rs`.
-- Semver is enforced automatically — `cargo semver-checks` runs on every PR and will fail if a stable API breaks.
+- Semver is enforced automatically. `cargo semver-checks check-release -p alkahest-cas --baseline-rev origin/main` runs on every PR (all features enabled) and fails on a breaking change to **any** public item of the `alkahest-cas` crate, not only to `alkahest_cas::stable`: removing or renaming a `pub` item, changing a signature, or changing the fields of a `pub` struct all fail it. Evolve the public API additively, and use `pub(crate)` for internals. On the Python side, `scripts/check_api_freeze.py` requires `alkahest.__all__` to be append-only against `main`.
+- Every PR body carries a **`## Release note`** section: one to three user-facing bullets (new capability, behaviour change with before/after, notable fix), or `None` for internal changes. See [Release notes](#release-notes).
 - New stable API additions go into `alkahest_cas::stable` and `alkahest.__all__`; experimental additions go into `alkahest_cas::experimental` and `alkahest.experimental`.
 - Add `[skip ci]` at the end of commit messages if changes cannot possibly effect CI.
   (Rarely needed now: website-, playground- and Markdown-only changes already
   skip the Rust/Python jobs — see the table at the top of `.github/workflows/ci.yml`.)
+
+## Release notes
+
+[`RELEASE_NOTES.md`](RELEASE_NOTES.md) replaces the old `CHANGELOG.md` (removed
+after 3.15.1; it is still in git history). It holds one short section per
+release, newest first, each a handful of user-facing bullets: new
+capabilities, behaviour changes to plan for, notable fixes. Per-PR detail —
+measurements, design notes, the list of cases a fix covers — belongs in the PR
+body, not in this file.
+
+- Feature PRs do not edit `RELEASE_NOTES.md` (concurrent edits to one file
+  were a constant source of conflicts); they put their bullets in the PR
+  body's `## Release note` section.
+- The `## Unreleased` section at the top is refreshed from those PR notes by
+  a maintainer between releases, and by the release PR, which condenses it
+  into at most about eight bullets and renames it `## X.Y.Z — YYYY-MM-DD`.
+- The release workflow copies that section into the GitHub Release body
+  (`.github/scripts/release_notes_section.py`).
 
 ## Merge queue
 

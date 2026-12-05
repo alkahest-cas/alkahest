@@ -1472,3 +1472,47 @@ class PdeError(AlkahestError):
         span: tuple[int, int] | None = None,
     ):
         super().__init__(message, code=code, remediation=remediation, span=span)
+
+
+# ---------------------------------------------------------------------------
+# Native-only classes
+# ---------------------------------------------------------------------------
+# These are raised only by the extension, and no pure-Python code needs a
+# keyword-constructor wrapper for them. A hand-written wrapper here would be a
+# *different* class from the one the extension raises, so that
+# ``except alkahest.exceptions.FexError`` would miss a native raise. Instead the
+# native class itself is bound, so ``alkahest.exceptions.FexError is
+# alkahest.FexError``. ``scripts/check_error_codes.py`` reads this tuple.
+# (``ArithmeticError`` is left out on purpose: binding it here would shadow the
+# builtin for anyone who star-imports this module.)
+_NATIVE_REEXPORTS = (
+    "CharacterError",
+    "CodingError",
+    "FexError",
+    "FiniteFieldError",
+    "FunctionFieldError",
+    "LatticeGeometryError",
+    "LinprogError",
+    "ManyBodyError",
+    "NcError",
+    "NumberFieldError",
+    "SpecialFunctionError",
+    "TensorError",
+    "ThetaError",
+    "UnitError",
+)
+
+
+def _bind_native_reexports() -> None:
+    try:
+        from . import alkahest as native
+    except ImportError:  # pragma: no cover - pure-Python fallback (no extension)
+        return
+    for name in _NATIVE_REEXPORTS:
+        cls = getattr(native, name, None)
+        if cls is not None:
+            globals()[name] = cls
+
+
+_bind_native_reexports()
+del _bind_native_reexports

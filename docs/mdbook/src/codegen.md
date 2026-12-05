@@ -107,7 +107,7 @@ per loop iteration** with `f64x2` SIMD when every node is arithmetic, a power
 or a one-argument math function. The results are bitwise identical to the
 scalar loop; `ALKAHEST_JIT_SIMD=0` disables it. With the blocked Horner chains
 and common-pair elimination, expanded `(1+x+y)^20` (231 terms) evaluates in
-about 35 ns per point on one Zen 2 core (CHANGELOG, 3.15.0).
+about 35 ns per point on one Zen 2 core ([3.15.0 changelog](https://github.com/alkahest-cas/alkahest/blob/v3.15.0/CHANGELOG.md#3150--2026-11-27)).
 
 ### Real values through complex intermediates
 

@@ -42,7 +42,7 @@ def test_definite_integral_through_interior_pole_raises(pool, x):
 
     Naively applying the power rule gives F(x) = -1/x, so F(1) - F(-1) = -2 —
     a clean, plausible, WRONG number with no indication anything is wrong.
-    Fixed pre-3.7.0 (see CHANGELOG); this locks the fix in as a regression
+    Fixed pre-3.7.0; this locks the fix in as a regression
     test rather than relying on it only being exercised in agent-benchmark.
     """
     with pytest.raises(ak.IntegrationError) as excinfo:
