@@ -675,7 +675,11 @@ fn blocks_in(e: ExprId, blocks: &[JointBlock], pool: &ExprPool) -> Vec<usize> {
     blocks
         .iter()
         .enumerate()
-        .filter(|(_, b)| b.vars().iter().any(|&v| dists::contains(e, v, pool)))
+        .filter(|(_, b)| {
+            b.vars()
+                .iter()
+                .any(|&v| crate::kernel::subs::mentions_var(e, v, pool))
+        })
         .map(|(i, _)| i)
         .collect()
 }
@@ -869,7 +873,7 @@ impl<'a> Engine<'a> {
                     };
                     for p in parts {
                         let present: Vec<usize> = (0..d)
-                            .filter(|&i| dists::contains(p, vars[i], pool))
+                            .filter(|&i| crate::kernel::subs::mentions_var(p, vars[i], pool))
                             .collect();
                         match present.as_slice() {
                             [] => c.push(p),
@@ -953,7 +957,7 @@ fn linear_coefficient(term: ExprId, v: ExprId, pool: &ExprPool) -> Option<ExprId
     for a in args {
         if a == v && !found {
             found = true;
-        } else if dists::contains(a, v, pool) {
+        } else if crate::kernel::subs::mentions_var(a, v, pool) {
             return None;
         } else {
             rest.push(a);

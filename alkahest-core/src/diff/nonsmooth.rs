@@ -36,26 +36,6 @@ pub(crate) fn is_nonsmooth_name(name: &str) -> bool {
     )
 }
 
-fn children(data: &ExprData) -> Vec<ExprId> {
-    match data {
-        ExprData::Symbol { .. }
-        | ExprData::Integer(_)
-        | ExprData::Rational(_)
-        | ExprData::Float(_) => vec![],
-        ExprData::Add(a) | ExprData::Mul(a) => a.clone(),
-        ExprData::Pow { base, exp } => vec![*base, *exp],
-        ExprData::Func { args, .. } | ExprData::Predicate { args, .. } => args.clone(),
-        ExprData::Piecewise { branches, default } => {
-            let mut v: Vec<ExprId> = branches.iter().flat_map(|&(c, x)| [c, x]).collect();
-            v.push(*default);
-            v
-        }
-        ExprData::Forall { body, .. } | ExprData::Exists { body, .. } => vec![*body],
-        ExprData::BigO(a) => vec![*a],
-        ExprData::RootSum { poly, body, .. } => vec![*poly, *body],
-    }
-}
-
 fn sub(a: ExprId, b: ExprId, pool: &ExprPool) -> ExprId {
     pool.add(vec![a, pool.mul(vec![pool.integer(-1_i32), b])])
 }
@@ -81,7 +61,11 @@ pub fn nonsmooth_side_conditions(expr: ExprId, var: ExprId, pool: &ExprPool) -> 
         }
         let data = pool.get(e);
         if let ExprData::Func { name, args } = &data {
-            if is_nonsmooth_name(name) && args.iter().any(|&a| mentions(a, var, pool)) {
+            if is_nonsmooth_name(name)
+                && args
+                    .iter()
+                    .any(|&a| crate::kernel::subs::mentions_var(a, var, pool))
+            {
                 let conds: Vec<ExprId> = match name.as_str() {
                     "abs" | "sign" => vec![args[0]],
                     "floor" | "ceil" => vec![frac_part(args[0], pool)],
@@ -109,13 +93,9 @@ pub fn nonsmooth_side_conditions(expr: ExprId, var: ExprId, pool: &ExprPool) -> 
                 }
             }
         }
-        stack.extend(children(&data));
+        stack.extend(data.children());
     }
     out
-}
-
-fn mentions(e: ExprId, var: ExprId, pool: &ExprPool) -> bool {
-    crate::kernel::subs::mentions_var(e, var, pool)
 }
 
 fn half(pool: &ExprPool) -> ExprId {

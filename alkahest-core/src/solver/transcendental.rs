@@ -1565,23 +1565,10 @@ fn has_transcendental(expr: ExprId, var: ExprId, pool: &ExprPool, depth: usize) 
     })
 }
 
-/// Does `expr` syntactically contain `var`?
-fn contains_var(expr: ExprId, var: ExprId, pool: &ExprPool, depth: usize) -> bool {
-    if expr == var {
-        return true;
-    }
-    if depth > MAX_DEPTH {
-        return true; // conservative
-    }
-    pool.with(expr, |d| match d {
-        ExprData::Add(a) | ExprData::Mul(a) | ExprData::Func { args: a, .. } => {
-            a.iter().any(|&x| contains_var(x, var, pool, depth + 1))
-        }
-        ExprData::Pow { base, exp } => {
-            contains_var(*base, var, pool, depth + 1) || contains_var(*exp, var, pool, depth + 1)
-        }
-        _ => false,
-    })
+/// Does `var` occur free in `expr`? (`mentions_var`; the call sites keep the
+/// depth argument until the open solver-report PR, which edits them, lands.)
+fn contains_var(expr: ExprId, var: ExprId, pool: &ExprPool, _depth: usize) -> bool {
+    crate::kernel::subs::mentions_var(expr, var, pool)
 }
 
 /// If `expr` is affine in `var` (i.e. `a·var + b` where `a`, `b` are free of
