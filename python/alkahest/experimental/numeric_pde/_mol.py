@@ -2298,11 +2298,13 @@ class MolSystem:
                     gmres_restart=gmres_restart,
                     gmres_max_iters=gmres_max_iters,
                 )
+            except NumericPdeError as exc:
+                # The native integrator's typed refusal of a DAE of index > 1.
+                if exc.code != "E-PDE-369":
+                    raise
+                raise self._index_error(str(exc)) from exc
             except RuntimeError as exc:
-                msg = str(exc)
-                if "index > 1" in msg:
-                    raise self._index_error(msg) from exc
-                raise _err("E-PDE-368", f"integration failed: {msg}") from exc
+                raise _err("E-PDE-368", f"integration failed: {exc}") from exc
             y = np.frombuffer(yy, dtype="<f8").reshape(len(tt), self.n_states).copy()
             stats = dict(stats)
             stats["band"] = band

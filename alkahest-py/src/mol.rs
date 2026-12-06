@@ -21,8 +21,27 @@ use crate::{array_view, extract_expr_in, jit_compile_error_to_py, PyExpr, PyExpr
 fn mol_err(e: MolError) -> PyErr {
     match e {
         MolError::Integration(m) => PyRuntimeError::new_err(m),
+        MolError::DaeIndex(m) => dae_index_err(m),
         other => PyValueError::new_err(other.to_string()),
     }
+}
+
+/// `NumericPdeError` (`E-PDE-369`, a pure-Python class) for a DAE of index
+/// > 1, so `method_of_lines` can recognise it by its code.
+fn dae_index_err(message: String) -> PyErr {
+    Python::attach(|py| {
+        let build = || -> PyResult<PyErr> {
+            let cls = py
+                .import("alkahest.exceptions")?
+                .getattr("NumericPdeError")?;
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("code", "E-PDE-369")?;
+            Ok(PyErr::from_value(
+                cls.call((message.clone(),), Some(&kwargs))?,
+            ))
+        };
+        build().unwrap_or_else(|e| e)
+    })
 }
 
 fn get<'py>(d: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {

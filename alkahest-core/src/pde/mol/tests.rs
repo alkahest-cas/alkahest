@@ -688,3 +688,81 @@ fn invalid_solver_options_are_refused() {
         assert!(matches!(r, Err(MolError::BadArgument(_))), "{so:?}");
     }
 }
+
+#[test]
+fn rk45_rejection_of_a_step_cut_to_an_output_time_shrinks_the_cut_step() {
+    // A huge initial step is cut to land on t = 0.05, and that cut step is
+    // rejected.  The retry must be shorter than the cut step: then the run is
+    // the same as one that started with the cut step itself.  Shrinking the
+    // controller's (uncut) step instead retried the same 0.05 step, with the
+    // same error, until the uncut step fell below it.
+    let p = heat_program(8, true);
+    let y0 = exact_heat(8, 0.0);
+    let run = |h0: f64| {
+        let opts = MolIntegrateOptions {
+            method: MolMethod::Rk45,
+            rtol: 1e-8,
+            atol: 1e-10,
+            h0: Some(h0),
+            ..Default::default()
+        };
+        integrate(&p, 0.0, &y0, &[0.05], &opts).unwrap()
+    };
+    let cut = run(1e6);
+    let exact = run(0.05);
+    assert!(exact.stats.rejected >= 1, "{:?}", exact.stats);
+    assert_eq!(cut.stats, exact.stats);
+    assert_eq!(bits(&cut.y), bits(&exact.y));
+}
+
+#[test]
+fn bdf_reports_an_index_two_dae_as_a_typed_error() {
+    // y' = z, 0 = y - 1: the constraint does not involve z (index 2).
+    let pool = ExprPool::new();
+    let (y, z) = (
+        pool.symbol("y", Domain::Real),
+        pool.symbol("z", Domain::Real),
+    );
+    let inputs = vec![
+        MolInput::Field {
+            field: 0,
+            offset: vec![0],
+        },
+        MolInput::Field {
+            field: 1,
+            offset: vec![0],
+        },
+    ];
+    let mk = |e, jac: Vec<ExprId>, target| MolKernelOp {
+        kernel: Arc::new(compile_many(&[e], &[y, z], &pool).unwrap()),
+        inputs: inputs.clone(),
+        target,
+        region: vec![(0, 1)],
+        jac_kernel: Some(Arc::new(compile_many(&jac, &[y, z], &pool).unwrap())),
+        jac_inputs: vec![0, 1],
+    };
+    let zero = pool.integer(0_i32);
+    let one = pool.integer(1_i32);
+    let ky = mk(z, vec![zero, one], MolTarget::Rhs(0));
+    let kz = mk(
+        pool.add(vec![y, pool.integer(-1_i32)]),
+        vec![one, zero],
+        MolTarget::Rhs(1),
+    );
+    let p = MolProgram::new(
+        vec![1],
+        2,
+        vec![],
+        vec![(0, 0), (1, 0)],
+        vec![false, true],
+        vec![MolOp::Kernel(ky), MolOp::Kernel(kz)],
+    )
+    .unwrap();
+    let opts = MolIntegrateOptions {
+        method: MolMethod::Bdf,
+        ..Default::default()
+    };
+    let e = integrate(&p, 0.0, &[1.0, 0.0], &[1.0], &opts).unwrap_err();
+    assert!(matches!(e, MolError::DaeIndex(_)), "{e:?}");
+    assert!(e.to_string().contains("index > 1"), "{e}");
+}
