@@ -6852,9 +6852,16 @@ fn fps_error_to_py(e: CoreFpsError) -> PyErr {
 /// independent variable `x`, the unknown `y`, and the derivative symbols
 /// `derivs` (`derivs[0] = y'`, …). Returns a list of solution dicts with keys
 /// `y_of_x` (the `Expr` for `y(x)`), `constants` (list of `Expr`), `method`,
-/// `side_conditions` (list of `str`) and `notes` (list of `str`), and — for
-/// first-order classes that can answer implicitly — `form` and
-/// `implicit_relation`.
+/// `side_conditions` (list of `str`) and `notes` (list of `str`),
+/// `verification`, and — for first-order classes that can answer implicitly —
+/// `form` and `implicit_relation`.
+///
+/// `verification` says how the answer was established: `"symbolic"` when its
+/// residual (the equation with the answer substituted) simplifies to `0` — a
+/// proof modulo the simplifier's rewrite rules — and `"sampled"` when it does
+/// not, and the answer was accepted because sampled residuals vanish — strong
+/// numerical evidence, not a proof.
+/// (Parametric answers, below, carry no `verification` key.)
 ///
 /// `form` is `"explicit"` or `"implicit"`. A separable or exact equation often
 /// has no closed form for `y`; the answer is then the relation
@@ -6902,7 +6909,7 @@ fn py_dsolve(
     // equation is written with `y(x)` and `Derivative(y(x), x, …)`.  Replace
     // them by symbols for the solver and map an implicit answer back.
     let mut back: HashMap<ExprId, ExprId> = HashMap::new();
-    let report = {
+    let (report, input) = {
         let pool = pool_py.borrow(py);
         let input = if derivs_given {
             CoreOdeInput {
@@ -6919,7 +6926,7 @@ fn py_dsolve(
         guard_depth_all(&pool.inner, &input.derivs)?;
         let ctx = assumptions.as_ref().map_or(&empty, |a| &a.inner);
         match core_dsolve_with(&input, ctx, &pool.inner) {
-            Ok(r) => r,
+            Ok(r) => (r, input),
             // Lagrange's equation has a parametric general solution only;
             // offer it when no explicit/implicit class answered.
             Err(e) if input.derivs.len() == 1 => {
@@ -6940,9 +6947,19 @@ fn py_dsolve(
         .iter()
         .map(|c| render_side_condition_or_depth(&pool.inner, c))
         .collect();
+    let verification: Vec<&'static str> = report
+        .branches
+        .iter()
+        .map(|b| match b.proof(&input, &pool.inner) {
+            alkahest_core::ode::dsolve::DsolveProof::Symbolic => "symbolic",
+            // `Sampled`, and any stronger certificate added later: reporting
+            // less than was established is the safe direction.
+            _ => "sampled",
+        })
+        .collect();
     drop(pool);
     let out = PyList::empty(py);
-    for sol in report.branches {
+    for (sol, verification) in report.branches.into_iter().zip(verification) {
         let d = PyDict::new(py);
         let wrap = |id| {
             PyExpr {
@@ -6983,6 +7000,7 @@ fn py_dsolve(
         }
         d.set_item("constants", consts)?;
         d.set_item("method", sol.method)?;
+        d.set_item("verification", verification)?;
         d.set_item("side_conditions", conditions.clone())?;
         d.set_item("notes", report.notes.clone())?;
         out.append(d)?;
