@@ -1525,11 +1525,3 @@ impl DetSys {
         }
     }
 }
-
-/// Children of a node (re-export for sibling modules).
-#[allow(dead_code)]
-pub(crate) fn children(n: ExprId, pool: &ExprPool) -> Vec<ExprId> {
-    let mut v = Vec::new();
-    push_children(n, pool, &mut v);
-    v
-}

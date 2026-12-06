@@ -189,7 +189,7 @@ fn polynomial_coefficients(f: ExprId, x: ExprId, pool: &ExprPool) -> Option<Vec<
         if depth > 16 {
             return None;
         }
-        if !dists::contains(e, x, pool) {
+        if !crate::kernel::subs::mentions_var(e, x, pool) {
             return Some(vec![e]);
         }
         if e == x {
@@ -580,7 +580,7 @@ fn split_constant(term: ExprId, z: ExprId, pool: &ExprPool) -> (ExprId, ExprId) 
     let mut kernels = Vec::new();
     let mut exp_args = Vec::new();
     for fct in factors {
-        if !dists::contains(fct, z, pool) {
+        if !crate::kernel::subs::mentions_var(fct, z, pool) {
             constants.push(fct);
             continue;
         }
@@ -838,7 +838,7 @@ fn affine_decomposition(
         let present: Vec<usize> = vars
             .iter()
             .enumerate()
-            .filter(|(_, &v)| dists::contains(term, v, pool))
+            .filter(|(_, &v)| crate::kernel::subs::mentions_var(term, v, pool))
             .map(|(i, _)| i)
             .collect();
         match present.as_slice() {

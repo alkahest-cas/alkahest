@@ -658,7 +658,7 @@ fn mul_with_scale_factor(
         let is_scale = match pool.get(fac) {
             ExprData::Func { name, args } if name == "log" && args.len() == 1 => args[0] == var,
             ExprData::Func { name, args } if name == "exp" && args.len() == 1 => {
-                depends_on(args[0], var, pool)
+                crate::kernel::subs::mentions_var(args[0], var, pool)
             }
             _ => false,
         };
@@ -699,12 +699,6 @@ fn mul_with_scale_factor(
             .map(|expr| AsymptoticTerm { expr })
             .collect(),
     }))
-}
-
-fn depends_on(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
-    // Shared memoised walker: linear on DAG-shared inputs, and it descends into
-    // `Piecewise`/`Predicate`/`RootSum`/`BigO`/quantifiers (bound variables shadow).
-    crate::kernel::subs::mentions_var(expr, var, pool)
 }
 
 // ---------------------------------------------------------------------------

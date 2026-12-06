@@ -529,7 +529,6 @@ pub(crate) fn mentions_var(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
             return true;
         }
         pool.with(node, |data| match data {
-            ExprData::Add(xs) | ExprData::Mul(xs) => stack.extend_from_slice(xs),
             ExprData::Func { name, args } if is_func_binder_data(name, args, pool) => {
                 // Binder: the body (args[0]) only when the bound variable
                 // (args[1]) is not `var`; the other arguments are free.
@@ -537,20 +536,6 @@ pub(crate) fn mentions_var(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
                     stack.push(args[0]);
                 }
                 stack.extend_from_slice(&args[2..]);
-            }
-            ExprData::Func { args, .. } | ExprData::Predicate { args, .. } => {
-                stack.extend_from_slice(args)
-            }
-            ExprData::Pow { base, exp } => {
-                stack.push(*base);
-                stack.push(*exp);
-            }
-            ExprData::Piecewise { branches, default } => {
-                for &(c, v) in branches {
-                    stack.push(c);
-                    stack.push(v);
-                }
-                stack.push(*default);
             }
             ExprData::RootSum {
                 poly,
@@ -567,14 +552,46 @@ pub(crate) fn mentions_var(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
                     stack.push(*body);
                 }
             }
-            ExprData::BigO(a) => stack.push(*a),
-            ExprData::Symbol { .. }
-            | ExprData::Integer(_)
-            | ExprData::Rational(_)
-            | ExprData::Float(_) => {}
+            other => other.for_each_child(|c| stack.push(c)),
         });
     }
     false
+}
+
+/// Call `f` on every distinct node reachable from `expr`, each once, in
+/// depth-first pre-order with children left to right, through every child
+/// [`ExprData::for_each_child`] lists: `Piecewise` conditions, binder
+/// variables and bodies included.
+///
+/// Iterative with a visited set, so linear in the DAG size and safe on deep
+/// chains. The one shared "every symbol / every node" walk: a partial
+/// `Add`/`Mul`/`Pow`/`Func` walk misses what sits inside a `Piecewise`.
+pub(crate) fn for_each_node(expr: ExprId, pool: &ExprPool, mut f: impl FnMut(ExprId, &ExprData)) {
+    let mut seen: crate::kernel::IdSet = Default::default();
+    let mut stack: Vec<ExprId> = vec![expr];
+    while let Some(node) = stack.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        pool.with(node, |data| {
+            f(node, data);
+            let mark = stack.len();
+            data.for_each_child(|c| stack.push(c));
+            stack[mark..].reverse();
+        });
+    }
+}
+
+/// The distinct symbols reachable from `expr` (see [`for_each_node`]), in
+/// first-reached order. Bound variables are included.
+pub(crate) fn symbols_in(expr: ExprId, pool: &ExprPool) -> Vec<ExprId> {
+    let mut out = Vec::new();
+    for_each_node(expr, pool, |id, d| {
+        if matches!(d, ExprData::Symbol { .. }) {
+            out.push(id);
+        }
+    });
+    out
 }
 
 /// Whether `Func(name, args)` is one of the binder heads `Sum(body, k, lo,

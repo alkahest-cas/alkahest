@@ -289,14 +289,11 @@ pub(crate) fn settled_nonzero(e: ExprId, pool: &ExprPool) -> bool {
 }
 
 fn has_free_symbol(expr: ExprId, pool: &ExprPool) -> bool {
-    pool.with(expr, |d| match d {
-        ExprData::Symbol { .. } => true,
-        ExprData::Add(args) | ExprData::Mul(args) | ExprData::Func { args, .. } => {
-            args.iter().any(|&a| has_free_symbol(a, pool))
-        }
-        ExprData::Pow { base, exp } => has_free_symbol(*base, pool) || has_free_symbol(*exp, pool),
-        _ => false,
-    })
+    let mut any = false;
+    crate::kernel::subs::for_each_node(expr, pool, |_, d| {
+        any |= matches!(d, ExprData::Symbol { .. });
+    });
+    any
 }
 
 fn status_of(pool: &ExprPool, e: ExprId, depth: u32) -> ZeroStatus {

@@ -112,7 +112,7 @@
 //! parameter values from the same [`parameter_env`].
 
 use super::{contains, ddx, simp, subs1, DsolveError, OdeInput};
-use crate::eval::symbols::{collect_free_symbols, constant_value_of, walk_symbols};
+use crate::eval::symbols::{collect_free_symbols, constant_value_of};
 use crate::kernel::{ExprData, ExprId, ExprPool};
 use std::collections::HashMap;
 use std::fmt;
@@ -481,11 +481,9 @@ fn param_names(params: &[ExprId], pool: &ExprPool) -> String {
 /// The real [`eval`] has no value for it, so such a residual is unevaluable to
 /// the real sampler however its parameters are bound.
 fn mentions_imaginary_unit(expr: ExprId, pool: &ExprPool) -> bool {
-    let mut found = false;
-    walk_symbols(expr, pool, &mut |s, pool| {
-        found |= pool.is_imaginary_unit(s);
-    });
-    found
+    crate::kernel::subs::symbols_in(expr, pool)
+        .into_iter()
+        .any(|s| pool.is_imaginary_unit(s))
 }
 
 /// Substitute the candidate into the equation.

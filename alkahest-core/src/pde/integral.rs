@@ -41,10 +41,6 @@ fn is_symbol(e: ExprId, pool: &ExprPool) -> bool {
     pool.with(e, |d| matches!(d, ExprData::Symbol { .. }))
 }
 
-fn mentions(e: ExprId, v: ExprId, pool: &ExprPool) -> bool {
-    symbols_of(e, pool).contains(&v)
-}
-
 /// `∫_{lo}^{hi} body dt`.
 ///
 /// # Errors
@@ -63,7 +59,9 @@ pub fn integral(
             pool.display(t)
         )));
     }
-    if mentions(lo, t, pool) || mentions(hi, t, pool) {
+    if crate::kernel::subs::mentions_var(lo, t, pool)
+        || crate::kernel::subs::mentions_var(hi, t, pool)
+    {
         return Err(PdeError::MalformedIntegral(format!(
             "a bound of the integral over {} mentions {}",
             pool.display(t),
@@ -157,7 +155,7 @@ where
         if v == x {
             return Some(Ok(body));
         }
-        if !mentions(body, v, pool) {
+        if !crate::kernel::subs::mentions_var(body, v, pool) {
             return Some(Ok(zero));
         }
         return Some(d(body).map(|db| {
@@ -176,17 +174,17 @@ where
         crate::kernel::subs::subs(b, &m, pool)
     };
     let r = (|| -> Result<ExprId, E> {
-        if mentions(hi, v, pool) {
+        if crate::kernel::subs::mentions_var(hi, v, pool) {
             let dh = d(hi)?;
             terms.push(pool.mul(vec![at(body, hi), dh]));
         }
-        if mentions(lo, v, pool) {
+        if crate::kernel::subs::mentions_var(lo, v, pool) {
             let dl = d(lo)?;
             terms.push(pool.mul(vec![pool.integer(-1), at(body, lo), dl]));
         }
-        if t != v && mentions(body, v, pool) {
+        if t != v && crate::kernel::subs::mentions_var(body, v, pool) {
             // Rename t away from v so it cannot capture it.
-            let (b2, t2) = if mentions(v, t, pool) {
+            let (b2, t2) = if crate::kernel::subs::mentions_var(v, t, pool) {
                 let nt = fresh_dummy("_t", &[body, v], pool);
                 let mut m = HashMap::new();
                 m.insert(t, nt);
@@ -353,7 +351,7 @@ fn split_term(x: ExprId, pool: &ExprPool) -> Option<(Vec<ExprId>, ExprId)> {
         return Some((vec![t, lo, hi], pool.mul(vec![c, body])));
     }
     if let Some((body, xv)) = indefinite_parts(node, pool) {
-        if mentions(c, xv, pool) {
+        if crate::kernel::subs::mentions_var(c, xv, pool) {
             return None;
         }
         return Some((vec![xv], pool.mul(vec![c, body])));

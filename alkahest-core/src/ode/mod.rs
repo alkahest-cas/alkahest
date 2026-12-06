@@ -139,7 +139,7 @@ impl ODE {
     pub fn is_autonomous(&self, pool: &ExprPool) -> bool {
         self.rhs
             .iter()
-            .all(|&rhs| !contains(rhs, self.time_var, pool))
+            .all(|&rhs| !crate::kernel::subs::mentions_var(rhs, self.time_var, pool))
     }
 
     /// Simplify all RHS expressions in place.
@@ -245,18 +245,6 @@ pub fn lower_to_first_order(scalar_ode: &ScalarODE, pool: &ExprPool) -> Result<O
 // Helper: does `expr` contain `needle` as a sub-expression?
 // ---------------------------------------------------------------------------
 
-fn contains(expr: ExprId, needle: ExprId, pool: &ExprPool) -> bool {
-    if expr == needle {
-        return true;
-    }
-    let children = pool.with(expr, |data| match data {
-        ExprData::Add(args) | ExprData::Mul(args) | ExprData::Func { args, .. } => args.clone(),
-        ExprData::Pow { base, exp } => vec![*base, *exp],
-        _ => vec![],
-    });
-    children.into_iter().any(|c| contains(c, needle, pool))
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -288,6 +276,22 @@ mod tests {
         let t = pool.symbol("t", Domain::Real);
         // dx/dt = t*x (not autonomous)
         let rhs = pool.mul(vec![t, x]);
+        let ode = ODE::new(vec![x], vec![rhs], t, &pool).unwrap();
+        assert!(!ode.is_autonomous(&pool));
+    }
+
+    /// A time-switched right-hand side is not autonomous: the old walker
+    /// stopped at `Piecewise` and never saw the `t` in the condition.
+    #[test]
+    fn piecewise_in_time_is_not_autonomous() {
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        let t = pool.symbol("t", Domain::Real);
+        let cond = pool.predicate(
+            crate::kernel::expr::PredicateKind::Lt,
+            vec![t, pool.integer(1_i32)],
+        );
+        let rhs = pool.piecewise(vec![(cond, x)], pool.mul(vec![pool.integer(-1_i32), x]));
         let ode = ODE::new(vec![x], vec![rhs], t, &pool).unwrap();
         assert!(!ode.is_autonomous(&pool));
     }
