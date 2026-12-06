@@ -93,6 +93,11 @@ pub(crate) struct LimitCtx {
     pub(crate) scale_ups: usize,
     /// Why this call ran out of room, if it did.
     stop: Option<StopCause>,
+    /// A budget error has been reported to the engine in this call: by a
+    /// failed checkpoint, or by a concluded failure whose stop was a budget.
+    /// Kept apart from [`Self::stop`]'s precedence because L'Hôpital's
+    /// "propagate or decline" decision reads exactly this.
+    budget_reported: bool,
     /// The series refusal behind an `InvalidOrder` that is about to be
     /// returned.
     pub(crate) refusal: Option<SeriesRefusal>,
@@ -113,6 +118,7 @@ impl LimitCtx {
             gruntz_depth: 0,
             scale_ups: 0,
             stop: None,
+            budget_reported: false,
             refusal: None,
             missing: None,
             #[cfg(test)]
@@ -193,6 +199,7 @@ impl LimitCtx {
     pub(crate) fn checkpoint(&mut self, pool: &ExprPool) -> Result<(), LimitError> {
         if let Err(e) = crate::budget::check() {
             self.record_stop(StopCause::Budget(e));
+            self.budget_reported = true;
             return Err(LimitError::DepthExceeded);
         }
         if self.work_exhausted(pool) {
@@ -204,8 +211,16 @@ impl LimitCtx {
 
     /// Has this call run out of room — a stop recorded, or out of room right
     /// now (one last checkpoint)? The predicate behind [`Self::conclude`].
-    pub(crate) fn out_of_room(&mut self, pool: &ExprPool) -> bool {
+    fn out_of_room(&mut self, pool: &ExprPool) -> bool {
         self.stop.is_some() || self.checkpoint(pool).is_err()
+    }
+
+    /// A budget error was reported in this call, or the work allowance is
+    /// spent. Unlike [`Self::out_of_room`] a node-ceiling *prediction* in the
+    /// coefficient loop does not count: that stops one expansion, and the
+    /// other rules still get their turn.
+    pub(crate) fn budget_reported_or_work_exhausted(&self, pool: &ExprPool) -> bool {
+        self.budget_reported || self.work_exhausted(pool)
     }
 
     /// The error a failed limit reports, given what stopped it.
@@ -220,6 +235,9 @@ impl LimitCtx {
     /// [`Self::stop`].
     pub(crate) fn conclude(&mut self, e: LimitError, pool: &ExprPool) -> LimitError {
         if self.out_of_room(pool) {
+            if self.stop.and_then(StopCause::budget).is_some() {
+                self.budget_reported = true;
+            }
             return LimitError::DepthExceeded;
         }
         e

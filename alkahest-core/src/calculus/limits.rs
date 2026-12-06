@@ -759,7 +759,6 @@ fn numeric_evidence_contradicts(
     };
 
     let claimed = constant_f64(result, pool);
-    let claims_infinity = is_pos_infinity(result, pool) || is_neg_infinity(result, pool);
 
     // Cheap probe before the full analysis. The convergence test below costs up
     // to eight evaluations, and the overwhelming majority of calls are limits
@@ -769,7 +768,7 @@ fn numeric_evidence_contradicts(
     //
     // Skipping here can only make the check stay *silent*, never fire wrongly,
     // which is the direction a refutation check is allowed to be wrong in.
-    if !probe_looks_suspicious(expr, var, at, direction, claimed, claims_infinity, pool) {
+    if !probe_looks_suspicious(expr, var, at, direction, claimed, pool) {
         return false;
     }
 
@@ -787,31 +786,16 @@ fn numeric_evidence_contradicts(
         }
     }
 
+    // Any direction: compare the symbolic answer against the side(s) it claims
+    // to describe. Only meaningful when the answer is itself a finite number —
+    // `∞` and symbolic results are left alone.
+    let Some(claimed) = claimed else {
+        return false;
+    };
     let sides: [&Option<SideEstimate>; 2] = match direction {
         LimitDirection::Plus => [&right, &None],
         LimitDirection::Minus => [&left, &None],
         LimitDirection::Bidirectional => [&left, &right],
-    };
-    // A claimed `±∞` is refuted by a side whose samples have *stopped
-    // moving*: over the last decade of offsets they changed by at most `10⁻³`
-    // of their magnitude. A function that really diverges does not do that at
-    // these offsets — `1/x` grows tenfold per decade, `log x` moves by
-    // `ln 10`, even `log log log(1/x)` by about 8% — and a power `x^{−a}`
-    // settles this far only for `a < 5·10⁻⁴`. This is ten times stricter than
-    // the settling the finite comparison below accepts, because the claim it
-    // refutes is a statement about every smaller offset.
-    if claims_infinity {
-        return sides
-            .into_iter()
-            .flatten()
-            .any(|side| side.movement <= 1e-3 * (1.0 + side.value.abs()));
-    }
-
-    // Any direction: compare the symbolic answer against the side(s) it claims
-    // to describe. Only meaningful when the answer is itself a finite number —
-    // symbolic results are left alone.
-    let Some(claimed) = claimed else {
-        return false;
     };
     for side in sides.into_iter().flatten() {
         let tol = 1e-6 * (1.0 + claimed.abs()) + 20.0 * side.movement;
@@ -858,7 +842,6 @@ fn probe_looks_suspicious(
     at: f64,
     direction: LimitDirection,
     claimed: Option<f64>,
-    claims_infinity: bool,
     pool: &ExprPool,
 ) -> bool {
     // Two offsets a hundredfold apart, so the *trend* is visible.
@@ -892,9 +875,6 @@ fn probe_looks_suspicious(
             // heading for `claimed` clears it easily, while `x/|x|` (gap 1 at
             // both offsets) does not.
             Some(c) => (f_near - c).abs() > 0.75 * (f_far - c).abs(),
-            // A claimed infinity: suspicious when two decades barely moved
-            // the samples (the refutation in the caller is stricter).
-            None if claims_infinity => (f_near - f_far).abs() <= 1e-2 * (1.0 + f_near.abs()),
             None => false,
         }
     };
@@ -2129,6 +2109,33 @@ fn try_x_log_x_at_zero(
     )?))
 }
 
+/// `false` when the parts of a sum or product have no real values in common
+/// on the approach: one part is undefined on the approach side
+/// (`log x + √(−x)` at `0⁺`), or, two-sided, one part is undefined on each
+/// side. Splitting such an expression into separate limits would combine
+/// limits taken over disjoint sets and answer a question the whole expression
+/// does not pose. Positive evidence only, as for
+/// [`approach_side_is_outside_the_domain`].
+fn real_domains_meet(
+    parts: &[ExprId],
+    var: ExprId,
+    point: ExprId,
+    direction: LimitDirection,
+    pool: &ExprPool,
+) -> bool {
+    let outside = |side: LimitDirection| {
+        parts
+            .iter()
+            .any(|&t| approach_side_is_outside_the_domain(t, var, point, side, pool))
+    };
+    match direction {
+        LimitDirection::Bidirectional => {
+            !(outside(LimitDirection::Plus) && outside(LimitDirection::Minus))
+        }
+        side => !outside(side),
+    }
+}
+
 /// `lim Σ tᵢ = Σ lim tᵢ` for a sum with a logarithmic term, when every term
 /// has a limit and no two of them are infinities of opposite sign.
 ///
@@ -2148,7 +2155,9 @@ fn try_log_term_sum(
     let ExprData::Add(terms) = pool.get(expr) else {
         return Ok(None);
     };
-    if !terms.iter().any(|&t| mentions_log_of(t, var, pool)) {
+    if !terms.iter().any(|&t| mentions_log_of(t, var, pool))
+        || !real_domains_meet(&terms, var, point, direction, pool)
+    {
         return Ok(None);
     }
     let mut finite = Vec::with_capacity(terms.len());
@@ -2163,7 +2172,7 @@ fn try_log_term_sum(
             1
         } else if is_neg_infinity(l, pool) {
             -1
-        } else if is_finite_limit_value(l, pool) {
+        } else if is_finite_limit_value(l, pool) && is_usable_limit_value(l, pool) {
             finite.push(l);
             continue;
         } else {
@@ -2206,7 +2215,11 @@ fn try_log_factor_split(
     };
     let (logs, rest): (Vec<ExprId>, Vec<ExprId>) =
         args.iter().partition(|&&a| mentions_log_of(a, var, pool));
-    if logs.is_empty() || rest.is_empty() || !rest.iter().any(|&a| depends_on(a, var, pool)) {
+    if logs.is_empty()
+        || rest.is_empty()
+        || !rest.iter().any(|&a| depends_on(a, var, pool))
+        || !real_domains_meet(&args, var, point, direction, pool)
+    {
         return Ok(None);
     }
     let regroup = |factors: Vec<ExprId>| match factors.len() {
@@ -3210,7 +3223,7 @@ fn try_lhopital(
     match limit_inner(quot, var, point, direction, pool, ctx, depth + 1) {
         Ok(v) => Ok(Some(v)),
         Err(e @ (LimitError::DepthExceeded | LimitError::NeedsOneSided)) => Err(e),
-        Err(e) if ctx.out_of_room(pool) => Err(e),
+        Err(e) if ctx.budget_reported_or_work_exhausted(pool) => Err(e),
         Err(_) => Ok(None),
     }
 }
@@ -4096,35 +4109,46 @@ mod termination_tests {
         }
     }
 
-    /// A claimed `±∞` used to be beyond the numeric refutation (it compared
-    /// only finite claims). Samples that have settled refute it; a genuine
-    /// divergence, however slow at these offsets, does not.
+    /// The sum/product splits decline when the parts have no real values in
+    /// common on the approach (`√(−x)` is not real for `x > 0`).
     #[test]
-    fn numeric_evidence_refutes_a_claimed_infinity_that_settles() {
+    fn log_splits_decline_over_disjoint_real_domains() {
         let p = ExprPool::new();
-        let zero = p.integer(0);
-        let (sinc, x) = parse_x("sin(x)/x", &p);
-        for claim in [p.pos_infinity(), neg_infinity(&p)] {
-            assert!(numeric_evidence_contradicts(
-                sinc,
-                x,
-                zero,
-                LimitDirection::Plus,
-                claim,
-                &p
-            ));
-        }
-        for (src, claim) in [
-            ("1/x", p.pos_infinity()),
-            ("log(x)", neg_infinity(&p)),
-            ("log(-log(x))", p.pos_infinity()),
-            ("x^(-1/100)", p.pos_infinity()),
-        ] {
+        for src in ["log(x)+sqrt(-x)", "log(x)*sqrt(-x)"] {
             let (e, x) = parse_x(src, &p);
             assert!(
-                !numeric_evidence_contradicts(e, x, zero, LimitDirection::Plus, claim, &p),
+                limit(e, x, p.integer(0), LimitDirection::Plus, &p).is_err(),
                 "{src}"
             );
+        }
+    }
+
+    /// A claimed infinity is not refuted by sampling: at offsets `≥ 10⁻⁴`
+    /// a correct divergence with a small coefficient or a large offset looks
+    /// settled (`log(x)/10⁴`, `1/(10⁸·x)`, `10⁸ + 1/x`), and a refutation
+    /// that fired on those would turn right answers into refusals. These stay
+    /// answered.
+    #[test]
+    fn small_coefficient_divergences_are_not_refuted() {
+        let p = ExprPool::new();
+        let zero = p.integer(0);
+        for (src, dir, want_pos) in [
+            ("log(x)/10000", LimitDirection::Plus, false),
+            ("log(x)/5000", LimitDirection::Plus, false),
+            ("1/(10^8*x)", LimitDirection::Plus, true),
+            ("-1/(10^8*x)", LimitDirection::Minus, true),
+            ("10^8+1/x", LimitDirection::Plus, true),
+            ("x^x*(log(x)+1)/10000", LimitDirection::Plus, false),
+            ("(x-sin(x))*log(x)/(1000*x^3)", LimitDirection::Plus, false),
+        ] {
+            let (e, x) = parse_x(src, &p);
+            let r = limit(e, x, zero, dir, &p).unwrap_or_else(|err| panic!("{src}: {err}"));
+            let want = if want_pos {
+                p.pos_infinity()
+            } else {
+                neg_infinity(&p)
+            };
+            assert_eq!(r, want, "{src}: {}", p.display(r));
         }
     }
 
