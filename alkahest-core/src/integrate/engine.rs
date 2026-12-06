@@ -6609,7 +6609,8 @@ fn merge_like_powers(e: ExprId, pool: &ExprPool) -> ExprId {
 ///
 /// * summands `cᵢ·L` sharing one singular factor `L` become `(Σcᵢ)·L`
 ///   (`−log(x(1−x)) + x·log(x(1−x)) = (x − 1)·log(x(1−x))` at `x → 1`);
-/// * `c·Ei(w)` with a constant (`var`-free) `c` and `w → 0` — on the real line
+/// * `c·Ei(w)` with a constant (`var`-free) `c` and `w → 0`, both provably
+///   real — on the real line
 ///   `Ei(w) = γ + log|w| + A(w)` with `A` entire and `A(0) = 0` — becomes
 ///   `c·log|w|` when the constants `c` sum to zero (the `γ` terms cancel and
 ///   the `A` terms vanish), and `li(w) = Ei(log w)` with `w → 1` likewise
@@ -6658,16 +6659,21 @@ fn singular_part_limit(
             _ => pool.mul(coeff.clone()),
         };
         let l = sing[0];
-        // `Ei`-type singular factor with a rational constant coefficient.
+        // `Ei`/`li` singular factor with a constant (`var`-free) coefficient.
+        // The identity `Ei(w) = γ + log|w| + A(w)` holds for *real* `w` only
+        // (`Ei(iy) − Ei(−iy) → iπ`, not `0`), so `w` — for `li(u)`, `u`, which
+        // is near `1 > 0` at the endpoint — and `c` must be provably real;
+        // otherwise the factor stays in the group and the route refuses.
+        let real = |e: ExprId| crate::simplify::rules::is_provably_real(e, pool, 32);
         let log_arg = match pool.get(l) {
             ExprData::Func { name, args } if args.len() == 1 => match name.as_str() {
-                "Ei" => Some(args[0]),
-                "li" => Some(pool.func("log", vec![args[0]])),
+                "Ei" if real(args[0]) => Some(args[0]),
+                "li" if real(args[0]) => Some(pool.func("log", vec![args[0]])),
                 _ => None,
             },
             _ => None,
         };
-        if let Some(w) = log_arg.filter(|_| is_free_of(c, var, pool)) {
+        if let Some(w) = log_arg.filter(|_| is_free_of(c, var, pool) && real(c)) {
             if simplify(at(w), pool).value == pool.integer(0_i32) {
                 log_terms.push((c, w));
                 log_parts
@@ -7921,6 +7927,30 @@ mod tests {
                     assert!(!e.is_divergent(), "{src}: {e}");
                 }
             }
+        }
+    }
+
+    /// `Ei(w) = γ + log|w| + A(w)` holds for real `w` only: with a complex `c`,
+    /// `∫₀¹ (e^{cx} − e^{−cx})/x dx` is `2i·Si(1)` at `c = i`, and the regrouping
+    /// would have answered `Ei`-differences off by `iπ`.  A complex or
+    /// merely nonzero `c` must be refused.
+    #[test]
+    fn a_complex_coefficient_keeps_the_ei_regrouping_out() {
+        for domain in [Domain::Complex, Domain::NonZero] {
+            let pool = p();
+            let x = pool.symbol("x", Domain::Real);
+            let c = pool.symbol("c", domain);
+            let mut syms = HashMap::new();
+            syms.insert("x".to_string(), x);
+            syms.insert("c".to_string(), c);
+            let f =
+                crate::parse::parse("(exp(c*x) - exp(-c*x))/x", &pool, &mut syms).expect("parses");
+            let r = integrate_definite(f, x, pool.integer(0_i32), pool.integer(1_i32), &pool);
+            assert!(
+                r.is_err(),
+                "{domain:?}: {:?}",
+                r.map(|v| pool.display(v.value).to_string())
+            );
         }
     }
 
