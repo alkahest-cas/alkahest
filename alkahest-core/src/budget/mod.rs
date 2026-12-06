@@ -288,26 +288,35 @@ pub fn remaining() -> Option<(Budget, Option<u64>)> {
 
 /// The budget state of one thread, captured so that work moved to another
 /// thread runs under it: the innermost frame (same deadline, same step
-/// counter, same memory baseline) and whether interrupt points are armed.
+/// counter, same memory baseline), whether interrupt points are armed, and —
+/// when they are — a trip already recorded by the armed block.
 ///
 /// [`remaining`] answers the same question for a caller outside the crate, but
 /// loses two things a worker needs: the steps the worker spends are not
-/// charged back, and a trip it records under an armed block never reaches the
-/// thread that armed. A `Handoff` keeps both: [`Handoff::enter`] on the worker
-/// returns a guard that, when dropped, adds the worker's steps and any trip to
-/// the handoff, and dropping the `Handoff` itself (on the capturing thread,
-/// after the workers are joined) charges them to the frame it was captured
-/// from.
+/// charged back, and a trip it records never reaches the thread that asked.
+/// A `Handoff` keeps both: [`Handoff::enter`] on the worker returns a guard
+/// that, when dropped, adds the worker's steps and its trip to the handoff,
+/// and dropping the `Handoff` itself (on the capturing thread, after the
+/// workers are joined) charges them to the frame it was captured from.
+///
+/// # Exact state, not an overlay
+///
+/// `enter` *replaces* the worker's budget stack, arming depth and recorded
+/// trip with the captured ones — including an empty capture — and the guard
+/// restores the worker's own on drop. Pushing on top would not do: a rayon
+/// worker blocked inside one call's job steals jobs of other, unrelated
+/// calls, and each must run under its own caller's state, never under the
+/// state of the job it happened to be stolen into.
 ///
 /// One `Handoff` may be entered by many workers at once (a rayon `map`); each
 /// starts from the step count at capture, so a step limit bounds every worker
 /// but not their sum until they are charged back.
 pub(crate) struct Handoff {
-    /// The capturing thread, when there is a frame to charge: frame ids are
-    /// per thread, so only it may be charged.
-    thread: Option<std::thread::ThreadId>,
     frame: Option<FrameSnapshot>,
     armed: bool,
+    /// The armed block's trip at capture: a stop is sticky for the whole
+    /// block, so a worker of an already-stopped block stops at once.
+    trip_at_capture: Option<BudgetTrip>,
     spent: std::sync::atomic::AtomicU64,
     trip: std::sync::Mutex<Option<BudgetTrip>>,
 }
@@ -325,11 +334,15 @@ struct FrameSnapshot {
     bytes_at_entry: u64,
 }
 
-/// What [`Handoff::enter`] put in place on a worker; undoes it on drop.
+/// What [`Handoff::enter`] replaced on a worker; puts it back on drop.
 pub(crate) struct HandoffGuard<'a> {
     handoff: &'a Handoff,
-    budget: Option<BudgetGuard>,
-    interrupts: Option<InterruptGuard>,
+    /// The id of the frame `enter` pushed, if it pushed one.
+    frame_id: Option<u64>,
+    saved_stack: Vec<Frame>,
+    saved_armed: u32,
+    saved_trip: Option<BudgetTrip>,
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl Handoff {
@@ -347,87 +360,82 @@ impl Handoff {
                 bytes_at_entry: f.bytes_at_entry,
             })
         });
+        let armed = is_armed();
         Handoff {
-            // Only looked up when there is something to charge back: the
-            // common capture (no budget active) is two thread-local reads.
-            thread: frame.map(|_| std::thread::current().id()),
             frame,
-            armed: is_armed(),
+            armed,
+            trip_at_capture: if armed {
+                LAST_TRIP.with(|c| c.get())
+            } else {
+                None
+            },
             spent: std::sync::atomic::AtomicU64::new(0),
             trip: std::sync::Mutex::new(None),
         }
     }
 
-    /// Put the captured state in place on the current thread (normally a
-    /// worker) until the returned guard is dropped.
+    /// Make the captured state the current thread's (normally a worker's)
+    /// until the returned guard is dropped; see the type docs.
     pub(crate) fn enter(&self) -> HandoffGuard<'_> {
-        let budget = self.frame.map(|f| {
-            let id = next_frame_id();
-            STACK.with(|s| {
-                s.borrow_mut().push(Frame {
-                    id,
-                    start: f.start,
-                    wall: f.wall,
-                    max_steps: f.max_steps,
-                    steps: Cell::new(f.steps),
-                    seed: f.seed,
-                    max_bytes: f.max_bytes,
-                    bytes_at_entry: f.bytes_at_entry,
-                })
-            });
-            BudgetGuard {
+        let frame_id = self.frame.map(|_| next_frame_id());
+        let stack: Vec<Frame> = match (self.frame, frame_id) {
+            (Some(f), Some(id)) => vec![Frame {
                 id,
-                _not_send: std::marker::PhantomData,
-            }
-        });
-        let interrupts = self.armed.then(arm);
+                start: f.start,
+                wall: f.wall,
+                max_steps: f.max_steps,
+                steps: Cell::new(f.steps),
+                seed: f.seed,
+                max_bytes: f.max_bytes,
+                bytes_at_entry: f.bytes_at_entry,
+            }],
+            _ => Vec::new(),
+        };
+        let saved_stack = STACK.with(|s| std::mem::replace(&mut *s.borrow_mut(), stack));
+        let saved_armed = ARMED.with(|a| a.replace(u32::from(self.armed)));
+        let saved_trip = LAST_TRIP.with(|c| c.replace(self.trip_at_capture));
         HandoffGuard {
             handoff: self,
-            budget,
-            interrupts,
+            frame_id,
+            saved_stack,
+            saved_armed,
+            saved_trip,
+            _not_send: std::marker::PhantomData,
         }
     }
 }
 
 impl Drop for HandoffGuard<'_> {
     fn drop(&mut self) {
-        if let (Some(guard), Some(f)) = (&self.budget, self.handoff.frame) {
-            let taken = STACK.with(|s| {
-                s.borrow()
-                    .iter()
-                    .rfind(|fr| fr.id == guard.id)
-                    .map_or(0, |fr| fr.steps.get().saturating_sub(f.steps))
-            });
+        let worker_stack = STACK.with(|s| {
+            std::mem::replace(&mut *s.borrow_mut(), std::mem::take(&mut self.saved_stack))
+        });
+        if let (Some(id), Some(f)) = (self.frame_id, self.handoff.frame) {
+            let taken = worker_stack
+                .iter()
+                .rfind(|fr| fr.id == id)
+                .map_or(0, |fr| fr.steps.get().saturating_sub(f.steps));
             self.handoff
                 .spent
                 .fetch_add(taken, std::sync::atomic::Ordering::Relaxed);
         }
-        if self.interrupts.is_some() {
-            if let Some(trip) = LAST_TRIP.with(|c| c.get()) {
-                if let Ok(mut slot) = self.handoff.trip.lock() {
-                    slot.get_or_insert(trip);
-                }
+        ARMED.with(|a| a.set(self.saved_armed));
+        // The trip this job recorded and did not discard — armed or not, as
+        // it would be had the job run on the caller's thread — goes back to
+        // the caller.
+        if let Some(trip) = LAST_TRIP.with(|c| c.replace(self.saved_trip)) {
+            if let Ok(mut slot) = self.handoff.trip.lock() {
+                slot.get_or_insert(trip);
             }
         }
-        // Interrupts first, then the frame: the reverse of `enter`.
-        self.interrupts.take();
-        self.budget.take();
     }
 }
 
 impl Drop for Handoff {
     /// Charge what the workers spent to the frame this was captured from, and
-    /// hand their trip to the armed block that is waiting for it.
+    /// hand their trip to the capturing thread. Runs on the capturing thread:
+    /// [`crate::thread_context::ThreadContext`] is not `Send`.
     fn drop(&mut self) {
-        if self.frame.is_none() && !self.armed {
-            return;
-        }
-        if self
-            .thread
-            .is_some_and(|t| t != std::thread::current().id())
-        {
-            return;
-        }
         let spent = *self.spent.get_mut();
         if let Some(f) = self.frame {
             if spent > 0 {
@@ -438,12 +446,10 @@ impl Drop for Handoff {
                 });
             }
         }
-        if self.armed && is_armed() {
-            let trip = self.trip.get_mut().ok().and_then(|t| t.take());
-            if let Some(trip) = trip {
-                if LAST_TRIP.with(|c| c.get()).is_none() {
-                    record_trip(trip);
-                }
+        let trip = self.trip.get_mut().ok().and_then(|t| t.take());
+        if let Some(trip) = trip {
+            if LAST_TRIP.with(|c| c.get()).is_none() {
+                record_trip(trip);
             }
         }
     }
