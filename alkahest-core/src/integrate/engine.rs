@@ -1,5 +1,5 @@
 use super::ctx::{IntegrateCtx, IntegrateOptions, Role, RootSumUse};
-use super::route::RouteOutcome;
+use super::route::{RouteOutcome, Stop};
 use crate::calculus::trig_pole::Side;
 /// Symbolic integration — rule-based Risch subset.
 ///
@@ -52,12 +52,20 @@ pub enum IntegrationError {
 /// "not implemented" strings; stripped from [`Display`].
 const BUDGET_MARKER: &str = "[[budget]]";
 
+/// Prefix for [`IntegrationError::NotImplemented`] messages that report a
+/// *proved* divergence of a definite integral (`E-INT-005`).  Like
+/// [`BUDGET_MARKER`], a carrier on the frozen enum: stripped from [`Display`],
+/// read by `code()` and `remediation()`.
+const DIVERGENT_MARKER: &str = "[[divergent]]";
+
 impl fmt::Display for IntegrationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             IntegrationError::NotImplemented(msg) => {
                 if let Some(rest) = msg.strip_prefix(BUDGET_MARKER) {
                     write!(f, "integrate: {rest}")
+                } else if let Some(rest) = msg.strip_prefix(DIVERGENT_MARKER) {
+                    write!(f, "integrate: the integral diverges: {rest}")
                 } else {
                     write!(f, "integrate: not implemented: {msg}")
                 }
@@ -87,6 +95,17 @@ impl From<crate::budget::BudgetError> for IntegrationError {
 }
 
 impl IntegrationError {
+    /// A proved divergence (`E-INT-005`), carried as a marked `NotImplemented`.
+    pub(crate) fn divergent(reason: String) -> Self {
+        IntegrationError::NotImplemented(format!("{DIVERGENT_MARKER}{reason}"))
+    }
+
+    /// `true` when this error reports that the definite integral provably
+    /// diverges (`E-INT-005`) rather than that no method could decide it.
+    pub fn is_divergent(&self) -> bool {
+        matches!(self, IntegrationError::NotImplemented(msg) if msg.starts_with(DIVERGENT_MARKER))
+    }
+
     /// `true` when this error encodes a budget/cancellation trip rather than a
     /// genuine "outside the Risch subset" decline.
     pub fn is_budget(&self) -> bool {
@@ -129,6 +148,13 @@ impl IntegrationError {
                 _ => None,
             };
         }
+        if self.is_divergent() {
+            return Some(
+                "the integral diverges, so it has no value; a Cauchy principal value, where one \
+                 exists, is a different quantity — check the bounds against the integrand's \
+                 poles and its decay at infinity",
+            );
+        }
         match self {
             IntegrationError::NotImplemented(_) => Some(
                 "no integration method here could decide this integrand (rule engine, Risch \
@@ -158,6 +184,9 @@ impl crate::errors::AlkahestError for IntegrationError {
     fn code(&self) -> &'static str {
         if let Some(code) = self.budget_code() {
             return code;
+        }
+        if self.is_divergent() {
+            return "E-INT-005";
         }
         match self {
             IntegrationError::NotImplemented(_) => "E-INT-001",
@@ -3763,7 +3792,11 @@ fn route_exp_log_normal(
         return RouteOutcome::Declined("already in exp/log normal form".into());
     }
     match integrate_in(ctx, Role::Rewrite, normal, var, pool).into() {
-        RouteOutcome::Solved(r) if verify_antiderivative(r.value, expr, var, pool) => {
+        // The parametric gate: the normal form may have been closed with free
+        // parameters (`1/(k² + m²)`), which the `var`-only grid cannot bind.
+        RouteOutcome::Solved(r)
+            if verify_antiderivative_status_parametric(r.value, expr, var, pool).is_some() =>
+        {
             let mut log = DerivationLog::new();
             log.push(RewriteStep::simple("exp_log_normalisation", expr, normal));
             RouteOutcome::Solved(DerivedExpr::with_log(r.value, log.merge(r.log)))
@@ -4403,9 +4436,7 @@ pub(crate) fn integrate_definite_in(
                 return Ok(DerivedExpr::with_log(value, log));
             }
             LineIntegral::Divergent(reason) => {
-                return Err(IntegrationError::NotImplemented(format!(
-                    "divergent integral: {reason}"
-                )));
+                return Err(FtcFailure::Divergent(reason).into());
             }
             // Not a rational function, or a shape the residue route does not
             // cover: fall through to the ordinary fundamental-theorem path,
@@ -4428,17 +4459,78 @@ pub(crate) fn integrate_definite_in(
                     log.push(RewriteStep::simple("residue_theorem_jordan", expr, value));
                     return Ok(DerivedExpr::with_log(value, log));
                 }
+                let also = |msg: String| {
+                    format!("{msg} (the residue-theorem route did not apply: {reason})")
+                };
                 return definite_via_ftc(ctx, expr, var, lower, upper, pool).map_err(|e| match e {
-                    IntegrationError::NotImplemented(msg) => IntegrationError::NotImplemented(
-                        format!("{msg} (the residue-theorem route did not apply: {reason})"),
-                    ),
-                    other => other,
+                    FtcFailure::DomainHole(msg)
+                    | FtcFailure::Other(IntegrationError::NotImplemented(msg)) => {
+                        IntegrationError::NotImplemented(also(msg))
+                    }
+                    other => other.into(),
                 });
             }
         }
     }
 
-    definite_via_ftc(ctx, expr, var, lower, upper, pool)
+    definite_via_ftc(ctx, expr, var, lower, upper, pool).map_err(IntegrationError::from)
+}
+
+/// Why `F(b) − F(a)` is not the integral: what [`antiderivative_jump_on`] saw.
+enum Jump {
+    /// `F` is undefined across part of the interval where the integrand is an
+    /// ordinary function — often a principal-branch antiderivative whose real
+    /// form exists (the definite path's first attempt keeps principal logs).
+    DomainHole(String),
+    /// `F` jumps inside the interval.
+    Discontinuity(String),
+}
+
+impl Jump {
+    fn failure(self) -> FtcFailure {
+        match self {
+            Jump::DomainHole(r) => FtcFailure::DomainHole(r),
+            Jump::Discontinuity(r) => FtcFailure::Other(IntegrationError::NotImplemented(r)),
+        }
+    }
+}
+
+/// A refusal of the definite path that says nothing more specific.
+fn declined(msg: String) -> FtcFailure {
+    FtcFailure::Other(IntegrationError::NotImplemented(msg))
+}
+
+/// Why the definite path produced no value.
+enum FtcFailure {
+    /// The antiderivative found has a domain hole on the interval: retried once
+    /// with real-valued logarithms (see [`definite_via_ftc`]).
+    DomainHole(String),
+    /// The integral provably diverges (`E-INT-005`).
+    Divergent(String),
+    /// The caller's budget ran out.
+    Budget(Stop),
+    /// Any other refusal or verdict, as the public error.
+    Other(IntegrationError),
+}
+
+impl From<IntegrationError> for FtcFailure {
+    fn from(e: IntegrationError) -> Self {
+        match Stop::from_error(&e) {
+            Some(stop) => FtcFailure::Budget(stop),
+            None => FtcFailure::Other(e),
+        }
+    }
+}
+
+impl From<FtcFailure> for IntegrationError {
+    fn from(f: FtcFailure) -> Self {
+        match f {
+            FtcFailure::DomainHole(r) => IntegrationError::NotImplemented(r),
+            FtcFailure::Divergent(r) => IntegrationError::divergent(r),
+            FtcFailure::Budget(stop) => stop.into(),
+            FtcFailure::Other(e) => e,
+        }
+    }
 }
 
 /// The fundamental-theorem path of [`integrate_definite`]: antiderivative,
@@ -4458,16 +4550,34 @@ fn definite_via_ftc(
     lower: ExprId,
     upper: ExprId,
     pool: &ExprPool,
-) -> Result<DerivedExpr<ExprId>, IntegrationError> {
-    let first = ctx.scoped(
-        |c| c.options.principal_logs = true,
+) -> Result<DerivedExpr<ExprId>, FtcFailure> {
+    retry_on_domain_hole(
+        ctx,
+        |ctx| {
+            ctx.scoped(
+                |c| c.options.principal_logs = true,
+                |ctx| definite_via_ftc_once(ctx, expr, var, lower, upper, pool),
+            )
+        },
         |ctx| definite_via_ftc_once(ctx, expr, var, lower, upper, pool),
-    );
-    match first {
-        Err(IntegrationError::NotImplemented(msg)) if msg.contains("undefined across") => {
-            definite_via_ftc_once(ctx, expr, var, lower, upper, pool)
-                .map_err(|_| IntegrationError::NotImplemented(msg))
-        }
+    )
+}
+
+/// `first`, and `second` only when `first` was refused for a domain hole.
+fn retry_on_domain_hole<T>(
+    ctx: &mut IntegrateCtx,
+    first: impl FnOnce(&mut IntegrateCtx) -> Result<T, FtcFailure>,
+    second: impl FnOnce(&mut IntegrateCtx) -> Result<T, FtcFailure>,
+) -> Result<T, FtcFailure> {
+    match first(ctx) {
+        Err(FtcFailure::DomainHole(msg)) => match second(ctx) {
+            Ok(v) => Ok(v),
+            // A trip in the second attempt is a trip, not the first attempt's
+            // refusal.
+            Err(stop @ FtcFailure::Budget(_)) => Err(stop),
+            // Otherwise the first attempt's diagnosis explains the refusal.
+            Err(_) => Err(FtcFailure::DomainHole(msg)),
+        },
         other => other,
     }
 }
@@ -4479,7 +4589,7 @@ fn definite_via_ftc_once(
     lower: ExprId,
     upper: ExprId,
     pool: &ExprPool,
-) -> Result<DerivedExpr<ExprId>, IntegrationError> {
+) -> Result<DerivedExpr<ExprId>, FtcFailure> {
     // The pole scans look at the integrand with its `var`-free summands and
     // factors removed: a constant adds no pole, and a *non-real* constant made
     // every check below blind. `∫_{-1}^{2} (1/x + tanh(i)) dx` came back finite
@@ -4487,7 +4597,7 @@ fn definite_via_ftc_once(
     // scans evaluate in `f64` and got `NaN` for `tanh(i)` at every sample.
     let scan = pole_scan_form(expr, var, pool);
     if let Some(reason) = interior_singularity(scan, var, lower, upper, pool) {
-        return Err(IntegrationError::NotImplemented(reason));
+        return Err(declined(reason));
     }
 
     // The exact check above only sees rational integrands.  `1/cos(x)^2` on
@@ -4496,7 +4606,7 @@ fn definite_via_ftc_once(
     // *negative* number for an integrand that is positive everywhere and whose
     // integral diverges.  Confirm blow-up numerically instead.
     if let Some(reason) = numeric_interior_singularity(scan, var, lower, upper, pool) {
-        return Err(IntegrationError::NotImplemented(reason));
+        return Err(declined(reason));
     }
 
     // Both checks above bind only `var`, so a free *parameter* in the integrand
@@ -4506,7 +4616,7 @@ fn definite_via_ftc_once(
     // held for all parameter values, when for some of them the integral
     // diverges.
     if let Some(reason) = parametric_interior_singularity(scan, var, lower, upper, pool) {
-        return Err(IntegrationError::NotImplemented(reason));
+        return Err(declined(reason));
     }
 
     // The raw antiderivative: the interval is split at substitution poles
@@ -4526,7 +4636,7 @@ fn definite_via_ftc_once(
     // channel and would be read as exact. `∫_0^1 dx/√(1 − sin²x/4)` came back
     // 2e-9 away from `F(1 | 1/4)` that way. Refuse instead.
     if let Some(c) = float_lifted_constant(f, expr, pool) {
-        return Err(IntegrationError::NotImplemented(format!(
+        return Err(declined(format!(
             "the antiderivative found, {}, carries the floating-point constant {} (a binary \
              fraction lifted from an f64 computation, not an exact value), so F(b) - F(a) \
              would only approximate the integral while presenting itself as exact; declining",
@@ -4561,19 +4671,19 @@ fn definite_via_ftc_once(
         // Weierstrass substitution manufactures exactly that: every
         // `∫ dx/(a + b·cos x)` picks up a `tan(x/2)`, which jumps at `x = π`.
         let mut branch_correction: Option<ExprId> = None;
-        if let Some(reason) = antiderivative_jump(f, expr, var, lower, upper, pool) {
+        if let Some(jump) = antiderivative_jump(f, expr, var, lower, upper, pool) {
             // Jeffrey's repair: every jump of an `atan` term is a branch
             // crossing of exactly `±π` times its coefficient, so the integral
             // is `F(b) − F(a)` minus the crossings — exact, whatever the
             // crossing points are.
             let (Some(a), Some(b)) = numeric_bounds else {
-                return Err(IntegrationError::NotImplemented(reason));
+                return Err(jump.failure());
             };
             let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
             match super::continuity::definite_jump_correction(f, expr, var, lo, hi, pool) {
                 Some(c) if a <= b => branch_correction = Some(c),
                 Some(c) => branch_correction = Some(pool.mul(vec![pool.integer(-1_i32), c])),
-                None => return Err(IntegrationError::NotImplemented(reason)),
+                None => return Err(jump.failure()),
             }
         }
         // `antiderivative_jump` samples `F` where it is real. Where the integrand is
@@ -4586,7 +4696,7 @@ fn definite_via_ftc_once(
             if let Some(reason) =
                 super::branch_check::complex_antiderivative_jump(f, expr, var, lo, hi, pool)
             {
-                return Err(IntegrationError::NotImplemented(reason));
+                return Err(declined(reason));
             }
         }
 
@@ -4621,7 +4731,7 @@ fn definite_via_ftc_once(
                     (b, a, pool.mul(vec![pool.integer(-1_i32), value]))
                 };
                 if !super::continuity::quadrature_agrees(expr, var, lo, hi, oriented, pool) {
-                    return Err(IntegrationError::NotImplemented(format!(
+                    return Err(declined(format!(
                         "the antiderivative {} jumps inside [{lo}, {hi}], and the value \
                          corrected for its branch crossings, {}, does not agree with \
                          quadrature of the integrand; declining",
@@ -4652,16 +4762,16 @@ fn definite_via_ftc_once(
             let nudge = (q - p) * 1e-9;
             let (sp, sq) = (p + nudge, q - nudge);
             let mut piece_correction = None;
-            if let Some(reason) = antiderivative_jump_on(f, expr, var, sp, sq, pool) {
+            if let Some(jump) = antiderivative_jump_on(f, expr, var, sp, sq, pool) {
                 match super::continuity::definite_jump_correction(f, expr, var, sp, sq, pool) {
                     Some(c) => piece_correction = Some(c),
-                    None => return Err(IntegrationError::NotImplemented(reason)),
+                    None => return Err(jump.failure()),
                 }
             }
             if let Some(reason) =
                 super::branch_check::complex_antiderivative_jump(f, expr, var, sp, sq, pool)
             {
-                return Err(IntegrationError::NotImplemented(reason));
+                return Err(declined(reason));
             }
             let at_q = eval_bound(f, var, q_e, Some(Side::Below), pool)?;
             let at_p = eval_bound(f, var, p_e, Some(Side::Above), pool)?;
@@ -4673,7 +4783,7 @@ fn definite_via_ftc_once(
                 )
                 .value;
                 if !super::continuity::quadrature_agrees(expr, var, p, q, value, pool) {
-                    return Err(IntegrationError::NotImplemented(format!(
+                    return Err(declined(format!(
                         "the antiderivative {} jumps inside [{p}, {q}], and the value \
                          corrected for its branch crossings does not agree with quadrature \
                          of the integrand; declining",
@@ -4713,7 +4823,7 @@ fn definite_via_ftc_once(
     //    rejects. The `non_real_closed_form` gate below could not catch it
     //    because it only ran for two finite bounds.
     if mentions_var(simplified.value, var, pool) {
-        return Err(IntegrationError::NotImplemented(format!(
+        return Err(declined(format!(
             "the fundamental-theorem difference F(b) - F(a) = {} still depends on {}, so the \
              endpoint values were not established; declining rather than returning it",
             pool.display(simplified.value),
@@ -4721,7 +4831,7 @@ fn definite_via_ftc_once(
         )));
     }
     if expr_is_non_finite(simplified.value, pool) {
-        return Err(IntegrationError::NotImplemented(format!(
+        return Err(declined(format!(
             "the fundamental-theorem difference F(b) - F(a) = {} is not finite (it contains ∞ \
              or an unresolved pole), so the integral diverges or converges only as a principal \
              value over [{}, {}]",
@@ -4739,7 +4849,7 @@ fn definite_via_ftc_once(
         && !has_non_real_constant_part(expr, var, pool)
     {
         if let Some(reason) = non_real_closed_form(simplified.value, pool) {
-            return Err(IntegrationError::NotImplemented(format!(
+            return Err(declined(format!(
                 "improper integral: the fundamental-theorem difference F(b) - F(a) = {} {reason}, \
                  so the antiderivative is not real and finite across [{}, {}] and the FTC does \
                  not apply (the integral diverges, or converges only as a principal value)",
@@ -4759,8 +4869,12 @@ fn definite_via_ftc_once(
         Some(folded) => DerivedExpr::with_log(folded.value, simplified.log.merge(folded.log)),
         None => simplified,
     };
+    // Powers of one base merged (`t·(4πt)^{−1/2}·√(4πt)` → `t`): exact on the
+    // principal branch wherever the base is nonzero, and the gates above have
+    // already established that the value is finite.
+    let merged = simplify(merge_like_powers(simplified.value, pool), pool).value;
     // F11: re-collect exponents for display (`e^{−bt + t(b−a)}` → `e^{−at}`).
-    let value = super::beta_family::tidy_exponents(simplified.value, pool);
+    let value = super::beta_family::tidy_exponents(merged, pool);
     let mut log = DerivationLog::new();
     log.push(RewriteStep::simple(
         "fundamental_theorem_of_calculus",
@@ -5194,7 +5308,7 @@ fn antiderivative_jump(
     lower: ExprId,
     upper: ExprId,
     pool: &ExprPool,
-) -> Option<String> {
+) -> Option<Jump> {
     if !free_parameters(f, var, pool).is_empty()
         || !free_parameters(integrand, var, pool).is_empty()
     {
@@ -5214,7 +5328,7 @@ fn antiderivative_jump_on(
     lo: f64,
     hi: f64,
     pool: &ExprPool,
-) -> Option<String> {
+) -> Option<Jump> {
     if !free_parameters(f, var, pool).is_empty()
         || !free_parameters(integrand, var, pool).is_empty()
     {
@@ -5229,7 +5343,7 @@ fn antiderivative_jump_on(
     // makes every ratio below undecidable, which is exactly how this class used
     // to escape.
     if let Some(reason) = antiderivative_domain_hole(f, integrand, var, lo, hi, pool) {
-        return Some(reason);
+        return Some(Jump::DomainHole(reason));
     }
 
     // Both expressions are sampled hundreds of times: compile each once (same
@@ -5240,7 +5354,7 @@ fn antiderivative_jump_on(
     let at_f = |t: f64| f_sampler.eval(t).filter(|v| v.is_finite());
     let at_g = |t: f64| integrand_sampler.eval(t).filter(|v| v.is_finite());
     let (at, best) = jump_scan(&at_f, &at_g, lo, hi)?;
-    Some(format!(
+    Some(Jump::Discontinuity(format!(
         "improper application of the fundamental theorem: the antiderivative {} is \
          discontinuous at {} ≈ {}, strictly inside [{}, {}] (its increment there exceeds \
          the integrand's own bound by a factor of {:.3e}, and grows as the bracket \
@@ -5252,7 +5366,7 @@ fn antiderivative_jump_on(
         lo,
         hi,
         best,
-    ))
+    )))
 }
 
 /// The jump scan of [`antiderivative_jump_on`] over sampled functions: `big_f`
@@ -6139,6 +6253,62 @@ fn eval_bound(
             pool.display(e),
         )));
     }
+    // An antiderivative with a removable singularity at the endpoint —
+    // `σ·(4πσ)^{−1/2}·√(4πσ)`, which is `σ` — substitutes to a `0^{negative}`
+    // artifact (`0·0^{−1/2}`), which is not a value, and which the finiteness
+    // gates downstream do not see when the other bound is symbolic. The
+    // endpoint value is the limit from inside the interval (two-sided when the
+    // side is not known); a limit that is not established, or not finite, is a
+    // refusal.
+    if !expr_is_non_finite(f, pool) && endpoint_value_is_singular(substituted, pool) {
+        let dir = match side {
+            Some(Side::Above) => crate::calculus::LimitDirection::Plus,
+            Some(Side::Below) => crate::calculus::LimitDirection::Minus,
+            None => crate::calculus::LimitDirection::Bidirectional,
+        };
+        // `b^p·b^q = b^{p+q}` on the principal branch for `b ≠ 0`, so merging
+        // powers of one base changes nothing near the endpoint and lets the
+        // limit see `σ·(4πσ)^0 = σ`.
+        let merged = simplify(merge_like_powers(f, pool), pool).value;
+        let lim = crate::calculus::limit(f, var, bound, dir, pool)
+            .or_else(|e| crate::calculus::limit(merged, var, bound, dir, pool).map_err(|_| e));
+        // A trip inside `limit` is a trip, not a failed limit.
+        if let Some(stop) = crate::budget::tripped() {
+            return Err(stop.into());
+        }
+        let lim = lim.map(|l| super::prenorm::resolve_zero_powers(l, pool));
+        return match lim {
+            // The checks the substituted value gets below apply to a limit
+            // too: it must not still mention `var` (the `RootSum` no-op
+            // substitution), must be finite, and must not sit on a pole of
+            // `tan`/`cot`/`sec`/`csc`.
+            Ok(l)
+                if !mentions_var(l, var, pool)
+                    && !expr_is_non_finite(l, pool)
+                    && !crate::calculus::trig_pole::contains_trig_pole(l, pool) =>
+            {
+                Ok(l)
+            }
+            Ok(l) => Err(IntegrationError::NotImplemented(format!(
+                "the antiderivative {} is singular at the endpoint {} = {} (substitution gives \
+                 {}) and its limit there, {}, is not a finite value; declining",
+                pool.display(f),
+                pool.display(var),
+                pool.display(bound),
+                pool.display(substituted),
+                pool.display(l),
+            ))),
+            Err(e) => Err(IntegrationError::NotImplemented(format!(
+                "the antiderivative {} is singular at the endpoint {} = {} (substitution gives \
+                 {}), and its limit there could not be established ({e}); declining rather \
+                 than returning the substituted form",
+                pool.display(f),
+                pool.display(var),
+                pool.display(bound),
+                pool.display(substituted),
+            ))),
+        };
+    }
     // `kernel::subs` does not descend into a `RootSum` node: its `poly`/`body`
     // children are not visited, so substituting into a `RootSum` antiderivative
     // is a **silent no-op**. `F(b)` and `F(a)` then come back as the *same*
@@ -6346,24 +6516,133 @@ fn substitution_pole_points(
 /// True when `expr` is (or contains) `±∞` (the canonical [`ExprPool::pos_infinity`]
 /// symbol) or an unresolved `0^{negative integer}` pole artifact — i.e. is not a
 /// finite value, so it must not be used as an endpoint in the FTC subtraction.
+/// Merge, in every product, the powers of one base with rational exponents
+/// (`sqrt(b)` read as `b^{1/2}`): `b^p·b^q → b^{p+q}`.  Exact on the principal
+/// branch wherever `b ≠ 0`, since both sides are `exp((p+q)·Log b)`.  Only
+/// non-numeric bases that occur more than once in one product are touched;
+/// every other factor keeps its spelling.
+fn merge_like_powers(e: ExprId, pool: &ExprPool) -> ExprId {
+    match pool.get(e) {
+        ExprData::Mul(orig) => {
+            let args: Vec<ExprId> = orig.iter().map(|&a| merge_like_powers(a, pool)).collect();
+            // (base, summed exponent, the original factors) in first-seen order.
+            let mut groups: Vec<(ExprId, rug::Rational, Vec<ExprId>)> = Vec::new();
+            let mut rest = Vec::new();
+            for &a in &args {
+                let (base, exp) = match pool.get(a) {
+                    ExprData::Pow { base, exp } => match pool.get(exp) {
+                        ExprData::Integer(n) => (base, rug::Rational::from(n.0.clone())),
+                        ExprData::Rational(r) => (base, r.0.clone()),
+                        _ => {
+                            rest.push(a);
+                            continue;
+                        }
+                    },
+                    ExprData::Func { name, args } if name == "sqrt" && args.len() == 1 => {
+                        (args[0], rug::Rational::from((1, 2)))
+                    }
+                    _ => (a, rug::Rational::from(1)),
+                };
+                // Numeric bases are left as written (`√2·2⁻¹ᐟ²` is a spelling
+                // choice, not a removable singularity), and a literal `0`
+                // base is never nonzero: `0^{-1/2}·√0` is a pole artifact.
+                if matches!(pool.get(base), ExprData::Integer(_) | ExprData::Rational(_)) {
+                    rest.push(a);
+                    continue;
+                }
+                match groups.iter_mut().find(|(b, _, _)| *b == base) {
+                    Some(slot) => {
+                        slot.1 += exp;
+                        slot.2.push(a);
+                    }
+                    None => groups.push((base, exp, vec![a])),
+                }
+            }
+            if groups.iter().all(|(_, _, f)| f.len() == 1) {
+                // Nothing to merge here: keep the product as written.
+                return if args == orig { e } else { pool.mul(args) };
+            }
+            for (b, q, factors) in groups {
+                if factors.len() == 1 {
+                    rest.extend(factors);
+                    continue;
+                }
+                if q == 0 {
+                    continue;
+                }
+                let exp = if *q.denom() == 1 {
+                    pool.integer(q.numer().clone())
+                } else {
+                    pool.rational(q.numer().clone(), q.denom().clone())
+                };
+                rest.push(if q == 1 { b } else { pool.pow(b, exp) });
+            }
+            pool.mul(rest)
+        }
+        ExprData::Add(orig) => {
+            let args: Vec<ExprId> = orig.iter().map(|&a| merge_like_powers(a, pool)).collect();
+            if args == orig {
+                e
+            } else {
+                pool.add(args)
+            }
+        }
+        _ => e,
+    }
+}
+
+/// Whether some summand of an endpoint substitution, simplified on its own, is
+/// not a finite value.  Termwise and before the summands are combined: in
+/// `Ei(0) − Ei(0)` (`F(0)` of `Ei(−x) − Ei(−2x)`) each term is `−∞` and the
+/// simplified sum is a meaningless `0`.
+fn endpoint_value_is_singular(substituted: ExprId, pool: &ExprPool) -> bool {
+    let terms = match pool.get(substituted) {
+        ExprData::Add(ts) => ts,
+        _ => vec![substituted],
+    };
+    terms
+        .into_iter()
+        .any(|t| expr_is_non_finite(t, pool) || expr_is_non_finite(simplify(t, pool).value, pool))
+}
+
+/// `0^e` with a literal negative exponent, integer or rational: a pole, not a
+/// value (`0^(−1/2)` as much as `0^(−1)`).
+fn is_zero_power_pole(base: ExprId, exp: ExprId, pool: &ExprPool) -> bool {
+    let zero_base = matches!(pool.get(base), ExprData::Integer(b) if b.0 == 0);
+    zero_base
+        && match pool.get(exp) {
+            ExprData::Integer(n) => n.0 < 0,
+            ExprData::Rational(r) => r.0 < 0,
+            _ => false,
+        }
+}
+
 fn expr_is_non_finite(expr: ExprId, pool: &ExprPool) -> bool {
     if expr == pool.pos_infinity() {
         return true;
     }
     match pool.get(expr) {
         ExprData::Pow { base, exp } => {
-            if let ExprData::Integer(n) = pool.get(exp) {
-                if n.0 < 0 {
-                    if let ExprData::Integer(b) = pool.get(base) {
-                        if b.0 == 0 {
-                            return true;
-                        }
-                    }
-                }
+            if is_zero_power_pole(base, exp, pool) {
+                return true;
             }
             expr_is_non_finite(base, pool) || expr_is_non_finite(exp, pool)
         }
         ExprData::Add(xs) | ExprData::Mul(xs) => xs.iter().any(|x| expr_is_non_finite(*x, pool)),
+        // Logarithmic singularities at a literal point: `log(0)`, `Ei(0)`,
+        // `Ci(0)`, `Chi(0)` are `−∞` and `li(1)` is `−∞` — what `F(a)` of such an
+        // antiderivative substitutes to (`∫₀ᵗ dx/x` came back as
+        // `log(t) − log(0)`). `Si(0)`, `Shi(0)` and `li(0)` are finite (`0`).
+        ExprData::Func { name, args }
+            if args.len() == 1
+                && match (name.as_str(), pool.get(args[0])) {
+                    ("log" | "Ei" | "Ci" | "Chi", ExprData::Integer(z)) => z.0 == 0,
+                    ("li", ExprData::Integer(z)) => z.0 == 1,
+                    _ => false,
+                } =>
+        {
+            true
+        }
         ExprData::Func { args, .. } => args.iter().any(|a| expr_is_non_finite(*a, pool)),
         // `RootSum` and `Piecewise` bind or branch over sub-expressions that
         // the arms above never reach. Not descending here let an `∞` hide
@@ -6431,6 +6710,14 @@ fn subs_var(expr: ExprId, var: ExprId, value: ExprId, pool: &ExprPool) -> ExprId
 /// structurally simpler at each step, but the cap is the hard guarantee against
 /// pathological inputs.
 const U_SUBST_MAX_DEPTH: u32 = 3;
+
+/// The substitution variable of nesting level `depth`.  Distinct per level: at
+/// `depth ≥ 1` the integration variable *is* the outer level's `u`, and reusing
+/// its symbol would make every inner `u = g(var)` replace `g` by `var` itself,
+/// so no nested substitution could ever apply.
+fn usub_symbol(depth: u32, pool: &ExprPool) -> ExprId {
+    pool.symbol(format!("__usub_u{depth}"), crate::kernel::Domain::Real)
+}
 
 /// Maximum number of candidate inner functions `g` tried per call, so degenerate
 /// inputs cannot cause combinatorial blow-up.
@@ -6531,7 +6818,7 @@ fn try_u_substitution(
 
             // Replace g with a fresh symbol u and check the quotient depends on
             // x only through g.
-            let u = pool.symbol("__usub_u", crate::kernel::Domain::Real);
+            let u = usub_symbol(depth, pool);
             let mut fwd = HashMap::new();
             fwd.insert(g, u);
             let replaced = crate::kernel::subs(quotient, &fwd, pool);
@@ -7159,6 +7446,220 @@ mod tests {
 
     fn p() -> ExprPool {
         ExprPool::new()
+    }
+
+    /// An exact exp/log rewrite of the caller's integrand reaches the routes
+    /// that run only on the caller's integrand, and a parametric answer for
+    /// the normal form is accepted for the original spelling.
+    #[test]
+    fn an_exp_log_rewrite_keeps_the_caller_standing() {
+        let pool = p();
+        let k = pool.symbol("k", Domain::Real);
+        let m = pool.symbol("m", Domain::Real);
+        let two = pool.integer(2_i32);
+        let k2 = pool.func("exp", vec![pool.mul(vec![two, pool.func("log", vec![k])])]);
+        let f = pool.pow(pool.add(vec![k2, pool.pow(m, two)]), pool.integer(-1_i32));
+        let r = integrate(f, k, &pool).expect("1/(exp(2·log k) + m²) integrates");
+        assert!(verify_antiderivative_status_parametric(r.value, f, k, &pool).is_some());
+    }
+
+    /// A nested derivative-divides step integrates in the outer level's `u`;
+    /// its own substitution variable must be a different symbol, or the
+    /// reduced integrand never loses `var` and every nested step is dead.
+    #[test]
+    fn nested_u_substitution_uses_a_fresh_variable() {
+        let pool = p();
+        let u0 = usub_symbol(0, &pool);
+        assert_ne!(usub_symbol(1, &pool), u0);
+        // ∫ 2·u0·cos(u0²) du0 at depth 1, as a depth-0 substitution hands it on.
+        let sq = pool.pow(u0, pool.integer(2_i32));
+        let f = pool.mul(vec![pool.integer(2_i32), u0, pool.func("cos", vec![sq])]);
+        let mut ctx = IntegrateCtx::detached();
+        let r = try_u_substitution(&mut ctx, f, u0, &pool, 1)
+            .expect("no budget")
+            .expect("u1 = u0² closes it");
+        assert!(verify_antiderivative(r, f, u0, &pool));
+    }
+
+    /// The definite path's second attempt (after a domain hole) reports a
+    /// budget trip as a trip; it used to be replaced by the first attempt's
+    /// `E-INT-001` refusal.
+    #[test]
+    fn a_trip_in_the_second_definite_attempt_is_a_trip() {
+        let mut ctx = IntegrateCtx::detached();
+        let hole = |_: &mut IntegrateCtx| -> Result<(), FtcFailure> {
+            Err(FtcFailure::DomainHole("hole".into()))
+        };
+        let r = retry_on_domain_hole(&mut ctx, hole, |_| {
+            Err(FtcFailure::from(IntegrationError::from(
+                crate::budget::BudgetError::Cancelled,
+            )))
+        });
+        let e = IntegrationError::from(r.unwrap_err());
+        assert_eq!(e.budget_code(), Some("E-BUDGET-003"), "{e}");
+        let r = retry_on_domain_hole(&mut ctx, hole, |_| Err(declined("other".into())));
+        assert_eq!(
+            IntegrationError::from(r.unwrap_err()),
+            IntegrationError::NotImplemented("hole".into())
+        );
+    }
+
+    /// A proved divergence carries its own code and remediation, not
+    /// `E-INT-001`'s "try an equivalent form".
+    #[test]
+    fn a_proved_divergence_is_e_int_005() {
+        use crate::errors::AlkahestError;
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        let f = pool.pow(x, pool.integer(-2_i32));
+        let ninf = pool.mul(vec![pool.integer(-1_i32), pool.pos_infinity()]);
+        let e = integrate_definite(f, x, ninf, pool.pos_infinity(), &pool)
+            .expect_err("∫ x⁻² over ℝ diverges");
+        assert!(e.is_divergent(), "{e}");
+        assert_eq!(e.code(), "E-INT-005");
+        assert!(!e.is_budget());
+        assert!(
+            e.to_string()
+                .starts_with("integrate: the integral diverges: "),
+            "{e}"
+        );
+        assert!(e.remediation().unwrap().contains("principal value"));
+    }
+
+    /// `∫₀ᵗ (4πσ)^{−1/2}·√(4πσ) dσ` (the source term of the heat kernel's
+    /// Duhamel integral): an antiderivative of the form `σ·(4πσ)^{−1/2}·√(4πσ)`
+    /// substitutes to `0·0^{−1/2}` at `σ = 0`.  That artifact must not be
+    /// returned as part of a value: the endpoint value is the limit, or the
+    /// definite integral is refused.
+    #[test]
+    fn a_removable_endpoint_singularity_is_a_limit_not_a_value() {
+        let pool = p();
+        // σ and t positive, as `pde::green` builds them.
+        let sg = pool.symbol("sg", Domain::Positive);
+        let t = pool.symbol("t", Domain::Positive);
+        let pi = pool.symbol("pi", Domain::Real);
+        let w = pool.mul(vec![pool.integer(4_i32), pi, sg]);
+        let f = pool.mul(vec![
+            pool.pow(w, pool.rational(-1, 2)),
+            pool.func("sqrt", vec![w]),
+        ]);
+        let anti = pool.mul(vec![sg, f]);
+        // `0^q`, `q < 0`, anywhere in the simplified expression (checked
+        // independently of the gate under test).
+        fn pole(e: ExprId, pool: &ExprPool) -> bool {
+            match pool.get(e) {
+                ExprData::Pow { base, exp } => {
+                    let neg = match pool.get(exp) {
+                        ExprData::Integer(n) => n.0 < 0,
+                        ExprData::Rational(r) => r.0 < 0,
+                        _ => false,
+                    };
+                    (neg && matches!(pool.get(base), ExprData::Integer(b) if b.0 == 0))
+                        || pole(base, pool)
+                }
+                ExprData::Add(xs) | ExprData::Mul(xs) | ExprData::Func { args: xs, .. } => {
+                    xs.iter().any(|&x| pole(x, pool))
+                }
+                _ => false,
+            }
+        }
+        // The endpoint value is the limit, `0`; never the substituted artifact.
+        let at_zero = eval_bound(anti, sg, pool.integer(0_i32), None, &pool)
+            .expect("lim σ·(4πσ)^(-1/2)·√(4πσ) = 0 at σ = 0");
+        let at_zero = simplify(at_zero, &pool).value;
+        assert!(!pole(at_zero, &pool), "{}", pool.display(at_zero));
+        assert_eq!(at_zero, pool.integer(0_i32), "{}", pool.display(at_zero));
+        // The definite integral: a value without a pole artifact, or a refusal.
+        if let Ok(v) = integrate_definite(f, sg, pool.integer(0_i32), t, &pool) {
+            let v = simplify(v.value, &pool).value;
+            assert!(!pole(v, &pool), "{}", pool.display(v));
+        }
+        assert!(expr_is_non_finite(
+            pool.pow(pool.integer(0_i32), pool.rational(-1, 2)),
+            &pool
+        ));
+    }
+
+    /// Convergent integrals whose antiderivative is singular term by term at
+    /// an endpoint (`Ei(0) − Ei(0)`, `li(1) − li(1)`, a term of a sum with
+    /// `s ≤ 0`): each must come out as its value or be refused — never as a
+    /// divergence claim, and never as the termwise endpoint values cancelled
+    /// to a wrong number.  Expected values by quadrature (mpmath, 30 digits).
+    #[test]
+    fn termwise_endpoint_singularities_give_the_value_or_a_refusal() {
+        let pool = p();
+        let mut syms = HashMap::new();
+        let x = pool.symbol("x", Domain::Real);
+        let t = pool.symbol("t", Domain::Real);
+        syms.insert("x".to_string(), x);
+        let int = |n: i64| pool.integer(n);
+        let inf = pool.pos_infinity();
+        let half = pool.rational(1, 2);
+        let cases: [(&str, ExprId, ExprId, f64); 10] = [
+            (
+                "(exp(-x) - exp(-2*x))/x",
+                int(0),
+                inf,
+                std::f64::consts::LN_2,
+            ),
+            ("(exp(-x) - exp(-3*x))/x", int(0), inf, 3f64.ln()),
+            ("(exp(-x) - exp(-x^2))/x", int(0), inf, -0.288_607_832_451),
+            (
+                "x^(-3/2)*(exp(-x) - exp(-2*x))",
+                int(0),
+                inf,
+                1.468_348_847_451,
+            ),
+            (
+                "atan(x)/x + x^(-3/2)*sqrt(1-x) - x^(-3/2)",
+                int(0),
+                int(1),
+                -0.225_627_059_413,
+            ),
+            ("(exp(-x) - exp(-2*x))/x", int(0), int(1), 0.522_663_756_872),
+            ("(exp(-x) - exp(-2*x))/x", int(0), t, 0.522_663_756_872),
+            ("(x - 1)/log(x)", int(0), int(1), std::f64::consts::LN_2),
+            ("(x - 1)/log(x)", half, int(1), 0.433_138_193_946),
+            ("(cos(x) - cos(2*x))/x", int(0), int(1), 0.607_570_274_686),
+        ];
+        for (src, lo, hi, want) in cases {
+            let f = crate::parse::parse(src, &pool, &mut syms).expect("parses");
+            match integrate_definite(f, x, lo, hi, &pool) {
+                Ok(v) => {
+                    // A symbolic upper bound `t` is checked at `t = 1`.
+                    let v = simplify(subs_var(v.value, t, int(1), &pool), &pool).value;
+                    let got =
+                        crate::jit::eval_interp(v, &HashMap::new(), &pool).unwrap_or_else(|| {
+                            panic!("{src}: value {} does not evaluate", pool.display(v))
+                        });
+                    assert!(
+                        (got - want).abs() < 1e-8,
+                        "{src} over [{}, {}]: {} = {got}, want {want}",
+                        pool.display(lo),
+                        pool.display(hi),
+                        pool.display(v)
+                    );
+                }
+                Err(e) => assert!(!e.is_divergent(), "{src}: {e}"),
+            }
+        }
+    }
+
+    /// `∫₀ᵗ dx/x` substituted `log(0)` into the difference and returned
+    /// `log(t) − log(0)`.  `log(0)` is a pole like `0^{−1}`.
+    #[test]
+    fn log_of_zero_at_an_endpoint_is_not_a_value() {
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        let t = pool.symbol("t", Domain::Real);
+        let f = pool.pow(x, pool.integer(-1_i32));
+        if let Ok(v) = integrate_definite(f, x, pool.integer(0_i32), t, &pool) {
+            panic!("∫₀ᵗ dx/x returned {}", pool.display(v.value));
+        }
+        assert!(expr_is_non_finite(
+            pool.func("log", vec![pool.integer(0_i32)]),
+            &pool
+        ));
     }
 
     /// The route order is semantic (verification strength, ownership, cost of

@@ -322,9 +322,10 @@ fn substitution_candidates(
             continue;
         }
         tried += 1;
-        // The pre-normalising tier (`eᵘ·sin³u` by product-to-sum) runs only
-        // at the outermost `integrate`; this inner integral is a fresh
-        // problem in `u`, so give it that tier explicitly.
+        // The pre-normalising route (`eᵘ·sin³u` by product-to-sum) runs only
+        // on the caller's integrand (`Scope::CallerOnly`); this inner integral
+        // is a sub-problem in `u` — not a rewrite of the caller's — so give it
+        // that route explicitly.
         let inner = match integrate_sub(ctx, h, u, pool) {
             Ok(v) => v.value,
             Err(_) => match super::prenorm::try_prenormalised(ctx, h, u, pool) {

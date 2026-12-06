@@ -92,7 +92,19 @@ impl<T> From<Result<T, IntegrationError>> for RouteOutcome<T> {
                 None => match e {
                     IntegrationError::NonElementary(msg) => RouteOutcome::Impossible(msg),
                     IntegrationError::NotImplemented(msg) => RouteOutcome::Declined(msg),
-                    other => RouteOutcome::Declined(other.to_string()),
+                    // `DivisionByZero` / `UnsupportedExtensionDegree` have no
+                    // constructor left in the integrator (they are kept on the
+                    // public enum for semver).  The old cascade *stopped* on
+                    // them; a decline here would let the next route run, so a
+                    // revived constructor must decide its outcome explicitly —
+                    // the debug assertion makes the tests say so.
+                    other => {
+                        debug_assert!(
+                            false,
+                            "legacy IntegrationError variant reached a route: {other}"
+                        );
+                        RouteOutcome::Declined(other.to_string())
+                    }
                 },
             },
         }
