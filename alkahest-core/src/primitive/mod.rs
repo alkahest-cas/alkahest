@@ -77,6 +77,11 @@ bitflags::bitflags! {
         const DIFF_REVERSE  = 1 << 2;
         const NUMERIC_F64   = 1 << 3;
         const NUMERIC_BALL  = 1 << 4;
+        /// The LLVM backend has a lowering for this primitive (its
+        /// `jit::LLVM_UNARY` table). This is a property of the backend, not
+        /// of the build: whether *this* build contains the LLVM backend at
+        /// all is [`crate::jit::llvm_jit_available`]
+        /// (`capabilities()["features"]["llvm_jit"]` from Python).
         const LOWER_LLVM    = 1 << 5;
         const LEAN_THEOREM  = 1 << 6;
         /// The validated-bounds subsystem ([`crate::validated`]) has a
@@ -224,8 +229,10 @@ pub trait Primitive: 'static + Send + Sync {
         facts::lookup(self.name()).map_or(Parity::Neither, |f| f.parity)
     }
 
-    /// The value is real at every real argument where the function is defined
-    /// (isolated poles allowed, a complex-valued region not).
+    /// The value is real whenever every argument is real and the function is
+    /// defined there (isolated poles allowed, a complex-valued region not).
+    /// `false` when that fails anywhere, e.g. the Ferrers
+    /// `assoc_legendre_p(1, 1, 2) = −i√3`, or is not known.
     fn real_on_reals(&self) -> bool {
         facts::lookup(self.name()).is_some_and(|f| f.real_on_reals)
     }
@@ -689,7 +696,8 @@ impl PrimitiveRegistry {
             .map_or(Parity::Neither, |e| e.facts().parity)
     }
 
-    /// [`Primitive::real_on_reals`] of a registered primitive; `false` otherwise.
+    /// [`Primitive::real_on_reals`] of a registered primitive (real at every
+    /// all-real argument list where defined); `false` otherwise.
     pub fn real_on_reals(&self, name: &str) -> bool {
         self.map.get(name).is_some_and(|e| e.facts().real_on_reals)
     }
@@ -4664,6 +4672,27 @@ mod lower_llvm_tests {
         }
         for name in ["tan", "erf", "gamma", "bessel_j"] {
             assert!(!reg.capabilities(name).contains(Capabilities::LOWER_LLVM));
+        }
+    }
+
+    /// `real_on_reals` must hold at every all-real argument list: the Ferrers
+    /// `assoc_legendre_p(1, 1, 2) = −i√3`, and `polygamma` / the orthogonal
+    /// polynomials leave ℝ for non-integer order or degree.
+    #[test]
+    fn real_on_reals_excludes_the_parametric_families() {
+        let reg = PrimitiveRegistry::dispatch_registry();
+        for name in [
+            "assoc_legendre_p",
+            "legendre_p",
+            "chebyshev_t",
+            "jacobi_p",
+            "gegenbauer_c",
+            "polygamma",
+        ] {
+            assert!(!reg.real_on_reals(name), "{name}");
+        }
+        for name in ["sin", "atan2", "min", "beta", "erfc"] {
+            assert!(reg.real_on_reals(name), "{name}");
         }
     }
 }

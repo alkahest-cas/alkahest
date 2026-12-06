@@ -108,3 +108,21 @@ def test_every_primitive_renders(row):
     assert alkahest.unicode_str(e)
     if row["latex"] is not None:
         assert tex.startswith(row["latex"]), (tex, row["latex"])
+
+
+def test_missing_constructor_is_a_parse_error(monkeypatch):
+    """A registered primitive with no Python constructor is reported as an
+    ``AlkahestError`` naming it, not an ``AttributeError`` from the parser."""
+    from alkahest import _parse
+
+    monkeypatch.setitem(_parse._CONSTRUCTOR_OF_NODE, "erfc", "no_such_constructor")
+    _parse._function_table.cache_clear()
+    try:
+        with pytest.raises(alkahest.ParseError, match="erfc") as info:
+            alkahest.parse("erfc(x)")
+        assert isinstance(info.value, alkahest.AlkahestError)
+        assert info.value.code == "E-PARSE-003"
+    finally:
+        monkeypatch.undo()
+        _parse._function_table.cache_clear()
+    assert alkahest.parse("erfc(x)").node()[1] == "erfc"
