@@ -91,31 +91,22 @@ pub fn simplify_par_with_config(
     pool: &ExprPool,
     config: &SimplifyConfig,
 ) -> DerivedExpr<ExprId> {
+    if config.expand {
+        crate::simplify::rules::clear_expand_limits();
+    }
     let rules: Rules = Arc::new(crate::simplify::rules_for_config(config));
-    let mut current = expr;
-    let mut full_log = DerivationLog::new();
-    for _ in 0..config.max_iterations {
-        // Fresh memo per pass, exactly as `simplify_with` does, so each sweep
-        // sees the expression produced by the previous one.
-        let memo = Memo::default();
-        let result = simplify_node_par(current, pool, &rules, &memo);
-        full_log = full_log.merge(result.log);
-        if result.value == current {
-            break;
-        }
-        current = result.value;
-    }
-
-    // Assumption-driven (colored e-graph) pass, mirroring `simplify_with`.
-    // Without this, `simplify_par` silently ignored both explicit assumptions
-    // and static symbol domains that the sequential path honours.
-    let mut assumptions = config.assumptions.clone();
-    super::assumptions::collect_static_domain_facts(current, pool, &mut assumptions);
-    if !assumptions.is_empty() {
-        let colored = super::colored_egraph::apply_colored_if_needed(current, pool, &assumptions);
-        return DerivedExpr::with_log(colored.value, full_log.merge(colored.log));
-    }
-    DerivedExpr::with_log(current, full_log)
+    // Fresh memo per pass, so each sweep sees the expression produced by the
+    // previous one.
+    let current = crate::simplify::engine::fixpoint(expr, config.max_iterations, |e| {
+        simplify_node_par(e, pool, &rules, &Memo::default())
+    });
+    // The same finish as every other driver: the closing zero-sum sweep and
+    // the assumption (colored e-graph) pass. Without the sweep this driver
+    // disagreed with `simplify` whenever the sweep proves a sum zero, and
+    // `simplify_auto` picks this driver by core count.
+    crate::simplify::engine::finish_pass(current, pool, rules.as_ref(), config, |v| {
+        simplify_par_with_config(v, pool, config)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -358,6 +349,56 @@ mod tests {
 
     fn p() -> ExprPool {
         ExprPool::new()
+    }
+
+    /// Inputs whose answer needs the closing zero-sum sweep or the colored
+    /// pass: every driver now runs the same finish, so they agree.
+    fn finish_sensitive(pool: &ExprPool) -> Vec<ExprId> {
+        let x = pool.symbol("x", Domain::Real);
+        let pp = pool.symbol("p", Domain::Positive);
+        let ys: Vec<ExprId> = (0..4)
+            .map(|i| pool.symbol(format!("y{i}"), Domain::Real))
+            .collect();
+        let sq = |e| pool.pow(e, pool.integer(2_i32));
+        let trig = pool.add(vec![
+            sq(pool.func("sin", vec![x])),
+            sq(pool.func("cos", vec![x])),
+            pool.integer(-1_i32),
+        ]);
+        let exps = pool.add(vec![
+            pool.func("exp", vec![pool.mul(vec![pool.integer(2_i32), x])]),
+            pool.mul(vec![pool.integer(-1_i32), sq(pool.func("exp", vec![x]))]),
+        ]);
+        let mut wide = ys.clone();
+        wide.push(pool.mul(vec![trig, ys[0]]));
+        let mut wide2 = ys.clone();
+        wide2.push(exps);
+        let colored = pool.add(vec![
+            pool.func("sqrt", vec![sq(pp)]),
+            ys[0],
+            ys[1],
+            ys[2],
+            pool.func("abs", vec![pp]),
+        ]);
+        vec![trig, exps, pool.add(wide), pool.add(wide2), colored]
+    }
+
+    #[test]
+    fn every_driver_runs_the_same_finish() {
+        let pool = p();
+        let inputs = finish_sensitive(&pool);
+        let batch = crate::simplify::simplify_batch(&inputs, &pool);
+        for (i, &e) in inputs.iter().enumerate() {
+            let seq = simplify(e, &pool).value;
+            assert_eq!(simplify_par(e, &pool).value, seq, "par {}", pool.display(e));
+            assert_eq!(
+                crate::simplify::redex::simplify_redex(e, &pool).value,
+                seq,
+                "redex {}",
+                pool.display(e)
+            );
+            assert_eq!(batch[i].value, seq, "batch {}", pool.display(e));
+        }
     }
 
     #[test]
