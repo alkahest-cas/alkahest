@@ -1147,7 +1147,7 @@ fn contains_float(e: ExprId, pool: &ExprPool) -> bool {
 
 /// Free symbols of `e` (not `π`, not `i`), in first-seen order; a DAG walk,
 /// linear in the number of distinct nodes.
-fn free_symbols(e: ExprId, pool: &ExprPool) -> Vec<ExprId> {
+pub(crate) fn free_symbols(e: ExprId, pool: &ExprPool) -> Vec<ExprId> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut stack = vec![e];
@@ -1734,6 +1734,13 @@ pub enum ZeroStatus {
 }
 
 impl ZeroStatus {
+    /// True only for [`ZeroStatus::ProvedZero`]: for call sites where an
+    /// inconclusive answer is safe to treat as "not zero" (a conservative test
+    /// that only ever gives up an optimisation, never a mathematical claim).
+    pub(crate) fn is_proven_zero(self) -> bool {
+        self == ZeroStatus::ProvedZero
+    }
+
     /// `Some(true)`, `Some(false)` or `None` (undetermined).
     pub fn verdict(self) -> Option<bool> {
         match self {
@@ -1864,7 +1871,7 @@ pub fn zero_test(
         }
     }
     // 3. Numeric evidence.
-    let mut t = numeric_test(simplified, pool, assumptions);
+    let mut t = numeric_test(simplified, pool, assumptions, Sampling::ZERO_TEST);
     if has_float && t.status == ZeroStatus::ProvedNonzero {
         t.status = ZeroStatus::Unknown;
         t.evidence
@@ -2036,17 +2043,127 @@ fn admissible(
     true
 }
 
+/// How hard the numeric half looks for a non-vanishing certificate.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sampling {
+    /// Sample points tried (one when the expression has no free symbol).
+    points: usize,
+    /// Working precisions, tried in order at each point until a ball
+    /// excludes zero or is tiny.
+    precisions: &'static [u32],
+    /// No numeric verdict for more free symbols than this.
+    max_symbols: usize,
+    /// No numeric verdict for a DAG with more distinct nodes than this.
+    max_nodes: usize,
+    /// Fall back to double-precision complex samples (evidence only) when no
+    /// real ball could be evaluated.
+    complex_evidence: bool,
+}
+
+impl Sampling {
+    /// [`zero_test`]: up to 16 admissible points at 128, 512 and 2048 bits.
+    pub(crate) const ZERO_TEST: Sampling = Sampling {
+        points: 16,
+        precisions: &[128, 512, 2048],
+        max_symbols: usize::MAX,
+        max_nodes: usize::MAX,
+        complex_evidence: true,
+    };
+
+    /// A pivot search asks this of every candidate entry, and most entries
+    /// really are non-zero: three points at 128 bits. The caps bound the cost
+    /// of one evaluation (proportional to the DAG size, not the symbol count;
+    /// 144 symbols is a 12×12 fully symbolic matrix).
+    pub(crate) const PIVOT: Sampling = Sampling {
+        points: 3,
+        precisions: &[128],
+        max_symbols: 144,
+        max_nodes: 250_000,
+        complex_evidence: false,
+    };
+}
+
+/// Symbol spellings that denote a value no sampler models. The kernel's own
+/// `∞` and non-finite floats are caught by the pool's non-finite flag.
+pub(crate) const OPAQUE_SYMBOLS: &[&str] = &["oo", "inf", "infinity", "zoo", "nan", "NaN"];
+
+/// Whether `expr` may be evaluated at sample points at all: no non-finite
+/// value and no symbol spelled like one (binding `oo` to a rational would
+/// "certify" `oo − oo` non-zero), and within `sampling`'s size caps.
+fn samplable(expr: ExprId, pool: &ExprPool, syms: &[ExprId], sampling: Sampling) -> bool {
+    if mentions_opaque(expr, pool, syms) || syms.len() > sampling.max_symbols {
+        return false;
+    }
+    sampling.max_nodes == usize::MAX || dag_size_at_most(expr, pool, sampling.max_nodes)
+}
+
+/// Whether `expr` (with free symbols `syms`) mentions a value no sampler or
+/// normaliser models: a non-finite atom, or a symbol spelled like one.
+pub(crate) fn mentions_opaque(expr: ExprId, pool: &ExprPool, syms: &[ExprId]) -> bool {
+    pool.has_non_finite(expr)
+        || syms.iter().any(|&s| {
+            pool.with(s, |d| {
+                matches!(d, ExprData::Symbol { name, .. } if OPAQUE_SYMBOLS.contains(&name.as_str()))
+            })
+        })
+}
+
+/// Whether `expr` has at most `cap` distinct nodes.
+pub(crate) fn dag_size_at_most(expr: ExprId, pool: &ExprPool, cap: usize) -> bool {
+    let mut seen = super::idmap::IdSet::default();
+    let mut stack = vec![expr];
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x) {
+            continue;
+        }
+        if seen.len() > cap {
+            return false;
+        }
+        pool.with(x, |d| d.for_each_child(|c| stack.push(c)));
+    }
+    true
+}
+
+/// The numeric half alone: [`ZeroStatus::ProvedNonzero`] from a rigorous ball
+/// excluding zero at an admissible sample point, `ProbablyZero` on tiny balls
+/// everywhere, `Unknown` otherwise. Never `ProvedZero`.
+pub(crate) fn numeric_status(expr: ExprId, pool: &ExprPool, sampling: Sampling) -> ZeroStatus {
+    numeric_test(expr, pool, None, sampling).status
+}
+
+/// The exact half alone: the rational normal form over atoms (module docs).
+/// `ProvedZero` / `ProvedNonzero` are proofs; anything else is `Unknown`.
+/// Floats never produce a verdict.
+pub(crate) fn exact_status(expr: ExprId, pool: &ExprPool) -> ZeroStatus {
+    if contains_float(expr, pool) {
+        return ZeroStatus::Unknown;
+    }
+    match Normalizer::new(pool, Limits::ZERO_TEST).decide(expr) {
+        Some(true) => ZeroStatus::ProvedZero,
+        Some(false) => ZeroStatus::ProvedNonzero,
+        None => ZeroStatus::Unknown,
+    }
+}
+
 fn numeric_test(
     expr: ExprId,
     pool: &ExprPool,
     assumptions: Option<&super::assumptions::AssumptionContext>,
+    sampling: Sampling,
 ) -> ZeroTest {
     let syms = free_symbols(expr, pool);
+    if !samplable(expr, pool, &syms, sampling) {
+        return ZeroTest::new(
+            ZeroStatus::Unknown,
+            "none",
+            vec!["not sampled: non-finite or opaque value, or over the size cap".into()],
+        );
+    }
     let mut evidence = Vec::new();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut near_zero = 0usize;
     let mut tried = 0usize;
-    let points = if syms.is_empty() { 1 } else { 16 };
+    let points = if syms.is_empty() { 1 } else { sampling.points };
     for k in 0..points {
         let mut point: HashMap<ExprId, Rational> = HashMap::new();
         let mut desc = Vec::new();
@@ -2081,7 +2198,7 @@ fn numeric_test(
             continue;
         }
         let mut last = None;
-        for prec in [128u32, 512, 2048] {
+        for &prec in sampling.precisions {
             let b = ball_at(prec);
             let Some(val) = ball_eval(expr, pool, &b, prec) else {
                 break;
@@ -2135,7 +2252,7 @@ fn numeric_test(
     if tried > 0 && near_zero == tried && near_zero >= needed {
         return ZeroTest::new(ZeroStatus::ProbablyZero, "arb_sampling", evidence);
     }
-    if tried == 0 {
+    if tried == 0 && sampling.complex_evidence {
         // Complex-valued (or not ball-evaluable): double-precision evidence
         // only, never a proof.
         if let Some(t) = complex_samples(expr, pool, &syms) {
@@ -2185,6 +2302,34 @@ mod tests {
 
     fn zt(e: ExprId, pool: &ExprPool) -> ZeroStatus {
         zero_test(e, pool, None).status
+    }
+
+    /// `erf(∞) − 1` and `exp(−∞)` are zero as limits; sampling `∞` at a
+    /// rational point "proved" both non-zero (`is_zero` returned `False`).
+    /// A non-finite value, or a symbol spelled like one, is never sampled.
+    #[test]
+    fn infinity_is_never_sampled() {
+        let pool = ExprPool::new();
+        let inf = pool.pos_infinity();
+        let oo = pool.symbol("oo", Domain::Real);
+        let erf_minus_1 = |big| pool.add(vec![pool.func("erf", vec![big]), pool.integer(-1_i32)]);
+        let exp_neg = pool.func("exp", vec![pool.mul(vec![pool.integer(-1_i32), inf])]);
+        // (`exp(−oo)` for a *symbol* named `oo` is non-zero by the exact normal
+        // form, which is right for a symbol: `exp` has no zero.)
+        for e in [erf_minus_1(inf), erf_minus_1(oo), exp_neg] {
+            {
+                assert_ne!(
+                    zt(e, &pool),
+                    ZeroStatus::ProvedNonzero,
+                    "{}",
+                    pool.display(e)
+                );
+                assert_ne!(
+                    numeric_status(e, &pool, Sampling::PIVOT),
+                    ZeroStatus::ProvedNonzero
+                );
+            }
+        }
     }
 
     #[test]

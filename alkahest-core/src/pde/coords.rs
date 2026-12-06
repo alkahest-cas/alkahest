@@ -191,7 +191,7 @@ impl CoordinatesN {
         for i in 0..n {
             for j in i + 1..n {
                 let ip = dot(&tangent[i], &tangent[j]);
-                if zero_status(pool, ip) != ZeroStatus::Zero {
+                if zero_status(pool, ip) != ZeroStatus::ProvedZero {
                     return Err(PdeError::CoordinateChart(format!(
                         "the chart is not orthogonal: ∂r/∂{} · ∂r/∂{} = {} is not proved zero",
                         pool.display(vars[i]),
@@ -204,7 +204,7 @@ impl CoordinatesN {
         let mut scale = Vec::with_capacity(n);
         for i in 0..n {
             let h2 = dot(&tangent[i], &tangent[i]);
-            if zero_status(pool, h2) != ZeroStatus::NonZero {
+            if zero_status(pool, h2) != ZeroStatus::ProvedNonzero {
                 return Err(PdeError::CoordinateChart(format!(
                     "the scale factor of {} (h² = {}) is not proved non-zero",
                     pool.display(vars[i]),

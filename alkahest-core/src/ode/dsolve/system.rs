@@ -399,10 +399,11 @@ fn confirm_spectrum(
 
 fn is_triangular(a: &Matrix, pool: &ExprPool) -> bool {
     let n = a.rows;
-    let upper =
-        (0..n).all(|i| (0..i).all(|j| matches!(zero_status(pool, a.get(i, j)), ZeroStatus::Zero)));
-    let lower = (0..n)
-        .all(|i| ((i + 1)..n).all(|j| matches!(zero_status(pool, a.get(i, j)), ZeroStatus::Zero)));
+    let upper = (0..n)
+        .all(|i| (0..i).all(|j| matches!(zero_status(pool, a.get(i, j)), ZeroStatus::ProvedZero)));
+    let lower = (0..n).all(|i| {
+        ((i + 1)..n).all(|j| matches!(zero_status(pool, a.get(i, j)), ZeroStatus::ProvedZero))
+    });
     upper || lower
 }
 
@@ -426,7 +427,7 @@ struct DsolveGaps<'a, 'b> {
 impl GapPolicy for DsolveGaps<'_, '_> {
     fn classify(&mut self, lambda: ExprId, mu: ExprId, pool: &ExprPool) -> Gap {
         let d = putzer::normalised_gap(lambda, mu, pool);
-        if lambda == mu || matches!(zero_status(pool, d), ZeroStatus::Zero) {
+        if lambda == mu || matches!(zero_status(pool, d), ZeroStatus::ProvedZero) {
             return Gap::Confluent;
         }
         require_nonzero(d, self.ctx, pool);
@@ -568,7 +569,7 @@ fn negate_time(phi: &[Vec<ExprId>], t: ExprId, pool: &ExprPool) -> Vec<Vec<ExprI
 }
 
 fn is_zero(e: ExprId, pool: &ExprPool) -> bool {
-    matches!(zero_status(pool, e), ZeroStatus::Zero)
+    matches!(zero_status(pool, e), ZeroStatus::ProvedZero)
 }
 
 fn collect_symbol_names(expr: ExprId, pool: &ExprPool, out: &mut HashSet<String>) {

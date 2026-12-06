@@ -173,7 +173,7 @@ impl Coordinates {
             for j in (i + 1)..3 {
                 let inner = super::dot(&tangent[i], &tangent[j], pool);
                 let status = zero_status(pool, inner);
-                if status != ZeroStatus::Zero {
+                if status != ZeroStatus::ProvedZero {
                     return Err(VectorError::NonOrthogonal {
                         pair: (i, j),
                         inner_product: pool.display(inner).to_string(),
@@ -187,12 +187,12 @@ impl Coordinates {
         for i in 0..3 {
             let h_sq = super::norm_squared(&tangent[i], pool);
             let status = zero_status(pool, h_sq);
-            if status != ZeroStatus::NonZero {
+            if status != ZeroStatus::ProvedNonzero {
                 let h = simplify(pool.func("sqrt", vec![h_sq]), pool).value;
                 return Err(VectorError::DegenerateScaleFactor {
                     index: i,
                     scale_factor: pool.display(h).to_string(),
-                    proven_zero: status == ZeroStatus::Zero,
+                    proven_zero: status == ZeroStatus::ProvedZero,
                 });
             }
             scale[i] = simplify(pool.func("sqrt", vec![h_sq]), pool).value;
