@@ -200,8 +200,15 @@ on sample points, not a proof of normalisability.
 that `−½(Δv + |∇v|²) + V` reduces to a constant at the fitted `N`. The
 residual is assembled summand by summand, expanded, grouped by the
 particles each term involves and simplified group by group, so the cost
-grows like `N³`. This is an exact proof at the fitted `N`; nothing is
-sampled.
+grows like `N³`. A group the simplifier cannot reduce because it holds a
+distance under a square root (`r_ij = √Q`, from a `P` or `R` leaf inside a
+`log` or a quotient) is decided exactly once more: each `√Q` becomes a symbol
+`ρ`, the group is put over one denominator, numerator and denominator are
+reduced modulo `ρ² = Q`, and `ρ` is cleared from the denominator by its
+conjugate; the group is proved constant only when the numerator is then the
+constant times the denominator (anything else stays undecided, never
+refuted). This is how Hooke's atom `log(1 + r₁₂/2) − (r₁² + r₂²)/4` is proved
+with `E = 2`. This is an exact proof at the fitted `N`; nothing is sampled.
 
 <!-- doc-check: needs numpy -->
 ```python
