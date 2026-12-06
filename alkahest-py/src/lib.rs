@@ -288,6 +288,7 @@ mod many_body;
 mod noncommutative;
 mod numfield;
 mod orthopoly;
+mod primitives;
 mod specfun;
 mod stabilizer;
 mod tensor;
@@ -24383,6 +24384,7 @@ fn alkahest(m: &Bound<'_, PyModule>) -> PyResult<()> {
     many_body::register(m)?;
     noncommutative::register(m)?;
     specfun::register(m)?;
+    primitives::register(m)?;
     verified_ode::register(m)?;
     energy_bounds::register(m)?;
     m.add_function(wrap_pyfunction!(py_euler_maclaurin, m)?)?;
