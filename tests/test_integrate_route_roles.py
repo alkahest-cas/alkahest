@@ -164,3 +164,14 @@ def test_factored_endpoint_singularity_gives_the_value_or_a_refusal(P, src):
     want = base / 3 if "k*log" in src else 3 * base
     got = ak.eval_expr(value, {k: 3.0, a: 3.0})
     assert abs(got - float(want)) < 1e-8, (src, str(value))
+
+
+@pytest.mark.parametrize("domain", ["complex", "nonzero"])
+def test_a_complex_coefficient_is_not_regrouped_on_the_real_line(P, domain):
+    """``Ei(w) = γ + log|w| + A(w)`` is a real-line identity: at ``c = i`` the
+    integral is ``2i·Si(1)``, and the regrouping would be off by ``iπ``."""
+    x = P.symbol("x")
+    c = P.symbol("c", domain)
+    f = (ak.exp(c * x) - ak.exp(-c * x)) / x
+    with pytest.raises(ak.IntegrationError):
+        ak.integrate(f, x, P.integer(0), P.integer(1))
