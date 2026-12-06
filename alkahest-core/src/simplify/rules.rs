@@ -1986,7 +1986,7 @@ fn distribute_and_collect(
 /// means "not established here".  Used to decide whether an identity that
 /// holds on ℝ may fire; on ℂ the same identity is false, so an unknown must
 /// be treated as complex.
-fn is_provably_real(expr: ExprId, pool: &ExprPool, depth: u32) -> bool {
+pub(crate) fn is_provably_real(expr: ExprId, pool: &ExprPool, depth: u32) -> bool {
     if depth == 0 {
         return false;
     }

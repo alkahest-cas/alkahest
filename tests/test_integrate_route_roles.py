@@ -125,3 +125,53 @@ def test_log_of_zero_at_an_endpoint_is_not_a_value(P):
     x, t = P.symbol("x"), P.symbol("t")
     with pytest.raises(ak.AlkahestError):
         ak.integrate(1 / x, x, P.integer(0), t)
+
+
+@pytest.mark.parametrize(
+    ("src", "lo", "hi", "mp_f"),
+    [
+        ("log(x*(1-x))", 0, 1, lambda m, x: m.log(x * (1 - x))),
+        ("(exp(x) - exp(-x))/x", 0, 1, lambda m, x: (m.exp(x) - m.exp(-x)) / x),
+    ],
+)
+def test_singular_endpoint_with_a_regroupable_limit_is_answered(P, src, lo, hi, mp_f):
+    """Each antiderivative term is singular at an endpoint but their sum has a
+    limit there: ``∫₀¹ log(x(1−x)) dx = −2``, ``∫₀¹ (eˣ − e^{−x})/x dx = 2·Shi(1)``."""
+    mpmath = pytest.importorskip("mpmath")
+    x = P.symbol("x")
+    value = ak.integrate(ak.parse(src, P), x, P.integer(lo), P.integer(hi)).value
+    want = mpmath.quad(lambda s: mp_f(mpmath, s), [lo, hi])
+    assert abs(ak.eval_expr(value, {}) - float(want)) < 1e-8, (src, str(value))
+
+
+@pytest.mark.parametrize("src", ["k*(x - 1)/log(x)", "a*(x - 1)/log(x)", "(x - 1)/(k*log(x))"])
+def test_factored_endpoint_singularity_gives_the_value_or_a_refusal(P, src):
+    """``k·(Ei(log 1) − Ei(2·log 1))`` is singular inside a product; main
+    returned ``k·(Ei(log ½) − Ei(2·log ½))`` ≈ −0.26k for ``∫_{1/2}^1``
+    (true ≈ 0.433k).  Checked at ``k = a = 3``."""
+    mpmath = pytest.importorskip("mpmath")
+    x = P.symbol("x")
+    k = P.symbol("k")
+    a = P.symbol("a")
+    f = ak.parse(src, P)
+    try:
+        value = ak.integrate(f, x, P.rational(1, 2), P.integer(1)).value
+    except ak.IntegrationError as e:
+        code = e.code
+        assert code != "E-INT-005", src
+        return
+    base = mpmath.quad(lambda s: (s - 1) / mpmath.log(s), [0.5, 1])
+    want = base / 3 if "k*log" in src else 3 * base
+    got = ak.eval_expr(value, {k: 3.0, a: 3.0})
+    assert abs(got - float(want)) < 1e-8, (src, str(value))
+
+
+@pytest.mark.parametrize("domain", ["complex", "nonzero"])
+def test_a_complex_coefficient_is_not_regrouped_on_the_real_line(P, domain):
+    """``Ei(w) = γ + log|w| + A(w)`` is a real-line identity: at ``c = i`` the
+    integral is ``2i·Si(1)``, and the regrouping would be off by ``iπ``."""
+    x = P.symbol("x")
+    c = P.symbol("c", domain)
+    f = (ak.exp(c * x) - ak.exp(-c * x)) / x
+    with pytest.raises(ak.IntegrationError):
+        ak.integrate(f, x, P.integer(0), P.integer(1))
