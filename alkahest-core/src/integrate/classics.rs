@@ -353,7 +353,14 @@ pub(super) fn try_definite(
             }
             // A term's divergence is not the sum's: singularities of the
             // terms can cancel.  Decline, so the whole integrand is tried.
-            Err(e) if e.is_divergent() => return None,
+            Err(e) if e.is_divergent() => {
+                return Some(Err(IntegrationError::NotImplemented(format!(
+                    "the term {} of this sum diverges over the interval, but the terms' \
+                     singularities may cancel, so nothing is concluded about the integral; \
+                     declining",
+                    pool.display(t)
+                ))))
+            }
             Err(e) => return Some(Err(e)),
         }
     }

@@ -6260,7 +6260,7 @@ fn eval_bound(
     // endpoint value is the limit from inside the interval (two-sided when the
     // side is not known); a limit that is not established, or not finite, is a
     // refusal.
-    if !expr_is_non_finite(f, pool) && expr_is_non_finite(simplify(substituted, pool).value, pool) {
+    if !expr_is_non_finite(f, pool) && endpoint_value_is_singular(substituted, pool) {
         let dir = match side {
             Some(Side::Above) => crate::calculus::LimitDirection::Plus,
             Some(Side::Below) => crate::calculus::LimitDirection::Minus,
@@ -6591,6 +6591,20 @@ fn merge_like_powers(e: ExprId, pool: &ExprPool) -> ExprId {
     }
 }
 
+/// Whether some summand of an endpoint substitution, simplified on its own, is
+/// not a finite value.  Termwise and before the summands are combined: in
+/// `Ei(0) − Ei(0)` (`F(0)` of `Ei(−x) − Ei(−2x)`) each term is `−∞` and the
+/// simplified sum is a meaningless `0`.
+fn endpoint_value_is_singular(substituted: ExprId, pool: &ExprPool) -> bool {
+    let terms = match pool.get(substituted) {
+        ExprData::Add(ts) => ts,
+        _ => vec![substituted],
+    };
+    terms
+        .into_iter()
+        .any(|t| expr_is_non_finite(t, pool) || expr_is_non_finite(simplify(t, pool).value, pool))
+}
+
 /// `0^e` with a literal negative exponent, integer or rational: a pole, not a
 /// value (`0^(−1/2)` as much as `0^(−1)`).
 fn is_zero_power_pole(base: ExprId, exp: ExprId, pool: &ExprPool) -> bool {
@@ -6615,12 +6629,17 @@ fn expr_is_non_finite(expr: ExprId, pool: &ExprPool) -> bool {
             expr_is_non_finite(base, pool) || expr_is_non_finite(exp, pool)
         }
         ExprData::Add(xs) | ExprData::Mul(xs) => xs.iter().any(|x| expr_is_non_finite(*x, pool)),
-        // `log(0)` is `−∞`: what `F(0)` of a `log` antiderivative substitutes to
-        // (`∫₀ᵗ dx/x` came back as `log(t) − log(0)`).
+        // Logarithmic singularities at a literal point: `log(0)`, `Ei(0)`,
+        // `Ci(0)`, `Chi(0)` are `−∞` and `li(1)` is `−∞` — what `F(a)` of such an
+        // antiderivative substitutes to (`∫₀ᵗ dx/x` came back as
+        // `log(t) − log(0)`). `Si(0)`, `Shi(0)` and `li(0)` are finite (`0`).
         ExprData::Func { name, args }
-            if name == "log"
-                && args.len() == 1
-                && matches!(pool.get(args[0]), ExprData::Integer(z) if z.0 == 0) =>
+            if args.len() == 1
+                && match (name.as_str(), pool.get(args[0])) {
+                    ("log" | "Ei" | "Ci" | "Chi", ExprData::Integer(z)) => z.0 == 0,
+                    ("li", ExprData::Integer(z)) => z.0 == 1,
+                    _ => false,
+                } =>
         {
             true
         }
@@ -7561,28 +7580,87 @@ mod tests {
         ));
     }
 
-    /// Only a proof about the whole integrand may claim divergence: in a sum,
-    /// one term diverging at an endpoint says nothing (the singularities can
-    /// cancel).  Each of these converges.
+    /// Convergent integrals whose antiderivative is singular term by term at
+    /// an endpoint (`Ei(0) − Ei(0)`, `li(1) − li(1)`, a term of a sum with
+    /// `s ≤ 0`): each must come out as its value or be refused — never as a
+    /// divergence claim, and never as the termwise endpoint values cancelled
+    /// to a wrong number.  Expected values by quadrature (mpmath, 30 digits).
     #[test]
-    fn a_divergent_term_of_a_convergent_sum_is_not_e_int_005() {
+    fn termwise_endpoint_singularities_give_the_value_or_a_refusal() {
         let pool = p();
         let mut syms = HashMap::new();
         let x = pool.symbol("x", Domain::Real);
+        let t = pool.symbol("t", Domain::Real);
         syms.insert("x".to_string(), x);
-        let zero = pool.integer(0_i32);
-        let one = pool.integer(1_i32);
+        let int = |n: i64| pool.integer(n);
         let inf = pool.pos_infinity();
-        for (src, hi) in [
-            ("(exp(-x) - exp(-2*x))/x", inf),
-            ("(exp(-x) - exp(-3*x))/x", inf),
-            ("(exp(-x) - exp(-x^2))/x", inf),
-            ("x^(-3/2)*(exp(-x) - exp(-2*x))", inf),
-            ("atan(x)/x + x^(-3/2)*sqrt(1-x) - x^(-3/2)", one),
-        ] {
+        let half = pool.rational(1, 2);
+        let cases: [(&str, ExprId, ExprId, f64); 10] = [
+            (
+                "(exp(-x) - exp(-2*x))/x",
+                int(0),
+                inf,
+                std::f64::consts::LN_2,
+            ),
+            ("(exp(-x) - exp(-3*x))/x", int(0), inf, 3f64.ln()),
+            (
+                "(exp(-x) - exp(-x^2))/x",
+                int(0),
+                inf,
+                -0.288_607_832_450_766_43,
+            ),
+            (
+                "x^(-3/2)*(exp(-x) - exp(-2*x))",
+                int(0),
+                inf,
+                1.468_348_847_450_968_9,
+            ),
+            (
+                "atan(x)/x + x^(-3/2)*sqrt(1-x) - x^(-3/2)",
+                int(0),
+                int(1),
+                -0.225_627_059_412_574_22,
+            ),
+            (
+                "(exp(-x) - exp(-2*x))/x",
+                int(0),
+                int(1),
+                0.522_663_756_872_486_16,
+            ),
+            (
+                "(exp(-x) - exp(-2*x))/x",
+                int(0),
+                t,
+                0.522_663_756_872_486_16,
+            ),
+            ("(x - 1)/log(x)", int(0), int(1), std::f64::consts::LN_2),
+            ("(x - 1)/log(x)", half, int(1), 0.433_138_193_945_980_44),
+            (
+                "(cos(x) - cos(2*x))/x",
+                int(0),
+                int(1),
+                0.607_570_274_686_048_45,
+            ),
+        ];
+        for (src, lo, hi, want) in cases {
             let f = crate::parse::parse(src, &pool, &mut syms).expect("parses");
-            if let Err(e) = integrate_definite(f, x, zero, hi, &pool) {
-                assert!(!e.is_divergent(), "{src}: {e}");
+            match integrate_definite(f, x, lo, hi, &pool) {
+                Ok(v) => {
+                    // A symbolic upper bound `t` is checked at `t = 1`.
+                    let v = simplify(subs_var(v.value, t, int(1), &pool), &pool).value;
+                    let got =
+                        crate::jit::eval_interp(v, &HashMap::new(), &pool).unwrap_or_else(|| {
+                            panic!("{src}: value {} does not evaluate", pool.display(v))
+                        });
+                    assert!(
+                        (got - want).abs() < 1e-8,
+                        "{src} over [{}, {}]: {} = {got}, want {want}",
+                        pool.display(lo),
+                        pool.display(hi),
+                        pool.display(v)
+                    );
+                }
+                Err(e) => assert!(!e.is_divergent(), "{src}: {e}"),
             }
         }
     }
