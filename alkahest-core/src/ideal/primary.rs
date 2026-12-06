@@ -332,14 +332,17 @@ pub fn radical(
     gens: Vec<GbPoly>,
     order: MonomialOrder,
 ) -> Result<GroebnerBasis, PrimaryDecompositionError> {
-    validate_gens(&gens)?;
-    publish(budget_guarded(|| {
-        let gb = GroebnerBasis::compute_exact(gens, order);
-        if crate::budget::interrupt_pending() {
-            return Err(BUDGET_STOP.into());
-        }
-        radical_from_basis(&gb, order)
-            .ok_or_else(|| refuse(RefusalSite::Radical, RADICAL_NOT_CERTIFIABLE))
+    // Validation goes through `publish` too, so its error replaces a refusal
+    // left by an earlier call instead of being read as one.
+    publish(validate_gens(&gens).map_err(Stop::from).and_then(|()| {
+        budget_guarded(|| {
+            let gb = GroebnerBasis::compute_exact(gens, order);
+            if crate::budget::interrupt_pending() {
+                return Err(BUDGET_STOP.into());
+            }
+            radical_from_basis(&gb, order)
+                .ok_or_else(|| refuse(RefusalSite::Radical, RADICAL_NOT_CERTIFIABLE))
+        })
     }))
 }
 
@@ -372,19 +375,22 @@ pub fn primary_decomposition(
     gens: Vec<GbPoly>,
     order: MonomialOrder,
 ) -> Result<Vec<PrimaryComponent>, PrimaryDecompositionError> {
-    validate_gens(&gens)?;
-    publish(budget_guarded(|| {
-        let gb = GroebnerBasis::compute_exact(gens, order);
-        if crate::budget::interrupt_pending() {
-            return Err(BUDGET_STOP.into());
-        }
-        if is_unit_ideal(&gb) {
-            return Ok(vec![]);
-        }
-        let mut raw = decompose_recursive(gb, order, 0)?;
-        dedup_components(&mut raw);
-        drop_redundant_components(&mut raw);
-        Ok(raw)
+    // Validation goes through `publish` too, so its error replaces a refusal
+    // left by an earlier call instead of being read as one.
+    publish(validate_gens(&gens).map_err(Stop::from).and_then(|()| {
+        budget_guarded(|| {
+            let gb = GroebnerBasis::compute_exact(gens, order);
+            if crate::budget::interrupt_pending() {
+                return Err(BUDGET_STOP.into());
+            }
+            if is_unit_ideal(&gb) {
+                return Ok(vec![]);
+            }
+            let mut raw = decompose_recursive(gb, order, 0)?;
+            dedup_components(&mut raw);
+            drop_redundant_components(&mut raw);
+            Ok(raw)
+        })
     }))
 }
 
@@ -1506,6 +1512,20 @@ mod tests {
         assert_eq!(dec.len(), 1);
         assert!(dec[0].associated_prime.contains(&poly2(&[(1, 0, 1)])));
         assert!(!dec[0].primary.contains(&poly2(&[(1, 0, 1)])));
+    }
+
+    /// An input rejected before any work must not leave an earlier call's
+    /// refusal readable as its own.
+    #[test]
+    fn an_invalid_input_clears_an_earlier_refusal() {
+        let twisted_cubic = vec![
+            poly3(&[(0, 1, 0, 1), (2, 0, 0, -1)]),
+            poly3(&[(0, 0, 1, 1), (3, 0, 0, -1)]),
+        ];
+        let _ = radical(twisted_cubic, MonomialOrder::Lex).expect_err("refuses");
+        let err = radical(vec![], MonomialOrder::Lex).expect_err("empty input");
+        assert!(matches!(err, PrimaryDecompositionError::EmptyGenerators));
+        assert_eq!(take_ideal_refusal(), None);
     }
 
     #[test]
