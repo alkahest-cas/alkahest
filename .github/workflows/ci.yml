@@ -471,9 +471,13 @@ jobs:
     # `-p alkahest-cas --lib --tests` run measured ~48 min under ASan
     # instrumentation plus ~12 min of nightly-toolchain build-std setup,
     # landing right at the old 60-minute ceiling and getting cancelled
-    # (not failed) mid-run. 90 gives real margin over the measured ~60 min
-    # total, not just clearing it exactly.
-    timeout-minutes: 90
+    # (not failed) mid-run. 90 gave margin over the measured ~60 min total.
+    #
+    # 120, not 90: by 3.16 the same run measured 58-90 min across the
+    # December 2026 structural PRs, with the slowest runners hitting the
+    # ceiling with no sanitizer finding, and a cancelled ASan job ejects the
+    # PR from the merge queue. 120 restores ~30 min of margin.
+    timeout-minutes: 120
 
     steps:
       - uses: actions/checkout@v6
