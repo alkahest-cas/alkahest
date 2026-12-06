@@ -238,6 +238,34 @@ both cusps hold. The lowest energies here come from relaxing `α` below `Z`
 electron–nucleus spike): a one-body template richer than `α r` is what can
 have both.
 
+### Fermions through the Slater–Jastrow evaluator
+
+`fex.FixedFactor.from_slater_jastrow(ev)` turns a compiled
+`alkahest.experimental.SlaterJastrowEvaluator` (`det↑ · det↓`, its exact
+orbital derivatives compiled once) into a factor of the trial; multiplied by a
+cusp-fixed `fex.PadeJastrow` with the electrons' spins, its `b` is optimised
+by SR like any other parameter. Measured with
+`benchmarks/fex/bench_fermion_vmc.py` (2 000 walkers; 40 SR iterations, then
+400 recorded configurations per walker, three moves apart):
+
+| System | Trial | Exact (Hartree–Fock limit) | VMC, determinant alone | VMC, × Padé–Jastrow (`b`) | Var `E_L` | SR + estimate |
+|---|---|---|---|---|---|---|
+| 1-D trap, `N = 2, 3, 4, 6, 8` spinless fermions | Slater determinant of the `N` lowest oscillator orbitals | `N²/2` | `N²/2 ± 0` (all five) | — | `≤ 3·10⁻²⁹` | `0.4–0.8 s` |
+| He | `1s²`, `ζ = 27/16` | `−2.903724` (`−2.861680`) | `−2.84830 ± 0.00213` (exact for this trial: `−2.847656`) | `−2.87589 ± 0.00134` (`0.717`) | `0.35` | `2.8 + 1.9 s` |
+| Li | `1s² 2s`, Clementi–Raimondi `ζ = 2.6906, 0.6396` | `−7.478060` (`−7.432727`) | `−7.41273 ± 0.00509` | `−7.44890 ± 0.00184` (`1.138`) | `0.98` | `4.5 + 3.3 s` |
+| Be | `1s² 2s²`, Clementi–Raimondi `ζ = 3.6848, 0.9560` | `−14.667356` (`−14.573023`) | `−14.55436 ± 0.00236` | `−14.59960 ± 0.00175` (`1.417`) | `1.81` | `6.8 + 5.0 s` |
+
+Every atomic energy lies above the exact one, and the Jastrow factor takes
+each below the Hartree–Fock limit; the single-zeta orbitals (whose `1s`
+exponents are below `Z`, so the electron–nucleus cusp is not exact) are what
+keeps them above the exact energy, not the sampler. The evaluator costs
+0.11–0.17 µs per point (all four outputs, 32 threads). The same helium trial
+through the evaluator and through a FEX `R` leaf gives bit-identical Markov
+chains and local energies (`tests/test_fex_vmc.py`). Exact energies: Pekeris
+(1959) and Nakashima & Nakatsuji (2007) for He; Chakravorty, Gwaltney,
+Davidson & Parpia, Phys. Rev. A 47, 3649 (1993) for Li and Be; Hartree–Fock limits: Clementi & Roetti (1974); orbital
+exponents: Clementi & Raimondi, J. Chem. Phys. 38, 2686 (1963).
+
 ## Throughput
 
 Measured with `benchmarks/fex/bench_vmc.py throughput` on a shared 32-core
