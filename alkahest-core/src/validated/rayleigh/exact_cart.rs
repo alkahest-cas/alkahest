@@ -212,6 +212,401 @@ impl Gauss {
     }
 }
 
+// ── Coulomb terms: Gaussian × 1/|u| by Boys functions ─────────────────────
+//
+// A potential term `q / √Q(x)` with `Q(x) = xᵀSx + gᵀx + h` a sum of three
+// squares of affine forms (`Q = |Lx − R|²`, `L` of rank 3) is a Coulomb
+// interaction in R³ (nucleus–electron `1/|r_i − R|`, electron–electron
+// `1/|r_i − r_j|`). Against a pair weight `e^{−xᵀMx + cᵀx + c₀}` write
+// `1/√Q = (2/√π) ∫₀^∞ e^{−t² Q} dt`. With `K = M⁻¹S`, the weight's
+// covariance `C = (2M)⁻¹` and mean `m`, the Gaussian of `u = Lx − R` is
+// **isotropic** iff `K² = λK` with `λ = tr K / 3 > 0`; then `p = 1/λ`,
+// `det(M + t²S) = det M · (1 + t²/p)³`, and the substitution
+// `σ = s² = t²/(p + t²)` makes everything polynomial in `σ`:
+//
+// ```text
+// (M + t²S)⁻¹ = (I − pσK) M⁻¹,   mean m_σ = (I − pσK) m + pσ K x*,
+// κ(t) = κ₀ − T σ,  T = p · Q(m),   dt/√det(M + t²S) = √p ds / √det M,
+// ```
+//
+// where `S x* = −g/2` (solvable, and `Q(x*) = 0`, exactly when `Q` is a
+// pure Coulomb distance). So
+//
+// ```text
+// ∫ P e^{−xᵀMx+cᵀx+c₀}/√Q dx = π^{n/2} e^{κ₀}/√det M · 2√(p/π) Σ_k e_k F_k(T),
+// ```
+//
+// with `E_σ[P] = Σ_k e_k σ^k` the Gaussian moment of `P` at covariance
+// `(I − pσK)C` and mean `m_σ` — a polynomial of degree ≤ deg P in `σ`,
+// recovered exactly by Lagrange interpolation at deg P + 1 rational nodes.
+// A non-isotropic pair, or a softened `1/√(|u|² + δ)`, is refused.
+
+/// `q / √Q(x)`, `Q(x) = xᵀSx + gᵀx + h`.
+pub(crate) struct Coulomb {
+    q: Rational,
+    s: Mat,
+    g: Vec<Rational>,
+    h: Rational,
+    /// a solution of `S x* = −g/2`
+    xstar: Vec<Rational>,
+    text: String,
+}
+
+/// The base of `1/√base` when `e` is written that way (`base^(−1/2)`,
+/// `sqrt(base)^(−1)` or `(base^(1/2))^(−1)`).
+fn inv_sqrt_base(pool: &ExprPool, e: ExprId) -> Option<ExprId> {
+    use super::poly::leaf_rational;
+    use crate::kernel::ExprData;
+    let half = Rational::from((1, 2));
+    match pool.get(e) {
+        ExprData::Pow { base, exp } => {
+            let k = leaf_rational(&pool.get(exp))?;
+            if k == -half.clone() {
+                return Some(base);
+            }
+            if k == -1 {
+                match pool.get(base) {
+                    ExprData::Func { name, args } if name == "sqrt" && args.len() == 1 => {
+                        return Some(args[0])
+                    }
+                    ExprData::Pow { base: b2, exp: e2 }
+                        if leaf_rational(&pool.get(e2)).as_ref() == Some(&half) =>
+                    {
+                        return Some(b2);
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// A rational solution of the (possibly singular) system `S x = r`.
+fn solve_singular(s: &Mat, r: &[Rational]) -> Option<Vec<Rational>> {
+    let n = s.len();
+    let mut a: Vec<Vec<Rational>> = s
+        .iter()
+        .zip(r)
+        .map(|(row, ri)| {
+            let mut v = row.clone();
+            v.push(ri.clone());
+            v
+        })
+        .collect();
+    let mut pivots = Vec::new();
+    let mut row = 0;
+    for col in 0..n {
+        let Some(piv) = (row..n).find(|&i| a[i][col] != 0) else {
+            continue;
+        };
+        a.swap(row, piv);
+        let d = a[row][col].clone();
+        for j in 0..=n {
+            a[row][j] /= &d;
+        }
+        for i in 0..n {
+            if i != row && a[i][col] != 0 {
+                let f = a[i][col].clone();
+                for j in 0..=n {
+                    let t = Rational::from(&f * &a[row][j]);
+                    a[i][j] -= t;
+                }
+            }
+        }
+        pivots.push(col);
+        row += 1;
+    }
+    if a[row..].iter().any(|r| r[n] != 0) {
+        return None;
+    }
+    let mut x = vec![Rational::new(); n];
+    for (i, &c) in pivots.iter().enumerate() {
+        x[c] = a[i][n].clone();
+    }
+    Some(x)
+}
+
+fn matmul(a: &Mat, b: &Mat) -> Mat {
+    let n = a.len();
+    let mut out = vec![vec![Rational::new(); n]; n];
+    for i in 0..n {
+        for k in 0..n {
+            if a[i][k] == 0 {
+                continue;
+            }
+            for j in 0..n {
+                let t = Rational::from(&a[i][k] * &b[k][j]);
+                out[i][j] += t;
+            }
+        }
+    }
+    out
+}
+
+fn matvec(a: &Mat, v: &[Rational]) -> Vec<Rational> {
+    a.iter()
+        .map(|row| {
+            let mut s = Rational::new();
+            for (x, y) in row.iter().zip(v) {
+                s += Rational::from(x * y);
+            }
+            s
+        })
+        .collect()
+}
+
+/// Split `V` into a rational function and Coulomb terms `q/√Q`.
+pub(crate) fn split_potential(
+    pool: &ExprPool,
+    vars: &[ExprId],
+    v: ExprId,
+) -> Result<(RatFn, Vec<Coulomb>)> {
+    use crate::kernel::ExprData;
+    let parser = Parser { pool, vars };
+    let n = vars.len();
+    let summands = match pool.get(v) {
+        ExprData::Add(args) => args,
+        _ => vec![v],
+    };
+    let mut rest = RatFn::from_poly(Poly::zero(n));
+    let mut coul = Vec::new();
+    for t in summands {
+        if let Ok(r) = parser.ratfn(t) {
+            rest = rest.add(&r);
+            continue;
+        }
+        let factors = match pool.get(t) {
+            ExprData::Mul(args) => args,
+            _ => vec![t],
+        };
+        let mut q = Rational::from(1);
+        let mut base = None;
+        for f in factors {
+            if let Some(b) = inv_sqrt_base(pool, f) {
+                if base.is_some() {
+                    return Err(nif(format!(
+                        "`{}` is a product of two inverse square roots; only single Coulomb terms q/sqrt(Q) are supported",
+                        pool.display(t)
+                    )));
+                }
+                base = Some(b);
+                continue;
+            }
+            let c = parser
+                .ratfn(f)
+                .ok()
+                .and_then(|r| r.to_poly())
+                .and_then(|p| p.as_constant())
+                .ok_or_else(|| {
+                    nif(format!(
+                        "`{}` is neither a rational function of the coordinates nor a Coulomb term q/sqrt(Q) with a numeric q",
+                        pool.display(t)
+                    ))
+                })?;
+            q *= c;
+        }
+        let base = base.ok_or_else(|| {
+            nif(format!(
+                "`{}` is not a rational function of the coordinates",
+                pool.display(t)
+            ))
+        })?;
+        let qp = parser
+            .ratfn(base)
+            .ok()
+            .and_then(|r| r.to_poly())
+            .filter(|p| p.is_polynomial() && p.total_degree() == 2)
+            .ok_or_else(|| {
+                nif(format!(
+                    "the radicand `{}` of a Coulomb term is not a quadratic polynomial",
+                    pool.display(base)
+                ))
+            })?;
+        let mut s = vec![vec![Rational::new(); n]; n];
+        let mut g = vec![Rational::new(); n];
+        let mut h = Rational::new();
+        for (m, c) in &qp.terms {
+            let deg: i32 = m.iter().sum();
+            match deg {
+                0 => h = c.clone(),
+                1 => g[m.iter().position(|&e| e == 1).unwrap()] = c.clone(),
+                _ => {
+                    if let Some(i) = m.iter().position(|&e| e == 2) {
+                        s[i][i] = c.clone();
+                    } else {
+                        let idx: Vec<usize> = (0..n).filter(|&i| m[i] == 1).collect();
+                        let hh = c.clone() / 2u32;
+                        s[idx[0]][idx[1]] = hh.clone();
+                        s[idx[1]][idx[0]] = hh;
+                    }
+                }
+            }
+        }
+        // Q(x) = (x − x*)ᵀS(x − x*) + δ: require a solution of S x* = −g/2 and δ = 0
+        let rhs: Vec<Rational> = g.iter().map(|x| -x.clone() / 2u32).collect();
+        let xstar = solve_singular(&s, &rhs).ok_or_else(|| {
+            nif(format!("`{}` is not a squared distance |Lx - R|^2 (the linear part is outside the range of the quadratic part)", pool.display(base)))
+        })?;
+        let mut delta = h.clone();
+        for (gi, xi) in g.iter().zip(&xstar) {
+            delta += Rational::from(gi * xi) / 2u32;
+        }
+        if delta != 0 {
+            return Err(nif(format!(
+                "`{}` is a squared distance plus the constant {delta}: a softened Coulomb term has no Boys-function closed form",
+                pool.display(base)
+            )));
+        }
+        coul.push(Coulomb {
+            q,
+            s,
+            g,
+            h,
+            xstar,
+            text: format!("{}", pool.display(t)),
+        });
+    }
+    Ok((rest, coul))
+}
+
+/// `∫ P e^{−xᵀMx + cᵀx + c₀} q/√Q dx` (the `π^{n/2}` dropped) as a closed
+/// form over Boys functions, or a refusal when the pair is not isotropic
+/// for this Coulomb term.
+#[allow(clippy::too_many_arguments)]
+fn coulomb_integral(
+    cl: &Coulomb,
+    pp: &Poly,
+    m: &Mat,
+    c: &[Rational],
+    c0: &Rational,
+    det: &Rational,
+    kappa: &Rational,
+    gauss: &Gauss,
+) -> Result<Closed> {
+    let n = m.len();
+    let minv = inverse(m);
+    let k = matmul(&minv, &cl.s);
+    let mut tr = Rational::new();
+    for i in 0..n {
+        tr += &k[i][i];
+    }
+    let lam = tr / 3u32;
+    let k2 = matmul(&k, &k);
+    let iso =
+        lam > 0 && (0..n).all(|i| (0..n).all(|j| k2[i][j] == Rational::from(&lam * &k[i][j])));
+    if !iso {
+        return Err(nif(format!(
+            "the Gaussian weight is not isotropic in the Coulomb distance of `{}` (or the radicand is not a rank-3 squared distance): no Boys-function reduction",
+            cl.text
+        )));
+    }
+    let p = lam.clone().recip();
+    let mu0 = gauss.mu.clone();
+    // T = p · Q(m)
+    let mut qm = cl.h.clone();
+    for i in 0..n {
+        qm += Rational::from(&cl.g[i] * &mu0[i]);
+        for j in 0..n {
+            qm += Rational::from(&cl.s[i][j] * &mu0[i]) * &mu0[j];
+        }
+    }
+    let t = Rational::from(&p * &qm);
+    let kx = matvec(&k, &cl.xstar);
+    let km = matvec(&k, &mu0);
+    let sigma0 = gauss.sigma.clone();
+    let ksig = matmul(&k, &sigma0);
+    let at = |sg: &Rational| -> Gauss {
+        let ps = Rational::from(&p * sg);
+        let mu = (0..n)
+            .map(|i| mu0[i].clone() - Rational::from(&ps * &km[i]) + Rational::from(&ps * &kx[i]))
+            .collect();
+        let sigma = (0..n)
+            .map(|i| {
+                (0..n)
+                    .map(|j| sigma0[i][j].clone() - Rational::from(&ps * &ksig[i][j]))
+                    .collect()
+            })
+            .collect();
+        Gauss {
+            mu,
+            sigma,
+            memo: HashMap::new(),
+        }
+    };
+    // guard: at σ = 1/2 (t² = p) compare with direct elimination
+    {
+        let mut mt = m.clone();
+        let mut ct = c.to_vec();
+        for i in 0..n {
+            ct[i] -= Rational::from(&p * &cl.g[i]);
+            for j in 0..n {
+                mt[i][j] += Rational::from(&p * &cl.s[i][j]);
+            }
+        }
+        let c0t = c0.clone() - Rational::from(&p * &cl.h);
+        let direct = Gauss::new(&mt, &ct);
+        let formula = at(&Rational::from((1, 2)));
+        let det_t = pd_det(&mt);
+        let mut kap_t = c0t;
+        for i in 0..n {
+            kap_t += Rational::from(&ct[i] * &direct.mu[i]) / 2u32;
+        }
+        let ok = direct.mu == formula.mu
+            && direct.sigma == formula.sigma
+            && det_t == Some(Rational::from(det * 8u32))
+            && kap_t == kappa.clone() - Rational::from(&t / 2u32);
+        if !ok {
+            return Err(nif(format!(
+                "internal consistency check of the Boys reduction failed for `{}`; refusing",
+                cl.text
+            )));
+        }
+    }
+    let d = pp.total_degree().max(0) as usize;
+    let nodes: Vec<Rational> = (0..=d)
+        .map(|j| Rational::from((j as i64, 2 * d as i64 + 2)))
+        .collect();
+    let vals: Vec<Rational> = nodes.iter().map(|s| at(s).expect(pp)).collect();
+    // Lagrange interpolation → coefficients of E_σ[P] in σ
+    let mut coef = vec![Rational::new(); d + 1];
+    for (j, xj) in nodes.iter().enumerate() {
+        let mut basis: Vec<Rational> = vec![Rational::from(1)];
+        let mut den = Rational::from(1);
+        for (i, xi) in nodes.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let mut nb = vec![Rational::new(); basis.len() + 1];
+            for (e, b) in basis.iter().enumerate() {
+                nb[e + 1] += b;
+                nb[e] -= Rational::from(b * xi);
+            }
+            basis = nb;
+            den *= Rational::from(xj - xi);
+        }
+        let f = Rational::from(&vals[j] / &den);
+        for (e, b) in basis.iter().enumerate() {
+            coef[e] += Rational::from(b * &f);
+        }
+    }
+    let mut out = Closed::zero();
+    for (kk, e) in coef.into_iter().enumerate() {
+        out.add_term(
+            Basis::Boys {
+                kappa: kappa.clone(),
+                det: det.clone(),
+                p: p.clone(),
+                k: kk as u32,
+                t: t.clone(),
+            },
+            e * &cl.q,
+        );
+    }
+    Ok(out)
+}
+
 fn kinetic_grads(t: &Term) -> Vec<Poly> {
     (0..t.p.n)
         .map(|i| t.p.deriv(i).add(&t.p.mul(&t.l.deriv(i))))
@@ -253,8 +648,12 @@ pub(crate) fn whole_space(
     want_h2: bool,
 ) -> Result<ExactParts> {
     let terms = parse_terms(pool, psi, vars, 2)?;
-    let parser = Parser { pool, vars };
-    let v = parser.ratfn(potential).map_err(nif)?;
+    let (v, coulomb) = split_potential(pool, vars, potential)?;
+    if want_h2 && !coulomb.is_empty() {
+        return Err(nif(
+            "||H psi||^2 with Coulomb terms needs Gaussian integrals against 1/|u|^2 and 1/(|u||w|), which are not implemented; the Rayleigh upper bound (<H> alone) is exact",
+        ));
+    }
     let grads: Vec<Vec<Poly>> = terms.iter().map(kinetic_grads).collect();
     let hcoef: Vec<RatFn> = if want_h2 {
         terms
@@ -304,6 +703,10 @@ pub(crate) fn whole_space(
                 nif("V psi^2 is not a polynomial times a Gaussian (a singularity of V is not cancelled by the trial)")
             })?;
             pot.add_term(basis.clone(), Rational::from(&w * &g.expect(&vpp)));
+            for cl in &coulomb {
+                let ci = coulomb_integral(cl, &pp, &m, &c, &c0, &det, &kappa, &g)?;
+                pot = pot.add(&ci.scale(&w));
+            }
             if want_h2 {
                 let prod = product_poly(&hcoef[k], &hcoef[l]).ok_or_else(|| {
                     nif("(H psi)^2 is not a polynomial times a Gaussian (a singularity of V is not cancelled by the trial)")
@@ -319,6 +722,13 @@ pub(crate) fn whole_space(
     let mut assumptions = vec![
         "psi in H^1(R^n) and V psi^2 integrable: every integrand is a polynomial times a decaying Gaussian (checked)".to_string(),
     ];
+    if !coulomb.is_empty() {
+        log.push(format!(
+            "{} Coulomb term(s) q/sqrt(Q) with Q a squared distance in R^3: Gaussian x 1/|u| integrals reduced to Boys functions F_k(T) = gamma(k+1/2, T)/(2 T^(k+1/2)), enclosed by the confluent series with a geometric tail bound",
+            coulomb.len()
+        ));
+        assumptions.push("Coulomb terms: 1/|u| is locally integrable in R^3, so V psi^2 is integrable; the Gaussian of each Coulomb distance is isotropic (checked exactly)".into());
+    }
     if want_h2 {
         assumptions.push("psi in the operator domain: psi is smooth and H psi equals a polynomial times a Gaussian pointwise (any singularity of V is cancelled identically by psi), so H psi in L^2".into());
     }

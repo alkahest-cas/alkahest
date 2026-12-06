@@ -516,7 +516,7 @@ in the sector of a symmetric trial.
 
 | Tier | When | What you get |
 |---|---|---|
-| `exact` | the integrals have closed forms | exact rationals, or closed forms over `Q(√π, ln 2, π², e^κ)` enclosed in Arb |
+| `exact` | the integrals have closed forms | exact rationals, or closed forms over `Q(√π, ln q, Li₂(z), π², e^κ, F_k(T))` enclosed in Arb |
 | `validated_quadrature` | Cartesian `n ≤ 3`, or radial | Taylor-model quadrature with proved error bounds |
 | `monte_carlo` | any Cartesian dimension, **only on request** | a confidence interval — **not a bound** |
 
@@ -532,6 +532,16 @@ one of these families:
   and Calogero–Moser `1/(x_i − x_j)²` terms against a Jastrow factor that
   cancels them. The moments come from Isserlis' recursion and are exact
   rationals when all terms share one Gaussian.
+  **Coulomb terms** `q/√Q(x)`, where `Q` is a squared distance in `R³`
+  (`1/|r_i − R|` or `1/|r_i − r_j|`, written with `ak.sqrt`), are integrated
+  against the Gaussians by **Boys functions**
+  `F_k(T) = ∫₀¹ s^{2k} e^{−Ts²} ds = γ(k + ½, T)/(2T^{k+½})`, enclosed
+  rigorously from the confluent series of the incomplete gamma function with a
+  geometric tail bound. This needs the Gaussian of the Coulomb distance to be
+  isotropic (checked exactly; true for any `e^{−Σ a_ij r_i·r_j}`-type
+  exponent), and gives `⟨H⟩` and the Rayleigh bound. `⟨H²⟩` with Coulomb
+  terms needs `1/|u|²` and `1/(|u||w|)` integrals, which are not implemented:
+  Temple and Weinstein refuse with `E-MB-200`.
 - **Cartesian, Dirichlet box:** a polynomial `ψ` that vanishes on the
   boundary, which is checked exactly.
 - **Radial** (`coords="radial", dim=d`): `ψ = Σ P_k(r) e^{−a_k r − c_k r²}`,
@@ -539,9 +549,11 @@ one of these families:
   polynomial in `r` (Coulomb, harmonic, centrifugal).
 - **Hylleraas** (`coords="hylleraas"`, variables `[r1, r2, r12]`): two
   particles in 3-D, `ψ = Σ P_k(r1, r2, r12) e^{−a_k r1 − b_k r2}`, with `V` a
-  Laurent polynomial. `⟨H⟩` is exact for any exponents. `⟨H²⟩` is exact when
-  every product has equal exponents in `r1` and `r2`; its singular terms
-  produce `ln 2` and `π²`.
+  Laurent polynomial. `⟨H⟩` and `⟨H²⟩` are exact for any exponents. The
+  singular terms of `⟨H²⟩` produce `ln 2` and `π²` when a product has equal
+  exponents in `r1` and `r2`, and logarithms and dilogarithms `Li₂(z)` of
+  rationals otherwise (Eckart's open-shell trial
+  `e^{−a r1 − b r2} + e^{−b r1 − a r2}`).
 
 ```python
 r1, r2, r12 = pool.symbol("r1"), pool.symbol("r2"), pool.symbol("r12")
@@ -552,7 +564,23 @@ psi_he = ak.exp(-pool.rational(27, 16) * (r1 + r2))
 he = temple_bound(psi_he, [r1, r2, r12], v_he, coords="hylleraas")
 print(he.exact_upper)          # -729/256 = -(27/16)^2 = -2.84765625
 print(he.lower, he.upper)      # contains the true -2.9037243770...
-print(he.e1_source)            # derived by comparison: ... +1/r12 dropped ...
+print(he.e1_source)            # derived by Bazley's intermediate problem ...
+```
+
+```python
+# Helium in Cartesian coordinates: a Gaussian trial against three Coulomb terms
+x1, y1, z1, x2, y2, z2 = (pool.symbol(n) for n in ("x1", "y1", "z1", "x2", "y2", "z2"))
+v_cart = (
+    -2 / ak.sqrt(x1**2 + y1**2 + z1**2)
+    - 2 / ak.sqrt(x2**2 + y2**2 + z2**2)
+    + 1 / ak.sqrt((x1 - x2) ** 2 + (y1 - y2) ** 2 + (z1 - z2) ** 2)
+)
+g = rayleigh_bound(
+    ak.exp(-pool.rational(3, 5) * (x1**2 + y1**2 + z1**2 + x2**2 + y2**2 + z2**2)),
+    [x1, y1, z1, x2, y2, z2],
+    v_cart,
+)
+print(g.tier, g.upper)         # exact -2.2969...: 3a - 8 sqrt(2a/pi) + 2 sqrt(a/pi)
 ```
 
 **Validated quadrature.** On the whole space the integrand is not truncated:
@@ -563,6 +591,17 @@ domain, and its integrals over `[−L, L]ⁿ` *are* its whole-space integrals. N
 tail estimate is needed and the bound is rigorous. The cost is that it is the
 bound for a slightly different trial, which `assumptions` says (`L` is chosen
 automatically, or set it with `cutoff_radius=`).
+
+Two exact symmetry reductions make the quadrature cheaper. When `ψ` and `V`
+are rotation invariant on `R²` or `R³` (every angular derivative
+`(x_i∂_j − x_j∂_i)f` simplifies to `0`), the problem is rewritten as the radial
+problem `ψ(r, 0, 0)` and integrated in one dimension: the 3-D oscillator with
+`e^{−2r²/5}` now takes well under a second and certifies `E₀ ≤ 1.537485`
+(the cut-off trial's quotient; the uncut trial's is `1.5375`), where the
+three-dimensional box quadrature used to exhaust its budget after six minutes
+at `E₀ ≤ 1.5742`. Otherwise, when `ψ` has a proved parity in a coordinate and
+`V` is even in it, the box is halved in that coordinate, which the log
+reports.
 
 ```python
 r = pool.symbol("r")
@@ -593,6 +632,20 @@ and the call refuses with `E-MB-204`.
   operators are an exactly harmonic `V`, a radial `V ≥ k r² + c` or
   `V ≥ c − Z/r`, and `V ≥ −Z₁/r₁ − Z₂/r₂` in Hylleraas coordinates. Otherwise
   the call refuses with `E-MB-205`.
+  For a helium-like `V = c₀ − Z/r₁ − Z/r₂ + c/r₁₂` and an exchange-symmetric
+  trial (checked exactly on its parsed form), `ε₁` comes instead from
+  **Bazley's intermediate problem** (N. W. Bazley, *Phys. Rev.* 120, 144
+  (1960); A. Weinstein and W. Stenger, *Methods of Intermediate Problems for
+  Eigenvalues*, 1972): with `B = c/r₁₂` and the `B`-orthogonal projection `Q`
+  onto `r₁₂ u_i` for the four lowest symmetrised hydrogenic `1s·ns` products
+  `u_i`, `B ≥ BQ`, so `H ≥ H₀ + BQ`, whose second min–max level on
+  exchange-symmetric `L = 0` functions is the second eigenvalue of a 4×4
+  rational pencil (or the next `H₀` level, whichever is lower). alkahest
+  certifies it by an exact rational inertia count (no floating point):
+  for helium `ε₁ = −2.16539`, against the true `2¹S` level `−2.14597` and the
+  comparison value `−5/2`. `derive_e1_lower(V, vars, psi=...)` takes the trial
+  so it can check the symmetry; without `psi=` it returns the comparison
+  bound.
 - **Weinstein:** with `σ² = ⟨H²⟩ − ⟨H⟩²`, the interval `[⟨H⟩ − σ, ⟨H⟩ + σ]`
   contains **some point of the spectrum**. It need not be `E₀`, nor an
   eigenvalue: for hydrogen it may be a point of the continuum `[0, ∞)`. It
@@ -636,7 +689,9 @@ energy; the interval is `[Temple, Rayleigh]` unless marked.
 | Hydrogen | `e^{−9r/10}` | `−1/2` | `[−0.51689, −0.495]` | exact (and quadrature) |
 | Hydrogen | `e^{−4r/5}` | `−1/2` | `[−0.55211, −0.48]` | exact |
 | Helium | `e^{−2(r₁+r₂)}` | `−2.903724…` | `[−7.1667, −2.75]` | exact, `ε₁ = −5/2` derived |
-| Helium | `e^{−27/16 (r₁+r₂)}` | `−2.903724…` | `[−5.4287, −2.84765625]` | exact, `ε₁ = −5/2` derived |
+| Helium | `e^{−27/16 (r₁+r₂)}` | `−2.903724…` | `[−4.1628, −2.84765625]` | exact, `ε₁ = −2.16539` (Bazley) |
+| Helium, Eckart `(109/50, 119/100)` | `e^{−a r₁ − b r₂} + e^{−b r₁ − a r₂}` | `−2.903724…` | `[−3.5819, −2.87566]` | exact (logs, `Li₂`), `ε₁` Bazley |
+| Helium, Cartesian | `e^{−3/5 (r₁² + r₂²)}`, Rayleigh only | `−2.903724…` | `≤ −2.2969` | exact (Boys functions) |
 | Helium | `(1 + 3r₁₂/10) e^{−37/20 (r₁+r₂)}` | `−2.903724…` | `[−3.2809, −2.88990]` | exact, `ε₁ = −5/2` derived |
 | Hooke's atom, `ω = 1/2` | `(1 + r₁₂/2) e^{−(r₁²+r₂²)/4}` (exact) | `2` | `[2, 2]` | exact (c.m. + relative) |
 | Calogero–Moser, `N = 3`, `λ = 2` | Jastrow × `e^{−Σx²/2}` (exact) | `15/2` | `[15/2, 15/2]` | exact, `ε₁ = E₀ + ω` supplied |
@@ -664,20 +719,16 @@ trial is exactly zero. The helium reference value is Pekeris's
   rigorous tiers cover closed-form families in any dimension, and quadrature
   in at most three Cartesian dimensions or one radial dimension. Anything else
   is Monte Carlo, labelled as statistical.
-- Three-dimensional quadrature works but is slow and loose. For the 3-D
-  oscillator with `e^{−2r²/5}` (`R = 1.5375`) it uses up its 4000-box budget
-  in about six minutes and certifies `E₀ ≤ 1.5742`. That bound is sound, and
-  `budget_exhausted` is set. One-dimensional and radial quadrature takes under
-  a second and is tight to about `10⁻⁷`.
-- Gaussian-type orbitals with Coulomb terms in Cartesian coordinates (the
-  Boys-function integrals) are not implemented. Radial and Hylleraas
-  coordinates cover hydrogen- and helium-like problems instead.
-- Hylleraas `⟨H²⟩` with unequal exponents (for example Eckart's open-shell
-  trial) has logarithmic terms that are not implemented, so it refuses with
-  `E-MB-200`. `⟨H⟩`, and with it the upper bound, stays exact.
-- Derived `ε₁` values come from crude comparison operators and are often far
-  below the true `E₁`, so Temple bounds can be loose. For helium the derived
-  `ε₁ = −5/2` lies far below the true `2¹S` level at `−2.146`.
+- Three-dimensional quadrature of a problem that is neither rotation
+  invariant nor reflection symmetric still runs the full 3-D box subdivision,
+  which is slow and can end with `budget_exhausted` (the enclosure is still
+  sound). Rotation-invariant problems are reduced to one radial integral.
+- Boys-function integrals cover `⟨H⟩` (the Rayleigh bound) only, and only
+  when the Gaussian of each Coulomb distance is isotropic. `⟨H²⟩` with Coulomb
+  terms in Cartesian coordinates is refused.
+- Derived `ε₁` values for other potentials still come from comparison
+  operators and can be far below the true `E₁`, so Temple bounds can be
+  loose; pass a better proved `ε₁` as `e1_lower=` when you have one.
 
 ### Refusals
 
