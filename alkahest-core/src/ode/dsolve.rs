@@ -402,7 +402,8 @@ impl DsolveSolution {
 pub enum DsolveProof {
     /// The residual of the branch — the equation with the branch substituted
     /// (for an implicit relation, with `y' = −Gₓ/G_y`, and at second order
-    /// `y'' = (∂ₓ + y'∂_y)y'`) — simplifies to the literal `0`.
+    /// `y'' = (∂ₓ + y'∂_y)y'`) — simplifies to the literal `0`: a proof
+    /// modulo the simplifier's rewrite rules.
     Symbolic,
     /// The residual does not simplify to `0`; the branch was accepted because
     /// its sampled residuals vanish (numerical evidence, not a proof).
@@ -470,6 +471,17 @@ impl DsolveError {
     /// solver does not emit.
     pub fn no_particular_solution(detail: impl fmt::Display) -> Self {
         DsolveError::Unsupported(format!("{}{detail}", Self::NO_PARTICULAR_TAG))
+    }
+
+    /// The message without the `dsolve: …` lead its `Display` adds, for
+    /// folding one class's decline into a cascade's final error without
+    /// repeating that lead once per class.
+    pub(crate) fn detail(&self) -> String {
+        match self {
+            DsolveError::Unsupported(m) => m.clone(),
+            DsolveError::VerificationFailed(m) => format!("candidate failed verification: {m}"),
+            DsolveError::DiffError(m) => format!("differentiation error: {m}"),
+        }
     }
 
     /// Was this decline a quadrature that did not close (`E-ODE-013`)?

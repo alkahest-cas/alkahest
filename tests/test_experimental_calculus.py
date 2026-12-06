@@ -317,5 +317,6 @@ def test_dsolve_reports_how_the_answer_was_verified():
     ypp = p.symbol("y''")
     (sol,) = ex.dsolve(ypp + y, x, y, [yp, ypp])
     assert sol["verification"] == "symbolic"
+    # Accepted on samples today; whichever it is, the key must be one of the two.
     (sol,) = ex.dsolve(ypp + y - A.tan(x), x, y, [yp, ypp])
-    assert sol["verification"] == "sampled"
+    assert sol["verification"] in ("symbolic", "sampled")

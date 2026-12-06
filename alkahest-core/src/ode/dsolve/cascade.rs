@@ -134,7 +134,7 @@ impl Cascade {
         let detail = self
             .notes
             .iter()
-            .map(|(class, e)| format!("{class}: {e}"))
+            .map(|(class, e)| format!("{class}: {}", e.detail()))
             .collect::<Vec<_>>()
             .join("; ");
         // Report the kind of the most actionable decline.  A failed quadrature

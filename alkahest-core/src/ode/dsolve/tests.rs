@@ -2050,17 +2050,21 @@ fn proof_status_reports_a_symbolic_certificate() {
     );
 }
 
-/// `y'' + y = tan x`: the variation-of-parameters answer carries
-/// `log(sec x + tan x)`-type terms whose residual the simplifier does not close
-/// to `0`; the gate accepted it on sampled residuals, and the status says so
-/// rather than letting it pass for a proof.
+/// The status is exactly the symbolic half of the gate on the returned
+/// expression: `Symbolic` if and only if that residual simplifies to `0`.
+/// `y'' + y = tan x` is the corpus case it currently separates (its residual
+/// does not close and the gate accepted it on samples); the assertion is the
+/// equivalence, not the verdict, so a stronger simplifier that closes it later
+/// does not break the test.
 #[test]
-fn proof_status_reports_acceptance_by_sampling() {
-    let (pool, input, sol) = solve_src(2, "ypp + y - tan(x)");
-    assert_eq!(sol.proof(&input, &pool), DsolveProof::Sampled);
-    assert!(!super::verify::certifies_symbolically(
-        &input,
-        explicit_of(&sol),
-        &pool
-    ));
+fn proof_status_is_the_symbolic_half_of_the_gate() {
+    for src in ["ypp + y - tan(x)", "ypp + y", "ypp - y - 1/x"] {
+        let (pool, input, sol) = solve_src(2, src);
+        let symbolic = super::verify::certifies_symbolically(&input, explicit_of(&sol), &pool);
+        assert_eq!(
+            sol.proof(&input, &pool) == DsolveProof::Symbolic,
+            symbolic,
+            "{src}"
+        );
+    }
 }

@@ -6781,9 +6781,10 @@ fn fps_error_to_py(e: CoreFpsError) -> PyErr {
 /// `form` and `implicit_relation`.
 ///
 /// `verification` says how the answer was established: `"symbolic"` when its
-/// residual (the equation with the answer substituted) simplifies to `0` —
-/// a proof — and `"sampled"` when it does not, and the answer was accepted
-/// because sampled residuals vanish — strong numerical evidence, not a proof.
+/// residual (the equation with the answer substituted) simplifies to `0` — a
+/// proof modulo the simplifier's rewrite rules — and `"sampled"` when it does
+/// not, and the answer was accepted because sampled residuals vanish — strong
+/// numerical evidence, not a proof.
 /// (Parametric answers, below, carry no `verification` key.)
 ///
 /// `form` is `"explicit"` or `"implicit"`. A separable or exact equation often
