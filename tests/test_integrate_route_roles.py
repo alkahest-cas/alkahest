@@ -71,27 +71,53 @@ def test_a_proved_divergence_is_e_int_005(P):
     assert "principal value" in (excinfo.value.remediation or "")
 
 
-@pytest.mark.parametrize(
-    ("src", "hi"),
-    [
-        ("(exp(-x) - exp(-2*x))/x", "oo"),
-        ("(exp(-x) - exp(-3*x))/x", "oo"),
-        ("(exp(-x) - exp(-x^2))/x", "oo"),
-        ("x^(-3/2)*(exp(-x) - exp(-2*x))", "oo"),
-        ("atan(x)/x + x^(-3/2)*sqrt(1-x) - x^(-3/2)", "1"),
-    ],
-)
-def test_a_divergent_term_of_a_convergent_sum_is_not_e_int_005(P, src, hi):
-    """Each converges; a term diverging at 0 proves nothing about the sum."""
-    x = P.symbol("x")
+_ENDPOINT_CASES = [
+    # (integrand, lower, upper, mpmath integrand)
+    ("(exp(-x) - exp(-2*x))/x", "0", "oo", lambda m, x: (m.exp(-x) - m.exp(-2 * x)) / x),
+    ("(exp(-x) - exp(-3*x))/x", "0", "oo", lambda m, x: (m.exp(-x) - m.exp(-3 * x)) / x),
+    ("(exp(-x) - exp(-x^2))/x", "0", "oo", lambda m, x: (m.exp(-x) - m.exp(-(x**2))) / x),
+    (
+        "x^(-3/2)*(exp(-x) - exp(-2*x))",
+        "0",
+        "oo",
+        lambda m, x: x**-1.5 * (m.exp(-x) - m.exp(-2 * x)),
+    ),
+    (
+        "atan(x)/x + x^(-3/2)*sqrt(1-x) - x^(-3/2)",
+        "0",
+        "1",
+        lambda m, x: m.atan(x) / x + x**-1.5 * (m.sqrt(1 - x) - 1),
+    ),
+    ("(exp(-x) - exp(-2*x))/x", "0", "1", lambda m, x: (m.exp(-x) - m.exp(-2 * x)) / x),
+    ("(exp(-x) - exp(-2*x))/x", "0", "t", lambda m, x: (m.exp(-x) - m.exp(-2 * x)) / x),
+    ("(x - 1)/log(x)", "0", "1", lambda m, x: (x - 1) / m.log(x)),
+    ("(x - 1)/log(x)", "1/2", "1", lambda m, x: (x - 1) / m.log(x)),
+    ("(cos(x) - cos(2*x))/x", "0", "1", lambda m, x: (m.cos(x) - m.cos(2 * x)) / x),
+]
+
+
+@pytest.mark.parametrize(("src", "lo", "hi", "mp_f"), _ENDPOINT_CASES)
+def test_termwise_endpoint_singularities_give_the_value_or_a_refusal(P, src, lo, hi, mp_f):
+    """Convergent integrals whose antiderivative is singular term by term at an
+    endpoint: the right value, or a refusal — never ``E-INT-005`` and never the
+    termwise endpoint values cancelled to a wrong number.  A symbolic upper
+    bound ``t`` is checked at ``t = 1``."""
+    mpmath = pytest.importorskip("mpmath")
+    x, t = P.symbol("x"), P.symbol("t")
     f = ak.parse(src, P)
-    upper = P.pos_infinity() if hi == "oo" else P.integer(int(hi))
-    code = None
+    bound = {"oo": P.pos_infinity(), "t": t}
+    a = bound.get(lo) or ak.parse(lo, P)
+    b = bound.get(hi) or ak.parse(hi, P)
     try:
-        ak.integrate(f, x, P.integer(0), upper)
+        value = ak.integrate(f, x, a, b).value
     except ak.IntegrationError as e:
         code = e.code
-    assert code != "E-INT-005", src
+        assert code != "E-INT-005", src
+        return
+    got = ak.eval_expr(value, {t: 1.0}) if hi == "t" else ak.eval_expr(value, {})
+    upper = mpmath.inf if hi == "oo" else (1 if hi == "t" else mpmath.mpf(ak.eval_expr(b, {})))
+    want = mpmath.quad(lambda s: mp_f(mpmath, s), [mpmath.mpf(ak.eval_expr(a, {})), upper])
+    assert abs(got - float(want)) < 1e-8, (src, str(value), got, float(want))
 
 
 def test_log_of_zero_at_an_endpoint_is_not_a_value(P):
