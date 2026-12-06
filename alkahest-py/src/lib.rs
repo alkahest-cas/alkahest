@@ -1779,14 +1779,17 @@ fn series_error_to_py(e: SeriesError) -> PyErr {
 /// `PyAlkahestError` subclasses `ValueError`, so callers catching `ValueError`
 /// are unaffected.
 #[cfg(feature = "groebner")]
-fn ideal_error_to_py(e: alkahest_core::ideal::PrimaryDecompositionError) -> PyErr {
+fn ideal_error_to_py(
+    e: alkahest_core::ideal::PrimaryDecompositionError,
+    mut side: SideChannel,
+) -> PyErr {
     use alkahest_core::ideal::PrimaryDecompositionError;
     if matches!(e, PrimaryDecompositionError::Factorization(_)) {
         // A budget stop is carried the same way (see `ideal::radical`).
-        if let Some(err) = Python::attach(budget_trip_to_py) {
+        if let Some(err) = Python::attach(|py| side.budget_err(py)) {
             return err;
         }
-        if let Some(r) = alkahest_core::ideal::take_ideal_refusal() {
+        if let Some(r) = side.ideal {
             return Python::attach(|py| {
                 let exc_type = py.get_type::<PyAlkahestError>();
                 make_structured_err(py, &exc_type, &r)
@@ -2053,9 +2056,9 @@ fn py_pell_classes(
     n: &Bound<'_, PyAny>,
 ) -> PyResult<Py<PyAny>> {
     let (dz, nz) = (big_integer_from_py(d)?, big_integer_from_py(n)?);
-    let pc = py
-        .detach(|| alkahest_core::solver::diophantine_pell_classes(&dz, &nz))
-        .map_err(diophantine_error_to_py)?;
+    let (pc, side) =
+        core_call(|| py.detach(|| alkahest_core::solver::diophantine_pell_classes(&dz, &nz)));
+    let pc = pc.map_err(|e| diophantine_error_to_py(e, side))?;
     let pair = |p: &(Integer, Integer)| -> PyResult<Py<PyAny>> {
         (bigint::int_to_py(py, &p.0)?, bigint::int_to_py(py, &p.1)?).into_py_any(py)
     };
@@ -2073,12 +2076,11 @@ fn py_pell_classes(
 }
 
 #[cfg(feature = "groebner")]
-fn diophantine_error_to_py(e: DiophantineError) -> PyErr {
+fn diophantine_error_to_py(e: DiophantineError, side: SideChannel) -> PyErr {
     // `DiophantineError` is an exhaustive public enum, so a budget trip is
-    // reported as `Unsupported` and its cause recorded out-of-band (same
-    // pattern as `limit_error_to_py`).
+    // reported as `Unsupported` and its cause travels beside it.
     if matches!(e, DiophantineError::Unsupported(_)) {
-        if let Some(b) = alkahest_core::solver::diophantine::last_budget_trip() {
+        if let Some(b) = side.diophantine_trip {
             return Python::attach(|py| {
                 let exc_type = py.get_type::<PyBudgetExceededError>();
                 make_structured_err(py, &exc_type, &b)
@@ -2112,14 +2114,80 @@ fn pslq_error_to_py(e: PslqError) -> PyErr {
     })
 }
 
-fn matrix_error_to_py(e: MatrixError) -> PyErr {
+// ---------------------------------------------------------------------------
+// Out-of-band refusals and budget trips, handed to the converters by value
+// ---------------------------------------------------------------------------
+
+/// What one core call left in the out-of-band slots that refine its error.
+///
+/// Several core error enums are public and exhaustive, so a refusal that has no
+/// variant of its own travels beside the error (a zero-test refusal behind
+/// `MatrixError::SingularMatrix`, a budget trip behind `HolonomicError`'s "gave
+/// up"). A converter that read those slots itself could not tell whether what
+/// it found was recorded by *this* call or left behind by an earlier one.
+/// [`core_call`] empties every slot before the call and takes them after it,
+/// so a `SideChannel` holds this call's records and nothing else; converters
+/// receive it by value and never touch the thread-locals.
+#[derive(Default)]
+struct SideChannel {
+    trip: Option<alkahest_core::budget::BudgetTrip>,
+    zero_test: Option<alkahest_core::matrix::ZeroTestRefusal>,
+    spectrum: Option<alkahest_core::matrix::SpectrumRefusal>,
+    matrix_exp: Option<alkahest_core::matrix::MatrixExpRefusal>,
+    #[cfg(feature = "groebner")]
+    ideal: Option<alkahest_core::ideal::IdealRefusal>,
+    #[cfg(feature = "groebner")]
+    diophantine_trip: Option<alkahest_core::budget::BudgetError>,
+    #[cfg(feature = "groebner")]
+    undefined_equation: Option<alkahest_core::solver::UndefinedEquation>,
+    #[cfg(feature = "groebner")]
+    triangularize: Option<alkahest_core::solver::regular_chains::TriangularizeRefusal>,
+}
+
+impl SideChannel {
+    /// Take every slot (leaving them empty).
+    fn take() -> Self {
+        SideChannel {
+            trip: alkahest_core::budget::take_trip(),
+            zero_test: alkahest_core::matrix::take_zero_test_refusal(),
+            spectrum: alkahest_core::matrix::take_spectrum_refusal(),
+            matrix_exp: alkahest_core::matrix::take_matrix_exp_refusal(),
+            #[cfg(feature = "groebner")]
+            ideal: alkahest_core::ideal::take_ideal_refusal(),
+            // Not consuming, but replaced by every `diophantine` call.
+            #[cfg(feature = "groebner")]
+            diophantine_trip: alkahest_core::solver::diophantine::last_budget_trip(),
+            #[cfg(feature = "groebner")]
+            undefined_equation: alkahest_core::solver::take_undefined_equation(),
+            #[cfg(feature = "groebner")]
+            triangularize: alkahest_core::solver::regular_chains::take_triangularize_refusal(),
+        }
+    }
+
+    /// `BudgetExceededError` for this call's trip, if it recorded one.
+    fn budget_err(&mut self, py: Python<'_>) -> Option<PyErr> {
+        let trip = self.trip.take()?;
+        let exc_type = py.get_type::<PyBudgetExceededError>();
+        Some(make_structured_err(py, &exc_type, &trip))
+    }
+}
+
+/// Run one core call with the out-of-band slots emptied first, and hand back
+/// what it recorded in them.
+fn core_call<T>(f: impl FnOnce() -> T) -> (T, SideChannel) {
+    drop(SideChannel::take());
+    let out = f();
+    (out, SideChannel::take())
+}
+
+fn matrix_error_to_py(e: MatrixError, side: SideChannel) -> PyErr {
     // `SingularMatrix` covers two refusals: a determinant proven zero
     // (`E-MAT-003`) and one that could be proven neither way (`E-MAT-004`).
     // `MatrixError` is an exhaustive public enum, so the second cannot have its
-    // own variant without a major semver break; it is recorded out of band
-    // instead — the same arrangement `limit_error_to_py` uses for budget trips.
+    // own variant without a major semver break; it travels beside the error,
+    // in this call's `SideChannel`.
     if matches!(e, MatrixError::SingularMatrix) {
-        if let Some(r) = alkahest_core::matrix::take_zero_test_refusal() {
+        if let Some(r) = side.zero_test {
             return Python::attach(|py| {
                 let exc_type = py.get_type::<PyMatrixError>();
                 make_structured_err(py, &exc_type, &r)
@@ -2132,7 +2200,13 @@ fn matrix_error_to_py(e: MatrixError) -> PyErr {
     })
 }
 
-fn eigen_error_to_py(e: EigenError) -> PyErr {
+/// A `MatrixError` from a call that has no out-of-band refusal (shape checks,
+/// arithmetic): the variant means what it says.
+fn plain_matrix_error(e: MatrixError) -> PyErr {
+    matrix_error_to_py(e, SideChannel::default())
+}
+
+fn eigen_error_to_py(e: EigenError, side: SideChannel) -> PyErr {
     // `KernelComputationFailed` reaches Python from two places: the eigenvector
     // nullspace refused because one entry's vanishing is undecidable
     // (`E-LINALG-010` — fixable by substituting concrete parameters), or the
@@ -2141,7 +2215,7 @@ fn eigen_error_to_py(e: EigenError) -> PyErr {
     // does for `nullspace`; see `linear_algebra_error_to_py`. The exception
     // class stays `EigenError` — only the code and the message get specific.
     if matches!(e, EigenError::KernelComputationFailed) {
-        if let Some(r) = alkahest_core::matrix::take_zero_test_refusal() {
+        if let Some(r) = side.zero_test {
             return Python::attach(|py| {
                 let exc_type = py.get_type::<PyEigenError>();
                 make_structured_err(py, &exc_type, &r)
@@ -2153,7 +2227,7 @@ fn eigen_error_to_py(e: EigenError) -> PyErr {
     // failed the `Π(z−λ) = det(zI−A)` check (`E-EIGEN-008`) — the radicals do
     // not describe the spectrum on the branches anything will read them on.
     if matches!(e, EigenError::UnsupportedIrreducibleDegree { .. }) {
-        if let Some(r) = alkahest_core::matrix::take_spectrum_refusal() {
+        if let Some(r) = side.spectrum {
             return Python::attach(|py| {
                 let exc_type = py.get_type::<PyEigenError>();
                 make_structured_err(py, &exc_type, &r)
@@ -2284,7 +2358,7 @@ fn py_matrix_inverse_side_conditions() -> Vec<String> {
     MATRIX_INVERSE_SIDE_CONDITIONS.with(|c| c.borrow().clone())
 }
 
-fn linear_algebra_error_to_py(e: LinearAlgebraError) -> PyErr {
+fn linear_algebra_error_to_py(e: LinearAlgebraError, side: SideChannel) -> PyErr {
     // `UnsupportedField` covers three: "entries are not rational constants"
     // (`E-LINALG-007`), "a pivot could be proven neither zero nor non-zero"
     // (`E-LINALG-010`), and "`matrix_exp` will not stand behind this e^A"
@@ -2292,13 +2366,13 @@ fn linear_algebra_error_to_py(e: LinearAlgebraError) -> PyErr {
     // a variant of its own. At most one channel answers `Some` — the
     // exponential's recorder clears the zero test's.
     if matches!(e, LinearAlgebraError::UnsupportedField) {
-        if let Some(r) = alkahest_core::matrix::take_matrix_exp_refusal() {
+        if let Some(r) = side.matrix_exp {
             return Python::attach(|py| {
                 let exc_type = py.get_type::<PyLinearAlgebraError>();
                 make_structured_err(py, &exc_type, &r)
             });
         }
-        if let Some(r) = alkahest_core::matrix::take_zero_test_refusal() {
+        if let Some(r) = side.zero_test {
             return Python::attach(|py| {
                 let exc_type = py.get_type::<PyLinearAlgebraError>();
                 make_structured_err(py, &exc_type, &r)
@@ -2310,7 +2384,7 @@ fn linear_algebra_error_to_py(e: LinearAlgebraError) -> PyErr {
     // `UnsupportedIrreducibleDegree` across unchanged; so does the out-of-band
     // refusal behind it. See `eigen_error_to_py`.
     if matches!(e, LinearAlgebraError::UnsupportedIrreducibleDegree { .. }) {
-        if let Some(r) = alkahest_core::matrix::take_spectrum_refusal() {
+        if let Some(r) = side.spectrum {
             return Python::attach(|py| {
                 let exc_type = py.get_type::<PyLinearAlgebraError>();
                 make_structured_err(py, &exc_type, &r)
@@ -8331,9 +8405,9 @@ fn py_verify_wz_pair(
 // P1 item 7 — creative telescoping / holonomic (D-finite) machinery
 // ---------------------------------------------------------------------------
 
-fn holonomic_error_to_py(e: CoreHolonomicError) -> PyErr {
+fn holonomic_error_to_py(e: CoreHolonomicError, mut side: SideChannel) -> PyErr {
     Python::attach(|py| {
-        if let Some(err) = budget_trip_to_py(py) {
+        if let Some(err) = side.budget_err(py) {
             return err;
         }
         let exc_type = py.get_type::<PyHolonomicError>();
@@ -8929,8 +9003,9 @@ fn py_zeilberger(
         status,
     ) = {
         let pool = pool_py.borrow(py);
-        let derived = core_zeilberger_search(term.id, n.id, k.id, &pool.inner, &opts, search)
-            .map_err(holonomic_error_to_py)?;
+        let (derived, side) =
+            core_call(|| core_zeilberger_search(term.id, n.id, k.id, &pool.inner, &opts, search));
+        let derived = derived.map_err(|e| holonomic_error_to_py(e, side))?;
         let derivation = derived.log.display_with(&pool.inner).to_string();
         let report = derived.value;
         let boundary = core_boundary_term(&report.result, term.id, &pool.inner);
@@ -9115,11 +9190,8 @@ impl PyQZeilbergerCertificate {
     /// established, since then the sum is not a finite sum to evaluate.
     fn sum_term(&self, py: Python<'_>, n0: i64) -> PyResult<PyExpr> {
         let pool = self.pool.borrow(py);
-        let value = self
-            .cert
-            .term
-            .sum_at(n0, self.n_min)
-            .map_err(q_holonomic_error_to_py)?;
+        let (value, side) = core_call(|| self.cert.term.sum_at(n0, self.n_min));
+        let value = value.map_err(|e| q_holonomic_error_to_py(e, side))?;
         let id = alkahest_core::holonomic::hyperterm::rn_to_expr(&pool.inner, self.q_id, &value);
         let id = alkahest_core::simplify::simplify(id, &pool.inner).value;
         Ok(PyExpr {
@@ -9149,8 +9221,8 @@ impl PyQZeilbergerCertificate {
         d: u32,
         n: i64,
     ) -> PyResult<PyQRootOfUnitySpecialization> {
-        let spec = core_q_specialize_at_root_of_unity(&self.cert, d, n)
-            .map_err(q_holonomic_error_to_py)?;
+        let (spec, side) = core_call(|| core_q_specialize_at_root_of_unity(&self.cert, d, n));
+        let spec = spec.map_err(|e| q_holonomic_error_to_py(e, side))?;
         Ok(PyQRootOfUnitySpecialization {
             spec,
             pool: self.pool.clone_ref(py),
@@ -9445,9 +9517,9 @@ fn py_cyclotomic_polynomial(
     })
 }
 
-fn q_holonomic_error_to_py(e: CoreQHolonomicError) -> PyErr {
+fn q_holonomic_error_to_py(e: CoreQHolonomicError, mut side: SideChannel) -> PyErr {
     Python::attach(|py| {
-        if let Some(err) = budget_trip_to_py(py) {
+        if let Some(err) = side.budget_err(py) {
             return err;
         }
         let exc_type = py.get_type::<PyHolonomicError>();
@@ -9517,8 +9589,9 @@ fn py_q_zeilberger(
     let (cert, derivation) = {
         let pool = pool_py.borrow(py);
         guard_depth_all(&pool.inner, &[term.id, q.id, n.id, k.id])?;
-        let derived = core_q_zeilberger(term.id, q.id, n.id, k.id, &pool.inner, &opts)
-            .map_err(q_holonomic_error_to_py)?;
+        let (derived, side) =
+            core_call(|| core_q_zeilberger(term.id, q.id, n.id, k.id, &pool.inner, &opts));
+        let derived = derived.map_err(|e| q_holonomic_error_to_py(e, side))?;
         let derivation = derived.log.display_with(&pool.inner).to_string();
         (derived.value, derivation)
     };
@@ -9540,9 +9613,9 @@ fn py_q_zeilberger(
 // M4 — double-sum (Apagodu–Zeilberger) creative telescoping
 // ---------------------------------------------------------------------------
 
-fn telescoping2d_error_to_py(e: CoreTelescoping2dError) -> PyErr {
+fn telescoping2d_error_to_py(e: CoreTelescoping2dError, mut side: SideChannel) -> PyErr {
     Python::attach(|py| {
-        if let Some(err) = budget_trip_to_py(py) {
+        if let Some(err) = side.budget_err(py) {
             return err;
         }
         let exc_type = py.get_type::<PyHolonomicError>();
@@ -9751,8 +9824,9 @@ fn py_telescope2d(
     let result = {
         let pool = pool_py.borrow(py);
         guard_depth_all(&pool.inner, &[term.id, n.id, j.id, k.id])?;
-        core_telescope2d_search(term.id, n.id, j.id, k.id, &pool.inner, &opts)
-            .map_err(telescoping2d_error_to_py)?
+        let (r, side) =
+            core_call(|| core_telescope2d_search(term.id, n.id, j.id, k.id, &pool.inner, &opts));
+        r.map_err(|e| telescoping2d_error_to_py(e, side))?
     };
     Ok(PyTelescoping2dCertificate {
         order: result.order,
@@ -9977,8 +10051,9 @@ fn py_telescope_md(
         for e in &indices {
             guard_depth(&pool.inner, e.id)?;
         }
-        core_telescope_md_search(term.id, n.id, &index_ids, &pool.inner, &opts)
-            .map_err(telescoping2d_error_to_py)?
+        let (r, side) =
+            core_call(|| core_telescope_md_search(term.id, n.id, &index_ids, &pool.inner, &opts));
+        r.map_err(|e| telescoping2d_error_to_py(e, side))?
     };
     Ok(PyTelescopingMdCertificate {
         order: result.order,
@@ -11546,7 +11621,7 @@ impl PyMatrix {
                     .collect::<PyResult<Vec<ExprId>>>()
             })
             .collect::<PyResult<Vec<Vec<ExprId>>>>()?;
-        let m = Matrix::new(data).map_err(matrix_error_to_py)?;
+        let m = Matrix::new(data).map_err(plain_matrix_error)?;
         Ok(PyMatrix {
             inner: m,
             pool: pool_py,
@@ -11607,7 +11682,7 @@ impl PyMatrix {
             )));
         }
         let nested: Vec<Vec<ExprId>> = ids.chunks(cols).map(|r| r.to_vec()).collect();
-        let m = Matrix::new(nested).map_err(matrix_error_to_py)?;
+        let m = Matrix::new(nested).map_err(plain_matrix_error)?;
         Ok(PyMatrix { inner: m, pool })
     }
 
@@ -11667,7 +11742,7 @@ impl PyMatrix {
         let m = self
             .inner
             .add(&other.inner, &pool.inner)
-            .map_err(matrix_error_to_py)?;
+            .map_err(plain_matrix_error)?;
         drop(pool);
         Ok(PyMatrix {
             inner: m,
@@ -11681,7 +11756,7 @@ impl PyMatrix {
         let m = self
             .inner
             .sub(&other.inner, &pool.inner)
-            .map_err(matrix_error_to_py)?;
+            .map_err(plain_matrix_error)?;
         drop(pool);
         Ok(PyMatrix {
             inner: m,
@@ -11755,7 +11830,7 @@ impl PyMatrix {
     fn hadamard(&self, py: Python<'_>, other: PyRef<PyMatrix>) -> PyResult<PyMatrix> {
         same_pool!("Matrix.hadamard"; self.pool, other.pool);
         if self.inner.rows != other.inner.rows || self.inner.cols != other.inner.cols {
-            return Err(matrix_error_to_py(MatrixError::DimensionMismatch {
+            return Err(plain_matrix_error(MatrixError::DimensionMismatch {
                 msg: format!(
                     "cannot take Hadamard product of {}×{} and {}×{}: shapes must match",
                     self.inner.rows, self.inner.cols, other.inner.rows, other.inner.cols
@@ -11776,7 +11851,7 @@ impl PyMatrix {
             })
             .collect();
         drop(pool);
-        let m = Matrix::new(data).map_err(matrix_error_to_py)?;
+        let m = Matrix::new(data).map_err(plain_matrix_error)?;
         Ok(PyMatrix {
             inner: m,
             pool: self.pool.clone_ref(py),
@@ -11808,7 +11883,7 @@ impl PyMatrix {
             ));
         }
         if self.inner.rows != self.inner.cols {
-            return Err(matrix_error_to_py(MatrixError::DimensionMismatch {
+            return Err(plain_matrix_error(MatrixError::DimensionMismatch {
                 msg: format!(
                     "cannot raise a non-square {}×{} matrix to a power",
                     self.inner.rows, self.inner.cols
@@ -11826,7 +11901,7 @@ impl PyMatrix {
         for _ in 1..n {
             acc = acc
                 .mul(&self.inner, &pool.inner)
-                .map_err(matrix_error_to_py)?;
+                .map_err(plain_matrix_error)?;
         }
         drop(pool);
         PyMatrix {
@@ -11840,9 +11915,8 @@ impl PyMatrix {
         let pool = self.pool.borrow(py);
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
-        let d = py
-            .detach(|| inner.det(pool_ref))
-            .map_err(matrix_error_to_py)?;
+        let (out, side) = core_call(|| py.detach(|| inner.det(pool_ref)));
+        let d = out.map_err(|e| matrix_error_to_py(e, side))?;
         drop(pool);
         Ok(PyExpr {
             id: d,
@@ -11859,9 +11933,9 @@ impl PyMatrix {
         guard_depth_all(&pool.inner, self.inner.entries())?;
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
-        let (poly, lam) = py
-            .detach(|| inner.characteristic_polynomial_lambda_minus_m(pool_ref))
-            .map_err(eigen_error_to_py)?;
+        let (out, side) =
+            core_call(|| py.detach(|| inner.characteristic_polynomial_lambda_minus_m(pool_ref)));
+        let (poly, lam) = out.map_err(|e| eigen_error_to_py(e, side))?;
         drop(pool);
         let pq = self.pool.clone_ref(py);
         Ok((
@@ -11888,9 +11962,8 @@ impl PyMatrix {
         guard_depth_all(&pool.inner, self.inner.entries())?;
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
-        let mut pairs = py
-            .detach(|| inner.eigenvalues(pool_ref))
-            .map_err(eigen_error_to_py)?;
+        let (out, side) = core_call(|| py.detach(|| inner.eigenvalues(pool_ref)));
+        let mut pairs = out.map_err(|e| eigen_error_to_py(e, side))?;
         if real_form {
             let mut merged: Vec<(ExprId, usize)> = Vec::with_capacity(pairs.len());
             for (e, mult) in pairs {
@@ -11929,9 +12002,8 @@ impl PyMatrix {
         guard_depth_all(&pool.inner, self.inner.entries())?;
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
-        let triples = py
-            .detach(|| inner.eigenvectors(pool_ref))
-            .map_err(eigen_error_to_py)?;
+        let (out, side) = core_call(|| py.detach(|| inner.eigenvectors(pool_ref)));
+        let triples = out.map_err(|e| eigen_error_to_py(e, side))?;
         drop(pool);
         Ok(triples
             .into_iter()
@@ -11959,9 +12031,8 @@ impl PyMatrix {
         guard_depth_all(&pool.inner, self.inner.entries())?;
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
-        let (p, d) = py
-            .detach(|| inner.diagonalize(pool_ref))
-            .map_err(eigen_error_to_py)?;
+        let (out, side) = core_call(|| py.detach(|| inner.diagonalize(pool_ref)));
+        let (p, d) = out.map_err(|e| eigen_error_to_py(e, side))?;
         drop(pool);
         let pq = self.pool.clone_ref(py);
         Ok((
@@ -11978,9 +12049,8 @@ impl PyMatrix {
         guard_depth_all(&pool.inner, self.inner.entries())?;
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
-        let bas = py
-            .detach(|| inner.nullspace(pool_ref))
-            .map_err(linear_algebra_error_to_py)?;
+        let (out, side) = core_call(|| py.detach(|| inner.nullspace(pool_ref)));
+        let bas = out.map_err(|e| linear_algebra_error_to_py(e, side))?;
         drop(pool);
         Ok(bas
             .into_iter()
@@ -12002,10 +12072,8 @@ impl PyMatrix {
         let pool = self.pool.borrow(py);
         guard_depth_all(&pool.inner, self.inner.entries())?;
         MATRIX_RANK_SIDE_CONDITIONS.with(|c| c.borrow_mut().clear());
-        let r = self
-            .inner
-            .rank(&pool.inner)
-            .map_err(linear_algebra_error_to_py)?;
+        let (out, side) = core_call(|| self.inner.rank(&pool.inner));
+        let r = out.map_err(|e| linear_algebra_error_to_py(e, side))?;
         capture_matrix_rank_side_conditions(&pool.inner);
         Ok(r)
     }
@@ -12016,9 +12084,8 @@ impl PyMatrix {
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
         MATRIX_RANK_SIDE_CONDITIONS.with(|c| c.borrow_mut().clear());
-        let r = py
-            .detach(|| inner.rref(pool_ref))
-            .map_err(linear_algebra_error_to_py)?;
+        let (out, side) = core_call(|| py.detach(|| inner.rref(pool_ref)));
+        let r = out.map_err(|e| linear_algebra_error_to_py(e, side))?;
         capture_matrix_rank_side_conditions(&pool.inner);
         drop(pool);
         Ok(PyMatrix {
@@ -12032,9 +12099,8 @@ impl PyMatrix {
         guard_depth_all(&pool.inner, self.inner.entries())?;
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
-        let bas = py
-            .detach(|| inner.column_space(pool_ref))
-            .map_err(linear_algebra_error_to_py)?;
+        let (out, side) = core_call(|| py.detach(|| inner.column_space(pool_ref)));
+        let bas = out.map_err(|e| linear_algebra_error_to_py(e, side))?;
         drop(pool);
         Ok(bas
             .into_iter()
@@ -12050,9 +12116,8 @@ impl PyMatrix {
         guard_depth_all(&pool.inner, self.inner.entries())?;
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
-        let bas = py
-            .detach(|| inner.row_space(pool_ref))
-            .map_err(linear_algebra_error_to_py)?;
+        let (out, side) = core_call(|| py.detach(|| inner.row_space(pool_ref)));
+        let bas = out.map_err(|e| linear_algebra_error_to_py(e, side))?;
         drop(pool);
         Ok(bas
             .into_iter()
@@ -12068,9 +12133,8 @@ impl PyMatrix {
         guard_depth_all(&pool.inner, self.inner.entries())?;
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
-        let lu = py
-            .detach(|| inner.lu(pool_ref))
-            .map_err(linear_algebra_error_to_py)?;
+        let (out, side) = core_call(|| py.detach(|| inner.lu(pool_ref)));
+        let lu = out.map_err(|e| linear_algebra_error_to_py(e, side))?;
         drop(pool);
         let pq = self.pool.clone_ref(py);
         Ok((
@@ -12091,9 +12155,8 @@ impl PyMatrix {
         guard_depth_all(&pool.inner, self.inner.entries())?;
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
-        let qr = py
-            .detach(|| inner.qr(pool_ref))
-            .map_err(linear_algebra_error_to_py)?;
+        let (out, side) = core_call(|| py.detach(|| inner.qr(pool_ref)));
+        let qr = out.map_err(|e| linear_algebra_error_to_py(e, side))?;
         drop(pool);
         let pq = self.pool.clone_ref(py);
         Ok((
@@ -12113,9 +12176,8 @@ impl PyMatrix {
         guard_depth_all(&pool.inner, self.inner.entries())?;
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
-        let l = py
-            .detach(|| inner.cholesky(pool_ref))
-            .map_err(linear_algebra_error_to_py)?;
+        let (out, side) = core_call(|| py.detach(|| inner.cholesky(pool_ref)));
+        let l = out.map_err(|e| linear_algebra_error_to_py(e, side))?;
         drop(pool);
         Ok(PyMatrix {
             inner: l,
@@ -12128,9 +12190,8 @@ impl PyMatrix {
         guard_depth_all(&pool.inner, self.inner.entries())?;
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
-        let (p, j) = py
-            .detach(|| inner.jordan_form(pool_ref))
-            .map_err(linear_algebra_error_to_py)?;
+        let (out, side) = core_call(|| py.detach(|| inner.jordan_form(pool_ref)));
+        let (p, j) = out.map_err(|e| linear_algebra_error_to_py(e, side))?;
         drop(pool);
         let pq = self.pool.clone_ref(py);
         Ok((
@@ -12147,9 +12208,8 @@ impl PyMatrix {
         guard_depth_all(&pool.inner, self.inner.entries())?;
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
-        let (p, c) = py
-            .detach(|| inner.rational_canonical_form(pool_ref))
-            .map_err(linear_algebra_error_to_py)?;
+        let (out, side) = core_call(|| py.detach(|| inner.rational_canonical_form(pool_ref)));
+        let (p, c) = out.map_err(|e| linear_algebra_error_to_py(e, side))?;
         drop(pool);
         let pq = self.pool.clone_ref(py);
         Ok((
@@ -12166,9 +12226,8 @@ impl PyMatrix {
         guard_depth_all(&pool.inner, self.inner.entries())?;
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
-        let (poly, _lam) = py
-            .detach(|| inner.minimal_polynomial(pool_ref))
-            .map_err(linear_algebra_error_to_py)?;
+        let (out, side) = core_call(|| py.detach(|| inner.minimal_polynomial(pool_ref)));
+        let (poly, _lam) = out.map_err(|e| linear_algebra_error_to_py(e, side))?;
         drop(pool);
         Ok(PyExpr {
             id: poly,
@@ -12194,9 +12253,8 @@ impl PyMatrix {
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
         reset_matrix_exp_side_conditions();
-        let expm = py
-            .detach(|| inner.matrix_exp(pool_ref))
-            .map_err(linear_algebra_error_to_py)?;
+        let (out, side) = core_call(|| py.detach(|| inner.matrix_exp(pool_ref)));
+        let expm = out.map_err(|e| linear_algebra_error_to_py(e, side))?;
         capture_matrix_exp_side_conditions(&pool.inner);
         drop(pool);
         Ok(PyMatrix {
@@ -12217,9 +12275,8 @@ impl PyMatrix {
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
         MATRIX_INVERSE_SIDE_CONDITIONS.with(|c| c.borrow_mut().clear());
-        let inv = py
-            .detach(|| inner.inverse(pool_ref))
-            .map_err(matrix_error_to_py)?;
+        let (out, side) = core_call(|| py.detach(|| inner.inverse(pool_ref)));
+        let inv = out.map_err(|e| matrix_error_to_py(e, side))?;
         let rendered: Vec<String> = alkahest_core::matrix::take_matrix_inverse_side_conditions()
             .iter()
             .map(|c| c.display_with(&pool.inner).to_string())
@@ -12272,7 +12329,7 @@ impl PyMatrix {
         let m = self
             .inner
             .mul(&other.inner, &pool.inner)
-            .map_err(matrix_error_to_py)?;
+            .map_err(plain_matrix_error)?;
         drop(pool);
         Ok(PyMatrix {
             inner: m,
@@ -16817,12 +16874,12 @@ fn validated_error_to_py(e: CoreValidatedError) -> PyErr {
 // P1 item 8 — positivity certificates (SOS / Positivstellensatz)
 // ---------------------------------------------------------------------------
 
-fn sos_error_to_py(e: CoreSosError) -> PyErr {
+fn sos_error_to_py(e: CoreSosError, mut side: SideChannel) -> PyErr {
     Python::attach(|py| {
         // Before `SosError`: `E-SOS-002` already conflates "exhausted" with
         // "not attempted", and a loop that reads a budget stop as "not SOS"
         // records a false negative. See `budget_trip_to_py`.
-        if let Some(err) = budget_trip_to_py(py) {
+        if let Some(err) = side.budget_err(py) {
             return err;
         }
         let exc_type = py.get_type::<PySosError>();
@@ -16994,7 +17051,10 @@ impl PyPositivityCertificate {
     fn verify(&self) -> PyResult<bool> {
         match self.inner.verify() {
             Ok(()) => Ok(true),
-            Err(why) => Err(sos_error_to_py(CoreSosError::VerificationFailed(why))),
+            Err(why) => Err(sos_error_to_py(
+                CoreSosError::VerificationFailed(why),
+                SideChannel::default(),
+            )),
         }
     }
 
@@ -17538,7 +17598,8 @@ fn py_sos_decompose(
     let inner = {
         let pool = pool_py.borrow(py);
         guard_depth(&pool.inner, expr.id)?;
-        core_sos_decompose(expr.id, &var_ids, &pool.inner, &opts).map_err(sos_error_to_py)?
+        let (r, side) = core_call(|| core_sos_decompose(expr.id, &var_ids, &pool.inner, &opts));
+        r.map_err(|e| sos_error_to_py(e, side))?
     };
     Ok(PyPositivityCertificate {
         inner,
@@ -17574,7 +17635,9 @@ fn py_prove_nonneg(
     };
     let inner = {
         let pool = pool_py.borrow(py);
-        core_prove_nonneg(expr.id, &cons, &var_ids, &pool.inner, &opts).map_err(sos_error_to_py)?
+        let (r, side) =
+            core_call(|| core_prove_nonneg(expr.id, &cons, &var_ids, &pool.inner, &opts));
+        r.map_err(|e| sos_error_to_py(e, side))?
     };
     Ok(PyPositivityCertificate {
         inner,
@@ -17643,8 +17706,9 @@ fn py_prove_nonneg_on(
         for &id in cons.iter().chain(&eqs) {
             guard_depth(&pool.inner, id)?;
         }
-        core_prove_nonneg_on(expr.id, &cons, &eqs, &var_ids, &pool.inner, &opts)
+        core_call(|| core_prove_nonneg_on(expr.id, &cons, &eqs, &var_ids, &pool.inner, &opts))
     };
+    let (result, side) = result;
     match result {
         Ok(inner) => Ok(PyPositivityCertificate {
             inner,
@@ -17652,7 +17716,7 @@ fn py_prove_nonneg_on(
         }),
         Err(e) => {
             let negative = matches!(e, CoreSosError::Negative(_));
-            let err = sos_error_to_py(e);
+            let err = sos_error_to_py(e, side);
             if negative {
                 let point = {
                     let pool = pool_py.borrow(py);
@@ -20339,7 +20403,8 @@ fn py_primary_decomposition(
         gb_polys.push(gbp);
     }
     drop(pool);
-    let comps = primary_decomposition(gb_polys, MonomialOrder::Lex).map_err(ideal_error_to_py)?;
+    let (comps, side) = core_call(|| primary_decomposition(gb_polys, MonomialOrder::Lex));
+    let comps = comps.map_err(|e| ideal_error_to_py(e, side))?;
     let mut out = Vec::with_capacity(comps.len());
     for c in comps {
         out.push(Py::new(
@@ -20409,7 +20474,8 @@ fn py_ideal_radical(
         gb_polys.push(gbp);
     }
     drop(pool);
-    let gb = core_ideal_radical(gb_polys, MonomialOrder::Lex).map_err(ideal_error_to_py)?;
+    let (gb, side) = core_call(|| core_ideal_radical(gb_polys, MonomialOrder::Lex));
+    let gb = gb.map_err(|e| ideal_error_to_py(e, side))?;
     Py::new(
         py,
         PyGroebnerBasis {
@@ -20686,12 +20752,12 @@ fn py_diophantine(
     }
     let pool_py = equation.pool.clone_ref(py);
     let var_ids: Vec<ExprId> = vars.iter().map(|v| v.id).collect();
-    let sol = {
+    let (sol, side) = {
         let pool = pool_py.borrow(py);
         guard_depth(&pool.inner, equation.id)?;
-        core_diophantine(&pool.inner, equation.id, &var_ids)
-    }
-    .map_err(diophantine_error_to_py)?;
+        core_call(|| core_diophantine(&pool.inner, equation.id, &var_ids))
+    };
+    let sol = sol.map_err(|e| diophantine_error_to_py(e, side))?;
     diophantine_core_to_py(py, sol, pool_py)
 }
 
@@ -21029,7 +21095,15 @@ fn py_solve(
             let solutions: Vec<Vec<ExprId>> = values.into_iter().map(|v| vec![v]).collect();
             let result: Result<SolutionSet, alkahest_core::SolverError> =
                 Ok(SolutionSet::Finite(solutions));
-            return finite_solutions_to_py(py, result, &pool_py, &var_ids, &var_ids, numeric);
+            return finite_solutions_to_py(
+                py,
+                result,
+                SideChannel::default(),
+                &pool_py,
+                &var_ids,
+                &var_ids,
+                numeric,
+            );
         }
         transcendental_refusal = alkahest_core::solver::take_transcendental_refusal();
     }
@@ -21040,15 +21114,17 @@ fn py_solve(
         // conditions it records are thread-local and drained just below, on
         // this same thread.
         let (eqs, vs, pool_ref) = (eq_ids.clone(), var_ids.clone(), &pool.inner);
-        let r = py.detach(move || {
-            let mut out = None;
-            let mut job = Some((eqs, vs));
-            in_domain(&mut || {
-                if let Some((e, v)) = job.take() {
-                    out = Some(solve_polynomial_system(e, v, pool_ref));
-                }
-            });
-            out.expect("ran")
+        let (r, side) = core_call(|| {
+            py.detach(move || {
+                let mut out = None;
+                let mut job = Some((eqs, vs));
+                in_domain(&mut || {
+                    if let Some((e, v)) = job.take() {
+                        out = Some(solve_polynomial_system(e, v, pool_ref));
+                    }
+                });
+                out.expect("ran")
+            })
         });
         // Whatever the back-substitution had to assume about a parametric
         // leading coefficient, rendered while the pool is in hand — see
@@ -21056,7 +21132,7 @@ fn py_solve(
         // functions may carry periodic families; with `numeric=True` their
         // `k = 0` members are reported, as for one equation.
         let indices = capture_solve_side_conditions(&pool.inner);
-        match r {
+        let r = match r {
             Ok(SolutionSet::Finite(sols)) if numeric && !indices.is_empty() => {
                 let zero = pool.inner.integer(0_i32);
                 let map: std::collections::HashMap<ExprId, ExprId> =
@@ -21083,8 +21159,10 @@ fn py_solve(
                 Ok(SolutionSet::Finite(sols))
             }
             other => other,
-        }
+        };
+        (r, side)
     };
+    let (result, mut side) = result;
     // The transcendental slice recognised the equation but declined it for a
     // stated reason (a missing W₋₁ root); that reason, not "exp is not a
     // polynomial", is the refusal the caller should read.
@@ -21102,10 +21180,10 @@ fn py_solve(
         {
             // The out-of-band reasons `finite_solutions_to_py` would recover
             // (a budget stop, an identically-undefined equation) win.
-            if let Some(err) = budget_trip_to_py(py) {
+            if let Some(err) = side.budget_err(py) {
                 return Err(err);
             }
-            if let Some(r) = alkahest_core::solver::take_undefined_equation() {
+            if let Some(r) = side.undefined_equation.take() {
                 let exc = py.get_type::<PySolverError>();
                 return Err(make_structured_err(py, &exc, &r));
             }
@@ -21178,7 +21256,15 @@ fn py_solve(
         ));
         all
     };
-    finite_solutions_to_py(py, result, &pool_py, &var_ids, &basis_var_ids, numeric)
+    finite_solutions_to_py(
+        py,
+        result,
+        side,
+        &pool_py,
+        &var_ids,
+        &basis_var_ids,
+        numeric,
+    )
 }
 
 #[cfg(feature = "groebner")]
@@ -21443,8 +21529,12 @@ impl PyRootIsolation {
 
 /// An `NsolveError` (or the budget stop behind it) as a Python exception.
 #[cfg(feature = "groebner")]
-fn nsolve_err_to_py(py: Python<'_>, e: alkahest_core::solver::NsolveError) -> PyErr {
-    if let Some(err) = budget_trip_to_py(py) {
+fn nsolve_err_to_py(
+    py: Python<'_>,
+    e: alkahest_core::solver::NsolveError,
+    mut side: SideChannel,
+) -> PyErr {
+    if let Some(err) = side.budget_err(py) {
         return err;
     }
     let exc = py.get_type::<PySolverError>();
@@ -21466,13 +21556,14 @@ fn solve_in_interval(
 ) -> PyResult<Py<PyAny>> {
     let pool = pool_py.borrow(py);
     let pool_ref = &pool.inner;
-    let iso = py
-        .detach(|| alkahest_core::solver::nsolve_all(eq, var, a, b, pool_ref))
-        .map_err(|e| nsolve_err_to_py(py, e))?;
+    let (iso, side) =
+        core_call(|| py.detach(|| alkahest_core::solver::nsolve_all(eq, var, a, b, pool_ref)));
+    let iso = iso.map_err(|e| nsolve_err_to_py(py, e, side))?;
     if !iso.is_complete() {
         return Err(nsolve_err_to_py(
             py,
             alkahest_core::solver::NsolveError::incomplete(&iso),
+            SideChannel::default(),
         ));
     }
     let name = pool.inner.display(var).to_string();
@@ -21566,10 +21657,11 @@ fn py_nsolve(
     let pool = pool_py.borrow(py);
     let pool_ref = &pool.inner;
     if let Some((a, b)) = all_in {
-        let r = py.detach(|| alkahest_core::solver::nsolve_all(eq, var, a, b, pool_ref));
+        let (r, side) =
+            core_call(|| py.detach(|| alkahest_core::solver::nsolve_all(eq, var, a, b, pool_ref)));
         return match r {
             Ok(iso) => Ok(PyRootIsolation { inner: iso }.into_py_any(py)?),
-            Err(e) => Err(nsolve_err_to_py(py, e)),
+            Err(e) => Err(nsolve_err_to_py(py, e, side)),
         };
     }
     let start = match (bracket, x0) {
@@ -21577,10 +21669,11 @@ fn py_nsolve(
         (_, Some(x0)) => alkahest_core::solver::NsolveStart::Guess(x0),
         _ => unreachable!("exactly one start was checked above"),
     };
-    let r = py.detach(|| alkahest_core::solver::nsolve(eq, var, start, pool_ref));
+    let (r, side) =
+        core_call(|| py.detach(|| alkahest_core::solver::nsolve(eq, var, start, pool_ref)));
     match r {
         Ok(root) => Ok(PyNumericRoot { inner: root }.into_py_any(py)?),
-        Err(e) => Err(nsolve_err_to_py(py, e)),
+        Err(e) => Err(nsolve_err_to_py(py, e, side)),
     }
 }
 
@@ -21601,6 +21694,7 @@ fn complex_value_to_py(py: Python<'_>, v: alkahest_core::ComplexF64) -> Py<PyAny
 fn finite_solutions_to_py(
     py: Python<'_>,
     result: Result<SolutionSet, alkahest_core::SolverError>,
+    mut side: SideChannel,
     pool_py: &Py<PyExprPool>,
     var_ids: &[ExprId],
     basis_var_ids: &[ExprId],
@@ -21618,10 +21712,10 @@ fn finite_solutions_to_py(
             if matches!(e, alkahest_core::SolverError::NotPolynomial(_)) {
                 // A budget stop travels the same way (see
                 // `solve_polynomial_system`'s "Budget" section).
-                if let Some(err) = budget_trip_to_py(py2) {
+                if let Some(err) = side.budget_err(py2) {
                     return Err(err);
                 }
-                if let Some(r) = alkahest_core::solver::take_undefined_equation() {
+                if let Some(r) = side.undefined_equation.take() {
                     return Err(make_structured_err(py2, &exc_type, &r));
                 }
             }
@@ -21860,10 +21954,10 @@ fn py_triangularize(
     let eq_ids: Vec<ExprId> = equations.iter().map(|e| e.id).collect();
     let var_ids: Vec<ExprId> = vars.iter().map(|v| v.id).collect();
 
-    let result = {
+    let (result, mut side) = {
         let pool = pool_py.borrow(py);
         guard_depth_all(&pool.inner, &eq_ids)?;
-        triangularize(eq_ids, var_ids.clone(), &pool.inner)
+        core_call(|| triangularize(eq_ids, var_ids.clone(), &pool.inner))
     };
 
     match result {
@@ -21875,11 +21969,10 @@ fn py_triangularize(
             // `E-SOLVE-004` rather than `E-SOLVE-001`, which means something else
             // entirely — a genuinely non-polynomial equation.
             if matches!(e, alkahest_core::SolverError::NotPolynomial(_)) {
-                if let Some(err) = budget_trip_to_py(py2) {
+                if let Some(err) = side.budget_err(py2) {
                     return Err(err);
                 }
-                if let Some(r) = alkahest_core::solver::regular_chains::take_triangularize_refusal()
-                {
+                if let Some(r) = side.triangularize.take() {
                     return Err(make_structured_err(py2, &exc_type, &r));
                 }
             }
