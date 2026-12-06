@@ -32,6 +32,7 @@
 //! Recognition requires the equation to be `A·y'' + B(y) = 0` with `A` a
 //! constant and `B` free of `x` and `y'`.
 
+use super::cascade::Outcome;
 use super::{
     contains, ddx, div, is_zero, residual_is_zero, simp, ConstGen, DsolveBranch, DsolveError,
     OdeInput,
@@ -39,23 +40,27 @@ use super::{
 use crate::kernel::eval_const::try_expr_f64;
 use crate::kernel::{Domain, ExprId, ExprPool};
 
-/// Try the closed forms above; `Ok(None)` when the equation is not of the
-/// shape, or no candidate verifies.
+/// Try the closed forms above: [`Outcome::NoMatch`] when the equation is not
+/// of the shape, [`Outcome::Declined`] with the gate's reason when no candidate
+/// verifies.
 pub(super) fn solve_autonomous_special(
     input: &OdeInput,
     gen: &mut ConstGen,
     pool: &ExprPool,
-) -> Result<Option<Vec<DsolveBranch>>, DsolveError> {
+) -> Outcome {
     if input.order() != 2 || contains(input.equation, input.x, pool) {
-        return Ok(None);
+        return Outcome::NoMatch;
     }
     let (yp, ypp, y) = (input.derivs[0], input.derivs[1], input.y);
     if contains(input.equation, yp, pool) || !contains(input.equation, y, pool) {
-        return Ok(None);
+        return Outcome::NoMatch;
     }
-    let a_coef = simp(ddx(input.equation, ypp, pool)?, pool);
+    let a_coef = match ddx(input.equation, ypp, pool) {
+        Ok(a) => simp(a, pool),
+        Err(e) => return Outcome::Declined(e),
+    };
     if contains(a_coef, y, pool) || contains(a_coef, ypp, pool) || is_zero(a_coef, pool) {
-        return Ok(None);
+        return Outcome::NoMatch;
     }
     let rest = simp(
         pool.add(vec![
@@ -65,12 +70,11 @@ pub(super) fn solve_autonomous_special(
         pool,
     );
     if contains(rest, ypp, pool) {
-        return Ok(None);
+        return Outcome::NoMatch;
     }
     // y'' = f(y)
     let f = div(pool.mul(vec![pool.integer(-1_i32), rest]), a_coef, pool);
 
-    let mark = gen.checkpoint();
     let c1 = gen.fresh(pool);
     let c2 = gen.fresh(pool);
     let constants = vec![c1, c2];
@@ -96,26 +100,22 @@ pub(super) fn solve_autonomous_special(
     } else {
         Vec::new()
     };
+    if candidates.is_empty() {
+        return Outcome::NoMatch;
+    }
+    let mut why: Option<DsolveError> = None;
     for (cand, method) in candidates {
         let cand = simp(cand, pool);
-        if residual_is_zero(input, cand, &constants, pool).is_ok() {
-            return Ok(Some(vec![DsolveBranch::explicit(
-                cand,
-                constants.clone(),
-                method,
-            )]));
-        }
-        #[cfg(test)]
-        if std::env::var_os("ALKAHEST_DSOLVE_TRACE").is_some() {
-            eprintln!(
-                "AUTONOMOUS candidate refused: {} ({:?})",
-                pool.display(cand),
-                residual_is_zero(input, cand, &constants, pool).err()
-            );
+        match residual_is_zero(input, cand, &constants, pool) {
+            Ok(()) => {
+                return Outcome::Solved(DsolveBranch::explicit(cand, constants, method));
+            }
+            Err(e) => {
+                why.get_or_insert(e);
+            }
         }
     }
-    gen.rollback(mark, pool);
-    Ok(None)
+    why.map_or(Outcome::NoMatch, Outcome::Declined)
 }
 
 fn neg(e: ExprId, pool: &ExprPool) -> ExprId {

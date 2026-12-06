@@ -116,6 +116,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 mod autonomous;
+mod cascade;
 mod constant_coeff;
 #[cfg(test)]
 mod corpus;
@@ -354,6 +355,16 @@ impl DsolveBranch {
         matches!(self.form, SolutionForm::Explicit(_))
     }
 
+    /// How this branch is established as a solution of `input`: proved by
+    /// simplification, or accepted on sampled evidence.  See [`DsolveProof`].
+    ///
+    /// `input` must be the equation the branch was returned for.  This re-runs
+    /// the symbolic half of the substitution gate on the returned expression,
+    /// so it costs a residual and two simplifications; it never re-solves.
+    pub fn proof(&self, input: &OdeInput, pool: &ExprPool) -> DsolveProof {
+        verify::branch_proof(input, &self.form, pool)
+    }
+
     /// Human-readable rendering: `y = …` for an explicit solution, `0 = …` for
     /// an implicit relation.  For diagnostics and reports; the two forms are
     /// deliberately not interchangeable as expressions.
@@ -363,6 +374,40 @@ impl DsolveBranch {
             SolutionForm::Implicit(e) => format!("0 = {}", pool.display(e)),
         }
     }
+}
+
+impl DsolveSolution {
+    /// How this solution is established: see [`DsolveBranch::proof`].
+    pub fn proof(&self, input: &OdeInput, pool: &ExprPool) -> DsolveProof {
+        verify::branch_proof(input, &SolutionForm::Explicit(self.y_of_x), pool)
+    }
+}
+
+/// How a returned [`DsolveBranch`] is established as a solution.
+///
+/// Every branch [`dsolve`] returns has passed the substitution gate, which
+/// accepts a candidate in one of two ways (see the `verify` notes in the
+/// [module docs](self)): its residual *simplifies to zero*, which is a proof,
+/// or the residual does not simplify and enough sampled values of it vanish
+/// with none disagreeing, which is strong numerical evidence and not a proof.
+/// The two were indistinguishable in the result; this says which one holds.
+///
+/// Read it with [`DsolveBranch::proof`] / [`DsolveSolution::proof`].  It is a
+/// separate type rather than a field because those structs are frozen
+/// (constructible through the public API, so a new field is a major semver
+/// break).  Non-exhaustive so a stronger certificate (an exact zero test, a
+/// Lean proof) can be added later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DsolveProof {
+    /// The residual of the branch — the equation with the branch substituted
+    /// (for an implicit relation, with `y' = −Gₓ/G_y`, and at second order
+    /// `y'' = (∂ₓ + y'∂_y)y'`) — simplifies to the literal `0`: a proof
+    /// modulo the simplifier's rewrite rules.
+    Symbolic,
+    /// The residual does not simplify to `0`; the branch was accepted because
+    /// its sampled residuals vanish (numerical evidence, not a proof).
+    Sampled,
 }
 
 /// The result of [`dsolve`]: zero or more general-solution branches.
@@ -426,6 +471,17 @@ impl DsolveError {
     /// solver does not emit.
     pub fn no_particular_solution(detail: impl fmt::Display) -> Self {
         DsolveError::Unsupported(format!("{}{detail}", Self::NO_PARTICULAR_TAG))
+    }
+
+    /// The message without the `dsolve: …` lead its `Display` adds, for
+    /// folding one class's decline into a cascade's final error without
+    /// repeating that lead once per class.
+    pub(crate) fn detail(&self) -> String {
+        match self {
+            DsolveError::Unsupported(m) => m.clone(),
+            DsolveError::VerificationFailed(m) => format!("candidate failed verification: {m}"),
+            DsolveError::DiffError(m) => format!("differentiation error: {m}"),
+        }
     }
 
     /// Was this decline a quadrature that did not close (`E-ODE-013`)?
