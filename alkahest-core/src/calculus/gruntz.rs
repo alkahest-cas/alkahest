@@ -12,22 +12,16 @@
 //! 6. Expand the rewritten expression as a Laurent series in ω → 0⁺.
 //! 7. Leading power > 0 → 0; < 0 → ±∞; = 0 → recurse on the coefficient.
 
-use crate::calculus::limits::{checkpoint, limit, LimitDirection, LimitError};
-use crate::calculus::series::local_expansion;
+use crate::calculus::limit_ctx::LimitCtx;
+use crate::calculus::limits::{limit_nested, note_missing_assumption, LimitDirection, LimitError};
+use crate::calculus::series::local_expansion_with;
 use crate::kernel::{Domain, ExprData, ExprId, ExprPool};
 use crate::simplify::rules::{CollectExp, ExpPow};
 use crate::simplify::{rules_for_config, simplify, simplify_with, SimplifyConfig};
 use std::collections::HashMap;
 
-// ---------------------------------------------------------------------------
 // Recursion guard — prevents unbounded re-entry when Gruntz sub-limits
-// trigger Gruntz again on simpler expressions.
-// ---------------------------------------------------------------------------
-
-thread_local! {
-    static GRUNTZ_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
+// trigger Gruntz again on simpler expressions (`LimitCtx::gruntz_depth`).
 const GRUNTZ_MAX_DEPTH: u32 = 8;
 const SERIES_TERMS: u32 = 8;
 
@@ -41,15 +35,15 @@ pub(crate) fn try_gruntz(
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
+    lc: &mut LimitCtx,
 ) -> Result<Option<ExprId>, LimitError> {
-    let current = GRUNTZ_DEPTH.with(|d| d.get());
-    if current >= GRUNTZ_MAX_DEPTH {
+    if lc.gruntz_depth >= GRUNTZ_MAX_DEPTH {
         return Ok(None);
     }
-    checkpoint(pool)?;
-    GRUNTZ_DEPTH.with(|d| d.set(current + 1));
-    let result = gruntz_inner(expr, var, pool);
-    GRUNTZ_DEPTH.with(|d| d.set(current));
+    lc.checkpoint(pool)?;
+    lc.gruntz_depth += 1;
+    let result = gruntz_inner(expr, var, pool, lc);
+    lc.gruntz_depth -= 1;
     result
 }
 
@@ -65,7 +59,12 @@ fn preprocess_exp(expr: ExprId, pool: &ExprPool) -> ExprId {
     simplify_with(expr, pool, &rules, cfg).value
 }
 
-fn gruntz_inner(expr: ExprId, var: ExprId, pool: &ExprPool) -> Result<Option<ExprId>, LimitError> {
+fn gruntz_inner(
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+    lc: &mut LimitCtx,
+) -> Result<Option<ExprId>, LimitError> {
     // Exponentials in disguise — `aˣ`, `f(x)^{g(x)}`, `sinh`, `cosh` — are
     // written as `exp` so the mrv step sees them; left as they were, they
     // pass for lower-class coefficients (`sinh(x)/eˣ` read as `0`).
@@ -75,7 +74,7 @@ fn gruntz_inner(expr: ExprId, var: ExprId, pool: &ExprPool) -> Result<Option<Exp
 
     // Collect exp(h) subexpressions where h diverges
     let mut candidates: Vec<(ExprId, ExprId)> = Vec::new();
-    collect_exp_subexprs(preprocessed, var, pool, &mut candidates)?;
+    collect_exp_subexprs(preprocessed, var, pool, &mut candidates, lc)?;
 
     if candidates.is_empty() {
         // If preprocessing changed the expression (e.g. exp(x+1)/exp(x) → exp(1)),
@@ -83,12 +82,13 @@ fn gruntz_inner(expr: ExprId, var: ExprId, pool: &ExprPool) -> Result<Option<Exp
         // (`(1 + 1/x)^{x²}/eˣ` becomes `exp(x²·log(1 + 1/x) − x)`, whose
         // exponent converges: no mrv set, just a continuous `exp`.)
         if preprocessed != expr {
-            return match limit(
+            return match limit_nested(
                 preprocessed,
                 var,
                 pool.pos_infinity(),
                 LimitDirection::Bidirectional,
                 pool,
+                lc,
             ) {
                 Ok(l) => Ok(Some(l)),
                 Err(LimitError::DepthExceeded) => Err(LimitError::DepthExceeded),
@@ -100,13 +100,13 @@ fn gruntz_inner(expr: ExprId, var: ExprId, pool: &ExprPool) -> Result<Option<Exp
     let expr = preprocessed;
 
     // Build MRV set: keep only the maximally-growing elements
-    let mrv = build_mrv_set(candidates, var, pool)?;
+    let mrv = build_mrv_set(candidates, var, pool, lc)?;
     if mrv.is_empty() {
         return Ok(None);
     }
 
     // Find ω: the mrv element that → 0, or construct one
-    let (omega_expr, omega_inner) = match find_omega(&mrv, var, pool)? {
+    let (omega_expr, omega_inner) = match find_omega(&mrv, var, pool, lc)? {
         Some(p) => p,
         None => return Ok(None),
     };
@@ -115,7 +115,7 @@ fn gruntz_inner(expr: ExprId, var: ExprId, pool: &ExprPool) -> Result<Option<Exp
     // treated as a coefficient — sound only when ω beats every power of `var`.
     // `exp(log(x)/2)` is `√x`: same class as `x`, and `exp(log(x)/2)/√x`
     // would otherwise read as `ω⁻¹ · x^{-1/2}` → ∞.
-    if !beats_every_power(omega_inner, var, pool)? {
+    if !beats_every_power(omega_inner, var, pool, lc)? {
         return Ok(None);
     }
 
@@ -124,7 +124,7 @@ fn gruntz_inner(expr: ExprId, var: ExprId, pool: &ExprPool) -> Result<Option<Exp
     // works with an ordinary variable and nothing the simplifier does to
     // `exp(h_ω)` can hide an occurrence of it.
     let w = pool.symbol(OMEGA_SYMBOL, Domain::Positive);
-    let rewritten = match rewrite_in_omega(expr, &mrv, omega_expr, omega_inner, w, var, pool) {
+    let rewritten = match rewrite_in_omega(expr, &mrv, omega_expr, omega_inner, w, var, pool, lc) {
         Ok(r) => r,
         Err(_) => return Ok(None),
     };
@@ -140,17 +140,17 @@ fn gruntz_inner(expr: ExprId, var: ExprId, pool: &ExprPool) -> Result<Option<Exp
     // and a `log` of something tending to 1, so a sum like
     // `log(ω⁻¹ + ω) − x` cancels symbolically instead of in the leading
     // coefficients, where only the next order could decide it.
-    let rewritten = match split_logs(rewritten, &ctx, false)? {
+    let rewritten = match split_logs(rewritten, &ctx, false, lc)? {
         Some(r) => simplify(r, pool).value,
         None => rewritten,
     };
-    let Some(lt) = leading_term(rewritten, &ctx)? else {
+    let Some(lt) = leading_term(rewritten, &ctx, lc)? else {
         return Ok(None);
     };
     let coeff = lt.coeff;
     let Some(power) = power_sign(lt.power, pool) else {
         // A symbolic rate whose sign nobody stated: `e^{-k t}` with `k` free.
-        crate::calculus::limits::note_missing_assumption(lt.power, var, pool);
+        note_missing_assumption(lt.power, var, pool, lc);
         return Ok(None);
     };
 
@@ -161,8 +161,8 @@ fn gruntz_inner(expr: ExprId, var: ExprId, pool: &ExprPool) -> Result<Option<Exp
         // No established sign, no answer: decline the whole Gruntz route
         // rather than name an infinity by coin flip. `limits` has already
         // recorded the parameter whose sign was wanted.
-        let Some(sign) = sign_of_coeff_at_inf(coeff, var, pool) else {
-            crate::calculus::limits::note_missing_assumption(coeff, var, pool);
+        let Some(sign) = sign_of_coeff_at_inf(coeff, var, pool, lc) else {
+            note_missing_assumption(coeff, var, pool, lc);
             return Ok(None);
         };
         return Ok(Some(signed_infinity(pool, sign)));
@@ -173,12 +173,13 @@ fn gruntz_inner(expr: ExprId, var: ExprId, pool: &ExprPool) -> Result<Option<Exp
     }
 
     // power == 0: the limit equals lim_{x→+∞} coeff(x)
-    match limit(
+    match limit_nested(
         coeff,
         var,
         pool.pos_infinity(),
         LimitDirection::Bidirectional,
         pool,
+        lc,
     ) {
         Ok(l) => Ok(Some(l)),
         Err(LimitError::DepthExceeded) => Err(LimitError::DepthExceeded),
@@ -288,44 +289,46 @@ fn collect_exp_subexprs(
     var: ExprId,
     pool: &ExprPool,
     out: &mut Vec<(ExprId, ExprId)>,
+    lc: &mut LimitCtx,
 ) -> Result<(), LimitError> {
     match pool.get(expr) {
         ExprData::Func { name, args } if name == "exp" && args.len() == 1 => {
             let inner = args[0];
             if contains_var(inner, var, pool) {
-                let lim = limit(
+                let lim = limit_nested(
                     inner,
                     var,
                     pool.pos_infinity(),
                     LimitDirection::Bidirectional,
                     pool,
+                    lc,
                 );
                 if let Ok(l) = lim {
                     if is_pos_inf(l, pool) || is_neg_inf(l, pool) {
                         out.push((expr, inner));
                         // Recurse into inner to discover nested exp terms
-                        collect_exp_subexprs(inner, var, pool, out)?;
+                        collect_exp_subexprs(inner, var, pool, out, lc)?;
                         return Ok(());
                     }
                 }
             }
             // Inner doesn't diverge — still recurse in case args have nested exp
             for a in args.iter() {
-                collect_exp_subexprs(*a, var, pool, out)?;
+                collect_exp_subexprs(*a, var, pool, out, lc)?;
             }
         }
         ExprData::Add(xs) | ExprData::Mul(xs) => {
             for x in xs {
-                collect_exp_subexprs(x, var, pool, out)?;
+                collect_exp_subexprs(x, var, pool, out, lc)?;
             }
         }
         ExprData::Pow { base, exp } => {
-            collect_exp_subexprs(base, var, pool, out)?;
-            collect_exp_subexprs(exp, var, pool, out)?;
+            collect_exp_subexprs(base, var, pool, out, lc)?;
+            collect_exp_subexprs(exp, var, pool, out, lc)?;
         }
         ExprData::Func { args, .. } => {
             for a in args {
-                collect_exp_subexprs(a, var, pool, out)?;
+                collect_exp_subexprs(a, var, pool, out, lc)?;
             }
         }
         _ => {}
@@ -350,17 +353,19 @@ fn compare_growth(
     h2: ExprId,
     var: ExprId,
     pool: &ExprPool,
+    lc: &mut LimitCtx,
 ) -> Result<Growth, LimitError> {
     if h1 == h2 {
         return Ok(Growth::Equal);
     }
     let ratio = simplify(pool.mul(vec![h1, pool.pow(h2, pool.integer(-1_i32))]), pool).value;
-    let l = limit(
+    let l = limit_nested(
         ratio,
         var,
         pool.pos_infinity(),
         LimitDirection::Bidirectional,
         pool,
+        lc,
     )?;
     if is_zero(l, pool) {
         Ok(Growth::Slower)
@@ -376,6 +381,7 @@ fn build_mrv_set(
     candidates: Vec<(ExprId, ExprId)>,
     var: ExprId,
     pool: &ExprPool,
+    lc: &mut LimitCtx,
 ) -> Result<Vec<(ExprId, ExprId)>, LimitError> {
     // De-duplicate by exp ExprId
     let mut unique: Vec<(ExprId, ExprId)> = Vec::new();
@@ -399,10 +405,10 @@ fn build_mrv_set(
                 continue;
             }
             // O(n²) sub-limits, each of which can itself be arbitrarily hard.
-            checkpoint(pool)?;
+            lc.checkpoint(pool)?;
             let h_i = unique[i].1;
             let h_j = unique[j].1;
-            if let Ok(Growth::Slower) = compare_growth(h_i, h_j, var, pool) {
+            if let Ok(Growth::Slower) = compare_growth(h_i, h_j, var, pool, lc) {
                 dominated[i] = true;
             }
         }
@@ -427,6 +433,7 @@ fn find_omega(
     mrv: &[(ExprId, ExprId)],
     var: ExprId,
     pool: &ExprPool,
+    lc: &mut LimitCtx,
 ) -> Result<Option<(ExprId, ExprId)>, LimitError> {
     // Among equally good choices prefer an element whose exponent is a plain
     // generalised polynomial (`−2x` over `x²·log(1 + 1/x)`): every later step
@@ -435,12 +442,13 @@ fn find_omega(
     let mut to_zero: Vec<(ExprId, ExprId)> = Vec::new();
     let mut undecided = false;
     for &(e, h) in mrv {
-        let lim = match limit(
+        let lim = match limit_nested(
             h,
             var,
             pool.pos_infinity(),
             LimitDirection::Bidirectional,
             pool,
+            lc,
         ) {
             Ok(l) => l,
             Err(LimitError::DepthExceeded) => return Err(LimitError::DepthExceeded),
@@ -488,6 +496,7 @@ const OMEGA_SYMBOL: &str = "__gruntz_omega";
 /// the leading *coefficient*, and dropping it (as this used to) changes the
 /// answer whenever the coefficient survives to the end:
 /// `e^{1−3t}/(e^{−3t} + e^{−4t}) → e`, not `0`.
+#[allow(clippy::too_many_arguments)]
 fn rewrite_in_omega(
     expr: ExprId,
     mrv: &[(ExprId, ExprId)],
@@ -496,6 +505,7 @@ fn rewrite_in_omega(
     w: ExprId,
     var: ExprId,
     pool: &ExprPool,
+    lc: &mut LimitCtx,
 ) -> Result<ExprId, LimitError> {
     let mut subst: HashMap<ExprId, ExprId> = HashMap::new();
     subst.insert(omega_expr, w);
@@ -508,7 +518,7 @@ fn rewrite_in_omega(
         if e == omega_expr {
             continue;
         }
-        let c = exponent_relative_to_omega(h_e, omega_inner, var, pool)?;
+        let c = exponent_relative_to_omega(h_e, omega_inner, var, pool, lc)?;
         if is_zero(c, pool)
             || contains_var(c, var, pool)
             || is_pos_inf(c, pool)
@@ -550,7 +560,12 @@ fn rewrite_in_omega(
 ///
 /// Decided structurally when `h` is a generalised polynomial in `var` with a
 /// positive leading degree (`−2x`, `√x`, `x² − x`), otherwise by the limit.
-fn beats_every_power(h: ExprId, var: ExprId, pool: &ExprPool) -> Result<bool, LimitError> {
+fn beats_every_power(
+    h: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+    lc: &mut LimitCtx,
+) -> Result<bool, LimitError> {
     if matches!(power_degree(h, var, pool), Some(d) if d > 0) {
         return Ok(true);
     }
@@ -562,12 +577,13 @@ fn beats_every_power(h: ExprId, var: ExprId, pool: &ExprPool) -> Result<bool, Li
         pool,
     )
     .value;
-    match limit(
+    match limit_nested(
         ratio,
         var,
         pool.pos_infinity(),
         LimitDirection::Bidirectional,
         pool,
+        lc,
     ) {
         Ok(l) => Ok(is_zero(l, pool)),
         Err(LimitError::DepthExceeded) => Err(LimitError::DepthExceeded),
@@ -692,6 +708,7 @@ fn exponent_relative_to_omega(
     h_omega: ExprId,
     var: ExprId,
     pool: &ExprPool,
+    lc: &mut LimitCtx,
 ) -> Result<ExprId, LimitError> {
     if h_e == h_omega {
         return Ok(pool.integer(1_i32));
@@ -701,12 +718,13 @@ fn exponent_relative_to_omega(
         pool,
     )
     .value;
-    limit(
+    limit_nested(
         ratio,
         var,
         pool.pos_infinity(),
         LimitDirection::Bidirectional,
         pool,
+        lc,
     )
 }
 
@@ -783,9 +801,13 @@ struct LeadingTerm {
 /// to fall back to has no business near `log ω` — it read
 /// `lim_{t→∞} log(e^{−2t})/t` as `0` (true −2) and, for `log(e^t)/t`,
 /// differentiated without bound until the allocator gave up.
-fn leading_term(expr: ExprId, ctx: &OmegaCtx<'_>) -> Result<Option<LeadingTerm>, LimitError> {
+fn leading_term(
+    expr: ExprId,
+    ctx: &OmegaCtx<'_>,
+    lc: &mut LimitCtx,
+) -> Result<Option<LeadingTerm>, LimitError> {
     let pool = ctx.pool;
-    checkpoint(pool)?;
+    lc.checkpoint(pool)?;
     let w = ctx.w;
     if !contains_var(expr, w, pool) {
         if !is_subexponential(expr, ctx.var, pool) {
@@ -810,7 +832,7 @@ fn leading_term(expr: ExprId, ctx: &OmegaCtx<'_>) -> Result<Option<LeadingTerm>,
             let mut powers = Vec::with_capacity(xs.len());
             let mut log_derived = false;
             for &x in &xs {
-                let Some(lt) = leading_term(x, ctx)? else {
+                let Some(lt) = leading_term(x, ctx, lc)? else {
                     return Ok(None);
                 };
                 powers.push(lt.power);
@@ -826,7 +848,7 @@ fn leading_term(expr: ExprId, ctx: &OmegaCtx<'_>) -> Result<Option<LeadingTerm>,
         ExprData::Add(xs) => {
             let mut terms = Vec::with_capacity(xs.len());
             for &x in &xs {
-                let Some(lt) = leading_term(x, ctx)? else {
+                let Some(lt) = leading_term(x, ctx, lc)? else {
                     return Ok(None);
                 };
                 terms.push(lt);
@@ -844,7 +866,7 @@ fn leading_term(expr: ExprId, ctx: &OmegaCtx<'_>) -> Result<Option<LeadingTerm>,
                     Some(s) if s < 0 => min_p = t.power,
                     Some(_) => {}
                     None => {
-                        crate::calculus::limits::note_missing_assumption(d, ctx.var, pool);
+                        note_missing_assumption(d, ctx.var, pool, lc);
                         return Ok(None);
                     }
                 }
@@ -860,7 +882,7 @@ fn leading_term(expr: ExprId, ctx: &OmegaCtx<'_>) -> Result<Option<LeadingTerm>,
             if is_zero(coeff, pool) || vanishes_numerically(coeff, ctx) {
                 // The leading orders cancel; the next one decides and only an
                 // expansion can find it.
-                return series_leading_term(expr, ctx);
+                return series_leading_term(expr, ctx, lc);
             }
             Ok(Some(LeadingTerm {
                 coeff,
@@ -871,7 +893,7 @@ fn leading_term(expr: ExprId, ctx: &OmegaCtx<'_>) -> Result<Option<LeadingTerm>,
         ExprData::Pow { base, exp } => {
             // A constant exponent — rational, or a parameter like `k`.
             if !contains_var(exp, w, pool) && !contains_var(exp, ctx.var, pool) {
-                let Some(lt) = leading_term(base, ctx)? else {
+                let Some(lt) = leading_term(base, ctx, lc)? else {
                     return Ok(None);
                 };
                 // A negative or fractional power of a coefficient that is
@@ -899,12 +921,12 @@ fn leading_term(expr: ExprId, ctx: &OmegaCtx<'_>) -> Result<Option<LeadingTerm>,
                     pool,
                 )
                 .value;
-                return leading_term_exp(arg, ctx);
+                return leading_term_exp(arg, ctx, lc);
             }
             Ok(None)
         }
         ExprData::Func { name, args } if args.len() == 1 && name == "exp" => {
-            leading_term_exp(args[0], ctx)
+            leading_term_exp(args[0], ctx, lc)
         }
         // `sqrt(A)`/`cbrt(A)` as `A^{1/2}`/`A^{1/3}`: the leading coefficient
         // is positive for a real `sqrt`, and `cbrt` is odd, so the principal
@@ -917,7 +939,7 @@ fn leading_term(expr: ExprId, ctx: &OmegaCtx<'_>) -> Result<Option<LeadingTerm>,
             if name == "cbrt" {
                 // A negative radicand has a real cube root but no real
                 // principal power; only take the shortcut when it is positive.
-                let Some(lt) = leading_term(args[0], ctx)? else {
+                let Some(lt) = leading_term(args[0], ctx, lc)? else {
                     return Ok(None);
                 };
                 if crate::calculus::limits::quantity_sign(lt.coeff, pool)
@@ -926,13 +948,13 @@ fn leading_term(expr: ExprId, ctx: &OmegaCtx<'_>) -> Result<Option<LeadingTerm>,
                     return Ok(None);
                 }
             }
-            leading_term(as_pow, ctx)
+            leading_term(as_pow, ctx, lc)
         }
         ExprData::Func { name, args } if args.len() == 1 && name == "log" => {
-            let Some(lt) = leading_term(args[0], ctx)? else {
+            let Some(lt) = leading_term(args[0], ctx, lc)? else {
                 return Ok(None);
             };
-            if !log_coefficient_is_positive(lt.coeff, ctx) {
+            if !log_coefficient_is_positive(lt.coeff, ctx, lc) {
                 return Ok(None);
             }
             let log_c = simplify(pool.func("log".to_string(), vec![lt.coeff]), pool).value;
@@ -943,14 +965,14 @@ fn leading_term(expr: ExprId, ctx: &OmegaCtx<'_>) -> Result<Option<LeadingTerm>,
                 // leading term is u's — when u visibly vanishes.
                 if is_zero(lt.power, pool) {
                     let u = expand_in_w(pool.add(vec![args[0], pool.integer(-1_i32)]), w, pool);
-                    if let Some(lu) = leading_term(u, ctx)? {
+                    if let Some(lu) = leading_term(u, ctx, lc)? {
                         if power_sign(lu.power, pool) == Some(1) {
                             return Ok(Some(lu));
                         }
                     }
                 }
                 // Otherwise a Taylor expansion, where it is sound.
-                return series_leading_term(expr, ctx);
+                return series_leading_term(expr, ctx, lc);
             }
             Ok(Some(LeadingTerm {
                 coeff: l0,
@@ -958,7 +980,7 @@ fn leading_term(expr: ExprId, ctx: &OmegaCtx<'_>) -> Result<Option<LeadingTerm>,
                 log_derived: lt.log_derived || !is_zero(lt.power, pool),
             }))
         }
-        _ => series_leading_term(expr, ctx),
+        _ => series_leading_term(expr, ctx, lc),
     }
 }
 
@@ -974,17 +996,18 @@ fn split_logs(
     expr: ExprId,
     ctx: &OmegaCtx<'_>,
     in_exponent: bool,
+    lc: &mut LimitCtx,
 ) -> Result<Option<ExprId>, LimitError> {
     let pool = ctx.pool;
     let w = ctx.w;
     if !contains_var(expr, w, pool) {
         return Ok(None);
     }
-    let rebuild = |xs: &[ExprId], in_exp: bool| -> Result<Option<Vec<ExprId>>, LimitError> {
+    let mut rebuild = |xs: &[ExprId], in_exp: bool| -> Result<Option<Vec<ExprId>>, LimitError> {
         let mut changed = false;
         let mut out = Vec::with_capacity(xs.len());
         for &x in xs {
-            match split_logs(x, ctx, in_exp)? {
+            match split_logs(x, ctx, in_exp, lc)? {
                 Some(y) => {
                     changed = true;
                     out.push(y);
@@ -998,22 +1021,22 @@ fn split_logs(
         ExprData::Add(xs) => Ok(rebuild(&xs, in_exponent)?.map(|v| pool.add(v))),
         ExprData::Mul(xs) => Ok(rebuild(&xs, in_exponent)?.map(|v| pool.mul(v))),
         ExprData::Pow { base, exp } => {
-            let b = split_logs(base, ctx, in_exponent)?;
-            let e = split_logs(exp, ctx, true)?;
+            let b = split_logs(base, ctx, in_exponent, lc)?;
+            let e = split_logs(exp, ctx, true, lc)?;
             if b.is_none() && e.is_none() {
                 return Ok(None);
             }
             Ok(Some(pool.pow(b.unwrap_or(base), e.unwrap_or(exp))))
         }
         ExprData::Func { name, args } if args.len() == 1 && name == "log" && !in_exponent => {
-            let a = split_logs(args[0], ctx, false)?.unwrap_or(args[0]);
-            let Some(lt) = leading_term(a, ctx)? else {
+            let a = split_logs(args[0], ctx, false, lc)?.unwrap_or(args[0]);
+            let Some(lt) = leading_term(a, ctx, lc)? else {
                 return Ok(None);
             };
             if is_zero(lt.power, pool) && lt.coeff == pool.integer(1_i32) {
                 return Ok((a != args[0]).then(|| pool.func("log".to_string(), vec![a])));
             }
-            if !log_coefficient_is_positive(lt.coeff, ctx) {
+            if !log_coefficient_is_positive(lt.coeff, ctx, lc) {
                 return Ok(None);
             }
             let rest = expand_in_w(
@@ -1086,31 +1109,36 @@ fn expand_in_w(e: ExprId, w: ExprId, pool: &ExprPool) -> ExprId {
 
 /// `log c` is only real for `c > 0`, and nothing here may assume it:
 /// `log(−k·e^{−t})` is not `log(−k) − t` for a `k` of unknown sign.
-fn log_coefficient_is_positive(c: ExprId, ctx: &OmegaCtx<'_>) -> bool {
+fn log_coefficient_is_positive(c: ExprId, ctx: &OmegaCtx<'_>, lc: &mut LimitCtx) -> bool {
     let pool = ctx.pool;
     let positive = if contains_var(c, ctx.var, pool) {
-        let to_inf = limit(
+        let to_inf = limit_nested(
             c,
             ctx.var,
             pool.pos_infinity(),
             LimitDirection::Bidirectional,
             pool,
+            lc,
         )
         .is_ok_and(|l| is_pos_inf(l, pool));
-        to_inf || sign_of_coeff_at_inf(c, ctx.var, pool) == Some(1)
+        to_inf || sign_of_coeff_at_inf(c, ctx.var, pool, lc) == Some(1)
     } else {
         crate::calculus::limits::quantity_sign(c, pool) == Some(crate::simplify::Sign::Positive)
     };
     if !positive {
-        crate::calculus::limits::note_missing_assumption(c, ctx.var, pool);
+        note_missing_assumption(c, ctx.var, pool, lc);
     }
     positive
 }
 
 /// Leading term of `exp(arg)`.
-fn leading_term_exp(arg: ExprId, ctx: &OmegaCtx<'_>) -> Result<Option<LeadingTerm>, LimitError> {
+fn leading_term_exp(
+    arg: ExprId,
+    ctx: &OmegaCtx<'_>,
+    lc: &mut LimitCtx,
+) -> Result<Option<LeadingTerm>, LimitError> {
     let pool = ctx.pool;
-    let Some(lt) = leading_term(arg, ctx)? else {
+    let Some(lt) = leading_term(arg, ctx, lc)? else {
         return Ok(None);
     };
     let Some(sign) = power_sign(lt.power, pool) else {
@@ -1143,17 +1171,18 @@ fn leading_term_exp(arg: ExprId, ctx: &OmegaCtx<'_>) -> Result<Option<LeadingTer
 fn series_leading_term(
     expr: ExprId,
     ctx: &OmegaCtx<'_>,
+    lc: &mut LimitCtx,
 ) -> Result<Option<LeadingTerm>, LimitError> {
     let pool = ctx.pool;
     if !series_is_sound(expr, ctx.w, pool) {
         return Ok(None);
     }
     let zero = pool.integer(0_i32);
-    let expansion = match local_expansion(expr, ctx.w, zero, SERIES_TERMS, pool) {
+    let expansion = match local_expansion_with(expr, ctx.w, zero, SERIES_TERMS, pool, lc) {
         Ok(e) => e,
         Err(_) => return Ok(None),
     };
-    checkpoint(pool)?;
+    lc.checkpoint(pool)?;
     let base_val = expansion.valuation;
     for (k, coeff) in expansion.coeffs.iter().enumerate() {
         // `0·(pole)` simplifies to `0`; it is not a zero coefficient.
@@ -1389,14 +1418,20 @@ fn signed_infinity(pool: &ExprPool, sign: i8) -> ExprId {
 /// perfectly ordinary shape for an improper integral's antiderivative) is a
 /// coin flip reported as a result. `None` now means the caller must decline;
 /// [`crate::calculus::limits`] records which parameter was missing.
-fn sign_of_coeff_at_inf(coeff: ExprId, var: ExprId, pool: &ExprPool) -> Option<i8> {
+fn sign_of_coeff_at_inf(
+    coeff: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+    lc: &mut LimitCtx,
+) -> Option<i8> {
     // Try computing lim(coeff) and reading its sign
-    if let Ok(l) = limit(
+    if let Ok(l) = limit_nested(
         coeff,
         var,
         pool.pos_infinity(),
         LimitDirection::Bidirectional,
         pool,
+        lc,
     ) {
         if let Some(s) = structural_sign(l, pool) {
             return Some(s);
@@ -1413,12 +1448,13 @@ fn sign_of_coeff_at_inf(coeff: ExprId, var: ExprId, pool: &ExprPool) -> Option<i
         // level deep, so it cannot ping-pong with itself.
         if is_zero(l, pool) {
             let reciprocal = simplify(pool.pow(coeff, pool.integer(-1_i32)), pool).value;
-            if let Ok(r) = limit(
+            if let Ok(r) = limit_nested(
                 reciprocal,
                 var,
                 pool.pos_infinity(),
                 LimitDirection::Bidirectional,
                 pool,
+                lc,
             ) {
                 if is_pos_inf(r, pool) {
                     return Some(1);

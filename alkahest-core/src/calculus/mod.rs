@@ -5,6 +5,7 @@ pub mod asymptotic_common;
 pub mod euler_maclaurin;
 pub mod fps;
 pub mod gruntz;
+pub(crate) mod limit_ctx;
 mod limit_stirling;
 pub mod limits;
 pub mod multilimit;
