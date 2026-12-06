@@ -15,6 +15,7 @@ fn parity_str(p: Parity) -> &'static str {
         Parity::Odd => "odd",
         Parity::Even => "even",
         Parity::Neither => "neither",
+        _ => "unknown",
     }
 }
 
@@ -27,6 +28,7 @@ fn units_str(u: UnitsRule) -> &'static str {
         UnitsRule::CommonUnit => "common_unit",
         UnitsRule::CommonThenPure => "common_then_pure",
         UnitsRule::Unsupported => "unsupported",
+        _ => "unknown",
     }
 }
 
@@ -38,14 +40,15 @@ fn family_str(f: Family) -> &'static str {
         Family::Extremum => "extremum",
         Family::OrthogonalPolynomial => "orthogonal_polynomial",
         Family::Special => "special",
+        _ => "unknown",
     }
 }
 
 /// Every registered primitive, sorted by name, as a list of dicts:
 /// ``name``, ``min_args``, ``max_args`` (``None`` when unbounded), ``aliases``
 /// (other spellings the parsers accept), ``latex`` / ``unicode`` (operator
-/// heads, ``None`` for the default), ``parity``, ``real_on_reals``, ``units``
-/// and ``family``.
+/// heads, ``None`` for the default), ``parity``, ``real_on_reals`` (real at
+/// every all-real argument list where defined), ``units`` and ``family``.
 ///
 /// Internal: the Python parser and the drift tests read it.
 #[pyfunction]

@@ -758,21 +758,37 @@ def _function_table() -> dict[str, tuple[Callable[..., Any], int, int]]:
     import alkahest as _ak
     from alkahest import alkahest as _native
 
-    def constructor(attr: str):
+    def constructor(attr: str, name: str):
         fn = getattr(_ak, attr, None)
-        return fn if fn is not None else getattr(_native, attr)
+        if fn is None:
+            fn = getattr(_native, attr, None)
+        if fn is None:
+            # A primitive registered natively with no Python constructor is
+            # a build inconsistency, not bad input; say so instead of an
+            # ``AttributeError`` from inside the parser on every call.
+            raise ParseError(
+                f"the parser cannot build {name!r}: it is a registered primitive, "
+                f"but alkahest has no constructor {attr!r} for it",
+                remediation=(
+                    "export a constructor for it, or map its node name to one in "
+                    "alkahest._parse._CONSTRUCTOR_OF_NODE "
+                    "(tests/test_primitive_registry_drift.py checks this)"
+                ),
+                code="E-PARSE-003",
+            )
+        return fn
 
     table: dict[str, tuple[Callable[..., Any], int, int]] = {}
     for row in _native._primitive_table():
         name = row["name"]
-        fn = constructor(_CONSTRUCTOR_OF_NODE.get(name, name))
+        fn = constructor(_CONSTRUCTOR_OF_NODE.get(name, name), name)
         if name in _UNEXPANDED:
             fn = _functools.partial(fn, expand=False)
         hi = _UNBOUNDED if row["max_args"] is None else row["max_args"]
         for spelling in (name, *row["aliases"]):
             table[spelling] = (fn, row["min_args"], hi)
     for name, (lo, hi) in _DESUGARED.items():
-        table[name] = (constructor(name), lo, hi)
+        table[name] = (constructor(name, name), lo, hi)
     return table
 
 
