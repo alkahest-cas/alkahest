@@ -22,6 +22,7 @@
 
 /// Symmetry of a unary function under `x ↦ −x`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Parity {
     /// `f(−x) = −f(x)`.
     Odd,
@@ -33,6 +34,7 @@ pub enum Parity {
 
 /// How [`crate::units::dimension_of`] treats a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum UnitsRule {
     /// Every argument must be a pure number (dimensionless, scale 1); the
     /// value is a pure number. `exp`, `sin`, every special function.
@@ -56,6 +58,7 @@ pub enum UnitsRule {
 
 /// Coarse classification of a primitive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Family {
     /// `exp`, `log`, `sqrt`, the trigonometric and hyperbolic functions and
     /// their inverses, `atan2`.
@@ -86,9 +89,12 @@ pub(crate) struct Facts {
     /// Unicode operator name; `None` prints the node name.
     pub(crate) unicode: Option<&'static str>,
     pub(crate) parity: Parity,
-    /// The value is real at every real argument where the function is
-    /// defined (isolated poles allowed; a region where the value turns
-    /// complex, like `log` or `sqrt` on the negatives, is not).
+    /// The value is real whenever **every** argument is real and the
+    /// function is defined there (isolated poles allowed; a region where the
+    /// value turns complex, like `log` or `sqrt` on the negatives, is not).
+    /// Not set for the orthogonal polynomials or `polygamma`: they are real
+    /// for integer degree/order, but the Ferrers `assoc_legendre_p(1, 1, 2)
+    /// = −i√3`, and non-integer degrees leave ℝ off `[−1, 1]`.
     pub(crate) real_on_reals: bool,
     pub(crate) units: UnitsRule,
     pub(crate) family: Family,
@@ -250,7 +256,7 @@ pub(crate) static BUILTIN: &[Facts] = &[
         .latex(r"\psi_1")
         .unicode("ψ₁")
         .real(),
-    row("polygamma", (2, 2), Special).real(),
+    row("polygamma", (2, 2), Special),
     unary("loggamma", Special),
     row("beta", (2, 2), Special)
         .latex(r"\mathrm{B}")
@@ -347,16 +353,16 @@ pub(crate) static BUILTIN: &[Facts] = &[
     // checks (a malformed node is kept and declined, never indexed).
     row("hyper", (3, UNBOUNDED), Special),
     // ── Orthogonal polynomials `[n, params…, x]` ───────────────────────────
-    row("legendre_p", (2, 2), OrthogonalPolynomial).real(),
-    row("hermite_h", (2, 2), OrthogonalPolynomial).real(),
-    row("hermite_he", (2, 2), OrthogonalPolynomial).real(),
-    row("laguerre_l", (2, 2), OrthogonalPolynomial).real(),
-    row("chebyshev_t", (2, 2), OrthogonalPolynomial).real(),
-    row("chebyshev_u", (2, 2), OrthogonalPolynomial).real(),
-    row("assoc_legendre_p", (3, 3), OrthogonalPolynomial).real(),
-    row("assoc_laguerre_l", (3, 3), OrthogonalPolynomial).real(),
-    row("gegenbauer_c", (3, 3), OrthogonalPolynomial).real(),
-    row("jacobi_p", (4, 4), OrthogonalPolynomial).real(),
+    row("legendre_p", (2, 2), OrthogonalPolynomial),
+    row("hermite_h", (2, 2), OrthogonalPolynomial),
+    row("hermite_he", (2, 2), OrthogonalPolynomial),
+    row("laguerre_l", (2, 2), OrthogonalPolynomial),
+    row("chebyshev_t", (2, 2), OrthogonalPolynomial),
+    row("chebyshev_u", (2, 2), OrthogonalPolynomial),
+    row("assoc_legendre_p", (3, 3), OrthogonalPolynomial),
+    row("assoc_laguerre_l", (3, 3), OrthogonalPolynomial),
+    row("gegenbauer_c", (3, 3), OrthogonalPolynomial),
+    row("jacobi_p", (4, 4), OrthogonalPolynomial),
 ];
 
 /// The row for `name` (a canonical primitive name, not an alias).
