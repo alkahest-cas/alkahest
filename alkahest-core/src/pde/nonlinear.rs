@@ -26,7 +26,8 @@ use crate::kernel::{Domain, ExprData, ExprId, ExprPool};
 
 use super::error::PdeError;
 use super::problem::PdeProblem;
-use super::solve::util::{contains, d, fresh_symbol, is_number, is_zero, isolate, names_in, simp};
+use super::solve::util::standard::{is_zero, isolate};
+use super::solve::util::{contains, d, fresh_symbol, is_number, names_in, simp};
 use super::symmetry::Jets;
 use super::verify::{verify_pde_solution, PdeVerification, VerificationStatus};
 
@@ -164,7 +165,7 @@ fn similarity_variable(
     let ratio = simp(quotient(xa, xb, pool), pool);
     // da/db = ratio(a, b).
     let s = if !contains(ratio, a, pool) {
-        let i = super::solve::util::integrate(ratio, b, pool)?;
+        let i = super::solve::util::standard::integrate(ratio, b, pool)?;
         simp(minus(a, i, pool), pool)
     } else {
         let y = pool.symbol("__red_y", Domain::Real);
@@ -405,7 +406,7 @@ fn invert1(e: ExprId, s: ExprId, ys: &[ExprId], pool: &ExprPool) -> Option<ExprI
         let k = (0..ys.len()).rev().find(|&k| contains(r, ys[k], pool));
         match k {
             None => {
-                let i = super::solve::util::integrate(r, s, pool)?;
+                let i = super::solve::util::standard::integrate(r, s, pool)?;
                 parts.push(i);
                 r = simp(minus(r, d(i, s, pool)?, pool), pool);
             }
@@ -415,7 +416,7 @@ fn invert1(e: ExprId, s: ExprId, ys: &[ExprId], pool: &ExprPool) -> Option<ExprI
                 if contains(a, ys[k], pool) {
                     return None;
                 }
-                let p = super::solve::util::integrate(a, ys[k - 1], pool)?;
+                let p = super::solve::util::standard::integrate(a, ys[k - 1], pool)?;
                 if !is_zero(minus(d(p, ys[k - 1], pool)?, a, pool), pool) {
                     return None;
                 }
@@ -696,7 +697,7 @@ fn separatrices(ode: ExprId, ys: &[ExprId], s: ExprId, pool: &ExprPool) -> Vec<O
         pool.mul(vec![pool.integer(-1), quotient(rest, top, pool)]),
         pool,
     );
-    let Some(gi) = super::solve::util::integrate(g, ys[0], pool) else {
+    let Some(gi) = super::solve::util::standard::integrate(g, ys[0], pool) else {
         return out;
     };
     let num = match crate::poly::cancel::together_parts(g, vec![ys[0]], pool) {
