@@ -35,6 +35,7 @@ use crate::poly::groebner::GbPoly;
 use crate::solver::verify::CBallEval;
 use crate::solver::SolutionSet;
 use rug::Integer;
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 /// Largest `|N|` accepted in `sin(N·θ)` (the degree of its expansion).
@@ -85,6 +86,9 @@ struct Ctx<'a> {
     vars: Vec<ExprId>,
     thaw: HashMap<ExprId, ExprId>,
     complex: bool,
+    /// The caller's report: the hypotheses every route assumes, and the
+    /// refusal if one declines.
+    report: RefCell<&'a mut SolveReport>,
 }
 
 impl Ctx<'_> {
@@ -109,7 +113,7 @@ impl Ctx<'_> {
             return;
         }
         if let Some(e) = self.param_expr(p) {
-            crate::solver::assume_nonzero(e);
+            self.report.borrow_mut().assume_nonzero(e);
         }
     }
 }
@@ -341,11 +345,13 @@ fn univariate_roots(ctx: &Ctx<'_>, g: &GbPoly) -> Result<Vec<ExprId>, String> {
     names[0] = t;
     let expr = crate::solver::gbpoly_to_expr(g, &names, pool)
         .ok_or_else(|| "a polynomial could not be rebuilt".to_string())?;
-    let saved = crate::solver::take_solve_side_conditions();
-    let r = crate::solver::solve_polynomial_system(vec![expr], vec![t], pool);
-    let inner = crate::solver::take_solve_side_conditions();
-    restore(saved);
-    for c in inner {
+    // The reduced polynomial is solved on its own report: its hypotheses are
+    // stated in the frozen atoms, and are thawed and checked before they join
+    // this solve's.
+    let mut inner = ctx.report.borrow().nested();
+    let r = crate::solver::solve_polynomial_system_with(vec![expr], vec![t], pool, &mut inner);
+    ctx.report.borrow_mut().absorb_status(&inner);
+    for c in inner.take_conditions() {
         match c {
             SideCondition::NonZero(e) => {
                 let e = simp(ctx.thaw(e), pool);
@@ -355,9 +361,9 @@ fn univariate_roots(ctx: &Ctx<'_>, g: &GbPoly) -> Result<Vec<ExprId>, String> {
                         pool.display(e)
                     ));
                 }
-                crate::solver::assume_nonzero(e);
+                ctx.report.borrow_mut().assume_nonzero(e);
             }
-            other => crate::solver::record_side_condition(other),
+            other => ctx.report.borrow_mut().record(other),
         }
     }
     match r {
@@ -369,16 +375,6 @@ fn univariate_roots(ctx: &Ctx<'_>, g: &GbPoly) -> Result<Vec<ExprId>, String> {
             Err("a polynomial in the reduced unknown has no finite root set".into())
         }
         Err(e) => Err(format!("its reduced polynomial could not be solved: {e}")),
-    }
-}
-
-/// Put back hypotheses taken out of the channel.
-fn restore(conds: Vec<SideCondition>) {
-    for c in conds {
-        match c {
-            SideCondition::NonZero(e) => crate::solver::assume_nonzero(e),
-            other => crate::solver::record_side_condition(other),
-        }
     }
 }
 
@@ -682,6 +678,7 @@ pub(super) fn try_trig_polynomial(
     var: ExprId,
     complex: bool,
     pool: &ExprPool,
+    report: &mut SolveReport,
 ) -> Option<TranscendentalOutcome> {
     let mut trigs: Vec<(TrigKind, ExprId, ExprId)> = Vec::new();
     if !collect_trig_kernels(equation, var, pool, 0, &mut trigs) {
@@ -766,17 +763,19 @@ pub(super) fn try_trig_polynomial(
     }
 
     // From here on the shape is recognised: a failure is a stated refusal.
-    let _ = crate::solver::take_solve_side_conditions();
+    report.clear_conditions();
     let ctx = Ctx {
         pool,
         vars: vars.clone(),
         thaw: atoms.iter().map(|&(sym, orig)| (sym, orig)).collect(),
         complex,
+        report: RefCell::new(report),
     };
     let why = |w: String| {
-        refuse(format!(
-            "the equation is polynomial in sin/cos of one angle, but {w}"
-        ))
+        refuse(
+            format!("the equation is polynomial in sin/cos of one angle, but {w}"),
+            &mut ctx.report.borrow_mut(),
+        )
     };
     let (ra, rb) = reduce_on_circle(&p, 1);
     if ra.is_zero() && rb.is_zero() {
@@ -805,7 +804,10 @@ pub(super) fn try_trig_polynomial(
             Some(p) => pool.add(vec![offset, pool.mul(vec![p.expr(pool), k])]),
             None => offset,
         };
-        simp(solve_affine(&scale, &beta, theta, pool), pool)
+        simp(
+            solve_affine(&scale, &beta, theta, pool, &mut ctx.report.borrow_mut()),
+            pool,
+        )
     };
     let at = |x: ExprId, e: ExprId| -> ExprId {
         let map: HashMap<ExprId, ExprId> = [(var, x)].into_iter().collect();
@@ -860,7 +862,9 @@ pub(super) fn try_trig_polynomial(
         }
     }
     if !out.is_empty() {
-        crate::solver::record_side_condition(SideCondition::InDomain(k, Domain::Integer));
+        ctx.report
+            .borrow_mut()
+            .record(SideCondition::InDomain(k, Domain::Integer));
     }
     Some(TranscendentalOutcome::Solved(out))
 }

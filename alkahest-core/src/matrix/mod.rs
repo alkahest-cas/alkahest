@@ -19,6 +19,7 @@ pub mod linear_algebra;
 pub mod normal_form;
 pub(crate) mod poly_det;
 pub(crate) mod putzer;
+pub(crate) mod report;
 mod smith;
 mod smith_poly;
 pub mod spectrum;

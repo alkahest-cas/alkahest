@@ -131,7 +131,7 @@ fn lcm_rational_denominators(poly: &GbPoly) -> Integer {
     l
 }
 
-fn gbpoly_integer_coeffs(poly: &GbPoly) -> Result<BTreeMap<Vec<u32>, Integer>, DiophantineError> {
+fn gbpoly_integer_coeffs(poly: &GbPoly) -> Result<BTreeMap<Vec<u32>, Integer>, Stop> {
     let scale = lcm_rational_denominators(poly);
     let mut out = BTreeMap::new();
     for (e, c) in &poly.terms {
@@ -544,10 +544,7 @@ fn sum_two_squares_all_points(n: &Integer) -> Result<Vec<(Integer, Integer)>, St
     Ok(out.into_iter().collect())
 }
 
-fn solve_sum_two_squares(
-    pool: &ExprPool,
-    n: &Integer,
-) -> Result<DiophantineSolution, DiophantineError> {
+fn solve_sum_two_squares(pool: &ExprPool, n: &Integer) -> Result<DiophantineSolution, Stop> {
     checkpoint(0)?;
     let pts = sum_two_squares_all_points(n).map_err(DiophantineError::Unsupported)?;
     if pts.is_empty() {
@@ -573,8 +570,50 @@ const MAX_CF_PERIOD: usize = 200_000;
 /// Hard cap on the `y`-sweep for `x² − D·y² = N` (see [`nagell_y_bound`]).
 const MAX_Y_SWEEP: u64 = 5_000_000;
 
+/// Why an internal step stopped: an ordinary refusal, or the active budget.
+///
+/// Kept apart until the public entry point, which turns a budget stop into the
+/// [`DiophantineError::Unsupported`] it has always returned (the enum is
+/// exhaustive) and publishes the trip for [`last_budget_trip`].
+#[derive(Debug)]
+enum Stop {
+    Error(DiophantineError),
+    Budget(BudgetError),
+}
+
+impl From<DiophantineError> for Stop {
+    fn from(e: DiophantineError) -> Self {
+        Stop::Error(e)
+    }
+}
+
+impl From<SolverError> for Stop {
+    fn from(e: SolverError) -> Self {
+        Stop::Error(e.into())
+    }
+}
+
 thread_local! {
+    /// The budget trip behind the last public call's error. Written once per
+    /// call, by [`publish`].
     static BUDGET_TRIP: Cell<Option<BudgetError>> = const { Cell::new(None) };
+}
+
+/// Finish a public call: publish the trip (or its absence) and flatten the
+/// stop into the public error.
+fn publish<T>(out: Result<T, Stop>) -> Result<T, DiophantineError> {
+    let (out, trip) = match out {
+        Ok(v) => (Ok(v), None),
+        Err(Stop::Error(e)) => (Err(e), None),
+        Err(Stop::Budget(e)) => (
+            Err(DiophantineError::Unsupported(format!(
+                "stopped by the active budget: {e}"
+            ))),
+            Some(e),
+        ),
+    };
+    BUDGET_TRIP.with(|c| c.set(trip));
+    out
 }
 
 /// The [`BudgetError`] that stopped the most recent [`diophantine`] call on this
@@ -583,21 +622,16 @@ thread_local! {
 /// [`DiophantineError`] is an exhaustive public enum, so a budget trip is
 /// reported as [`DiophantineError::Unsupported`] (an honest "gave up") and
 /// this function tells bindings *why*, so they can raise the dedicated
-/// budget-exceeded error carrying the `E-BUDGET-*` code.  Cleared at the start
-/// of every [`diophantine`] call.
+/// budget-exceeded error carrying the `E-BUDGET-*` code.  Replaced by every
+/// [`diophantine`] and [`diophantine_pell_classes`] call.
 pub fn last_budget_trip() -> Option<BudgetError> {
     BUDGET_TRIP.with(|c| c.get())
 }
 
 /// Cooperative budget checkpoint, consulted every 64 iterations of a loop.
-fn checkpoint(iter: u64) -> Result<(), DiophantineError> {
+fn checkpoint(iter: u64) -> Result<(), Stop> {
     if iter % 64 == 0 {
-        if let Err(e) = crate::budget::check() {
-            BUDGET_TRIP.with(|c| c.set(Some(e)));
-            return Err(DiophantineError::Unsupported(format!(
-                "stopped by the active budget: {e}"
-            )));
-        }
+        crate::budget::check().map_err(Stop::Budget)?;
     }
     Ok(())
 }
@@ -607,7 +641,7 @@ fn checkpoint(iter: u64) -> Result<(), DiophantineError> {
 ///
 /// Standard recurrence: `m ← q·a − m`, `q ← (d − m²)/q` (always exact),
 /// `a ← ⌊(a0 + m)/q⌋` (a *floor*, not an exact division).
-fn sqrt_cf_period(d: &Integer) -> Result<(Integer, Vec<Integer>), DiophantineError> {
+fn sqrt_cf_period(d: &Integer) -> Result<(Integer, Vec<Integer>), Stop> {
     let a0 = d.clone().sqrt();
     let two_a0 = Integer::from(&a0 * 2u32);
     let mut m = Integer::from(0);
@@ -622,7 +656,8 @@ fn sqrt_cf_period(d: &Integer) -> Result<(Integer, Vec<Integer>), DiophantineErr
         if q == 0 {
             return Err(DiophantineError::Unsupported(
                 "D is a perfect square (no Pell unit)".into(),
-            ));
+            )
+            .into());
         }
         a = Integer::from(&a0 + &m).div_floor(&q);
         period.push(a.clone());
@@ -632,7 +667,8 @@ fn sqrt_cf_period(d: &Integer) -> Result<(Integer, Vec<Integer>), DiophantineErr
         if period.len() > MAX_CF_PERIOD {
             return Err(DiophantineError::Unsupported(format!(
                 "continued-fraction period of √{d} exceeds {MAX_CF_PERIOD} terms"
-            )));
+            ))
+            .into());
         }
     }
 }
@@ -644,7 +680,7 @@ fn walk_convergents<T>(
     period: &[Integer],
     count: usize,
     mut visit: impl FnMut(usize, &Integer, &Integer) -> Option<T>,
-) -> Result<Option<T>, DiophantineError> {
+) -> Result<Option<T>, Stop> {
     let mut p_prev = Integer::from(1);
     let mut q_prev = Integer::from(0);
     let mut p = a0.clone();
@@ -684,7 +720,7 @@ struct PellUnits {
 /// If `L` is even it is the fundamental `+1` unit and `x² − d·y² = −1` has no
 /// solution; if `L` is odd it is the fundamental `−1` unit and its square is
 /// the fundamental `+1` unit.
-fn pell_units(d: &Integer) -> Result<PellUnits, DiophantineError> {
+fn pell_units(d: &Integer) -> Result<PellUnits, Stop> {
     let (a0, period) = sqrt_cf_period(d)?;
     let l = period.len();
     let (p, q) = walk_convergents(&a0, &period, l, |k, p, q| {
@@ -728,11 +764,7 @@ fn nagell_y_bound(n: &Integer, x1: &Integer, y1: &Integer) -> Integer {
 }
 
 /// Smallest `y ∈ [0, bound]` with `n + d·y²` a perfect square.
-fn pell_y_sweep(
-    d: &Integer,
-    n: &Integer,
-    bound: u64,
-) -> Result<Option<(Integer, Integer)>, DiophantineError> {
+fn pell_y_sweep(d: &Integer, n: &Integer, bound: u64) -> Result<Option<(Integer, Integer)>, Stop> {
     for yi in 0..=bound {
         checkpoint(yi)?;
         let y = Integer::from(yi);
@@ -754,7 +786,7 @@ fn pell_convergent_search(
     d: &Integer,
     n: &Integer,
     units: &PellUnits,
-) -> Result<Option<(Integer, Integer)>, DiophantineError> {
+) -> Result<Option<(Integer, Integer)>, Stop> {
     let n_abs = n.clone().abs();
     let mut targets: Vec<(Integer, Integer)> = Vec::new();
     let mut g = Integer::from(1);
@@ -785,7 +817,7 @@ fn pell_particular(
     d: &Integer,
     n: &Integer,
     units: &PellUnits,
-) -> Result<Option<(Integer, Integer)>, DiophantineError> {
+) -> Result<Option<(Integer, Integer)>, Stop> {
     if *n == -1 {
         return Ok(units.minus.clone());
     }
@@ -807,7 +839,7 @@ fn pell_particular(
     }
     Err(DiophantineError::Unsupported(format!(
         "x² − {d}·y² = {n}: the complete search bound y ≤ {bound} is too large to decide solvability"
-    )))
+    )).into())
 }
 
 /// `x² − s²·y² = n` (`s ≥ 1`, `n ≠ 0`) factors as `(x − s·y)(x + s·y) = n`, so
@@ -818,7 +850,7 @@ fn square_d_solutions(
     pool: &ExprPool,
     s: &Integer,
     n: &Integer,
-) -> Result<DiophantineSolution, DiophantineError> {
+) -> Result<DiophantineSolution, Stop> {
     let n_abs = n.clone().abs();
     let mut divisors = vec![Integer::from(1)];
     if n_abs > 1 {
@@ -827,7 +859,8 @@ fn square_d_solutions(
                 return Err(DiophantineError::Unsupported(format!(
                     "could not factor {n_abs} to enumerate x² − {}·y² = {n}",
                     Integer::from(s * s)
-                )));
+                ))
+                .into());
             }
             let mut next = Vec::with_capacity(divisors.len() * (e as usize + 1));
             for dv in &divisors {
@@ -866,9 +899,9 @@ fn solve_pell_like(
     pos: &Integer,
     neg: &Integer,
     rhs: &Integer,
-) -> Result<DiophantineSolution, DiophantineError> {
+) -> Result<DiophantineSolution, Stop> {
     if *pos == 0 || *neg == 0 {
-        return Err(DiophantineError::Unsupported("degenerate quadratic".into()));
+        return Err(DiophantineError::Unsupported("degenerate quadratic".into()).into());
     }
     let g = pos.clone().gcd(neg).gcd(&rhs.clone().abs());
     let p = div_exact(pos, &g).unwrap();
@@ -917,7 +950,8 @@ fn solve_pell_like(
         return Err(DiophantineError::Unsupported(
             "Pell-type equation must reduce to x² - D·y² = N (leading x² coefficient 1 after gcd)"
                 .into(),
-        ));
+        )
+        .into());
     }
 
     if is_perfect_square(&n2) {
@@ -996,7 +1030,7 @@ fn pell_canonical(
     u: &(Integer, Integer),
     x: Integer,
     y: Integer,
-) -> Result<(Integer, Integer), DiophantineError> {
+) -> Result<(Integer, Integer), Stop> {
     let m = n.clone().abs();
     let (mut x, mut y) = (x, y);
     if sign_surd(&x, &y, d) < 0 {
@@ -1048,16 +1082,20 @@ fn pell_canonical(
 /// `|N| < √D`.  Otherwise it refuses ([`DiophantineError::Unsupported`]).
 /// Honours the active [`crate::budget`] (see [`last_budget_trip`]).
 pub fn diophantine_pell_classes(d: &Integer, n: &Integer) -> Result<PellClasses, DiophantineError> {
-    BUDGET_TRIP.with(|c| c.set(None));
+    publish(pell_classes_inner(d, n))
+}
+
+fn pell_classes_inner(d: &Integer, n: &Integer) -> Result<PellClasses, Stop> {
     if d.cmp0().is_le() || is_perfect_square(d) {
         return Err(DiophantineError::Unsupported(
             "diophantine_pell_classes needs a positive non-square D".into(),
-        ));
+        )
+        .into());
     }
     if *n == 0 {
-        return Err(DiophantineError::Unsupported(
-            "diophantine_pell_classes needs N ≠ 0".into(),
-        ));
+        return Err(
+            DiophantineError::Unsupported("diophantine_pell_classes needs N ≠ 0".into()).into(),
+        );
     }
     let units = pell_units(d)?;
     let unit = units.plus.clone();
@@ -1128,7 +1166,7 @@ pub fn diophantine_pell_classes(d: &Integer, n: &Integer) -> Result<PellClasses,
     } else {
         return Err(DiophantineError::Unsupported(format!(
             "x² − {d}·y² = {n}: the complete search bound y ≤ {bound} is too large to list every class"
-        )));
+        )).into());
     }
     let mut classes: Vec<(Integer, Integer)> = found.into_iter().collect();
     classes.sort_by(|a, b| (&a.1, &a.0).cmp(&(&b.1, &b.0)));
@@ -1145,7 +1183,7 @@ fn solve_linear_two_var(
     c: &Integer,
     _vx: ExprId,
     _vy: ExprId,
-) -> Result<DiophantineSolution, DiophantineError> {
+) -> Result<DiophantineSolution, Stop> {
     let rhs = -c.clone();
     let g = a.clone().gcd(b);
     let (_, rem) = rhs.clone().div_rem_euc_ref(&g).into();
@@ -1175,11 +1213,11 @@ fn classify_and_solve(
     pool: &ExprPool,
     terms: &BTreeMap<Vec<u32>, Integer>,
     vars: &[ExprId],
-) -> Result<DiophantineSolution, DiophantineError> {
+) -> Result<DiophantineSolution, Stop> {
     if vars.len() != 2 {
-        return Err(DiophantineError::Unsupported(
-            "exactly two variables are required".into(),
-        ));
+        return Err(
+            DiophantineError::Unsupported("exactly two variables are required".into()).into(),
+        );
     }
     let vx = vars[0];
     let vy = vars[1];
@@ -1192,9 +1230,7 @@ fn classify_and_solve(
     }
 
     if max_deg > 2 {
-        return Err(DiophantineError::Unsupported(
-            "degree > 2 is not supported".into(),
-        ));
+        return Err(DiophantineError::Unsupported("degree > 2 is not supported".into()).into());
     }
 
     if max_deg <= 1 {
@@ -1213,14 +1249,13 @@ fn classify_and_solve(
         if terms.len() > 3 {
             return Err(DiophantineError::Unsupported(
                 "linear equation with unexpected monomials".into(),
-            ));
+            )
+            .into());
         }
         for e in terms.keys() {
             let s: u32 = crate::poly::exponent::total_degree_or_panic(e);
             if s > 1 {
-                return Err(DiophantineError::Unsupported(
-                    "mixed-degree polynomial".into(),
-                ));
+                return Err(DiophantineError::Unsupported("mixed-degree polynomial".into()).into());
             }
         }
         return solve_linear_two_var(pool, &c10, &c01, &c00, vx, vy);
@@ -1254,19 +1289,20 @@ fn classify_and_solve(
     if c10 != 0 || c01 != 0 || c11 != 0 {
         return Err(DiophantineError::Unsupported(
             "quadratic with linear or xy terms is not implemented".into(),
-        ));
+        )
+        .into());
     }
 
     let g_content = term_gcd(&[c20.clone(), c02.clone(), c00.clone()]);
     if g_content == 0 {
-        return Err(DiophantineError::Unsupported("zero polynomial".into()));
+        return Err(DiophantineError::Unsupported("zero polynomial".into()).into());
     }
     let a2 = div_exact(&c20, &g_content).unwrap();
     let b2 = div_exact(&c02, &g_content).unwrap();
     let cc = div_exact(&c00, &g_content).unwrap();
 
     if a2 == 0 && b2 == 0 {
-        return Err(DiophantineError::Unsupported("no quadratic terms".into()));
+        return Err(DiophantineError::Unsupported("no quadratic terms".into()).into());
     }
 
     // Normalise so the x² coefficient is positive: the solution set is
@@ -1284,7 +1320,8 @@ fn classify_and_solve(
         if a2 != b2 {
             return Err(DiophantineError::Unsupported(
                 "x² and y² must have equal coefficients for the ellipse case".into(),
-            ));
+            )
+            .into());
         }
         // a·(x² + y²) + cc = 0
         let (_, rem) = cc.clone().div_rem_euc_ref(&a2).into();
@@ -1334,9 +1371,7 @@ fn classify_and_solve(
         return solve_pell_like(pool, &pos, &neg, &rhs);
     }
 
-    Err(DiophantineError::Unsupported(
-        "unrecognized binary quadratic shape".into(),
-    ))
+    Err(DiophantineError::Unsupported("unrecognized binary quadratic shape".into()).into())
 }
 
 /// Solve a single Diophantine equation in integer unknowns.
@@ -1345,17 +1380,24 @@ pub fn diophantine(
     equation: ExprId,
     vars: &[ExprId],
 ) -> Result<DiophantineSolution, DiophantineError> {
+    publish(diophantine_inner(pool, equation, vars))
+}
+
+fn diophantine_inner(
+    pool: &ExprPool,
+    equation: ExprId,
+    vars: &[ExprId],
+) -> Result<DiophantineSolution, Stop> {
     if vars.len() != 2 {
-        return Err(DiophantineError::Unsupported(
-            "exactly two variables are required".into(),
-        ));
+        return Err(
+            DiophantineError::Unsupported("exactly two variables are required".into()).into(),
+        );
     }
-    BUDGET_TRIP.with(|c| c.set(None));
     let poly = expr_to_gbpoly(equation, vars, pool)?;
     let int_terms = gbpoly_integer_coeffs(&poly)?;
     for c in poly.terms.values() {
         if !c.is_integer() {
-            return Err(DiophantineError::NonIntegerCoefficients);
+            return Err(DiophantineError::NonIntegerCoefficients.into());
         }
     }
     classify_and_solve(pool, &int_terms, vars)

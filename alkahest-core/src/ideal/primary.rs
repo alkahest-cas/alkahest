@@ -194,21 +194,43 @@ impl AlkahestError for IdealRefusal {
 }
 
 thread_local! {
-    /// The refusal behind the `Factorization` error the current thread is about
-    /// to return, when that variant is a carrier rather than what it usually
-    /// means.
+    /// The refusal behind the `Factorization` error the last [`radical`] or
+    /// [`primary_decomposition`] on this thread returned, when that variant is
+    /// a carrier rather than what it usually means. Written once per call, by
+    /// [`publish`].
     static LAST_IDEAL_REFUSAL: RefCell<Option<IdealRefusal>> = const { RefCell::new(None) };
 }
 
-/// Drop any recorded refusal, so a genuine FLINT failure can never be
-/// re-attributed to a refusal left behind by an earlier call on this thread.
-fn forget_ideal_refusal() {
-    LAST_IDEAL_REFUSAL.with(|c| *c.borrow_mut() = None);
+/// Why an internal step stopped: the variant's ordinary meaning, or a refusal
+/// the public entry point reports out of band.
+enum Stop {
+    Error(PrimaryDecompositionError),
+    Refused(IdealRefusal),
 }
 
-fn refuse(site: RefusalSite, message: &'static str) -> PrimaryDecompositionError {
-    LAST_IDEAL_REFUSAL.with(|c| *c.borrow_mut() = Some(IdealRefusal { site, message }));
-    PrimaryDecompositionError::Factorization(message)
+impl From<PrimaryDecompositionError> for Stop {
+    fn from(e: PrimaryDecompositionError) -> Self {
+        Stop::Error(e)
+    }
+}
+
+fn refuse(site: RefusalSite, message: &'static str) -> Stop {
+    Stop::Refused(IdealRefusal { site, message })
+}
+
+/// Finish a public call: flatten a refusal into its carrier variant and
+/// publish it (or its absence).
+fn publish<T>(out: Result<T, Stop>) -> Result<T, PrimaryDecompositionError> {
+    let (out, refusal) = match out {
+        Ok(v) => (Ok(v), None),
+        Err(Stop::Error(e)) => (Err(e), None),
+        Err(Stop::Refused(r)) => (
+            Err(PrimaryDecompositionError::Factorization(r.message)),
+            Some(r),
+        ),
+    };
+    LAST_IDEAL_REFUSAL.with(|c| *c.borrow_mut() = refusal);
+    out
 }
 
 /// Take the refusal behind the error that just came back, if there was one.
@@ -311,15 +333,14 @@ pub fn radical(
     order: MonomialOrder,
 ) -> Result<GroebnerBasis, PrimaryDecompositionError> {
     validate_gens(&gens)?;
-    forget_ideal_refusal();
-    budget_guarded(|| {
+    publish(budget_guarded(|| {
         let gb = GroebnerBasis::compute_exact(gens, order);
         if crate::budget::interrupt_pending() {
-            return Err(BUDGET_STOP);
+            return Err(BUDGET_STOP.into());
         }
         radical_from_basis(&gb, order)
             .ok_or_else(|| refuse(RefusalSite::Radical, RADICAL_NOT_CERTIFIABLE))
-    })
+    }))
 }
 
 /// The carrier error for a budget stop; the trip itself is in
@@ -329,15 +350,13 @@ const BUDGET_STOP: PrimaryDecompositionError =
 
 /// Run `f` with budget interrupt points armed (see [`crate::budget::arm`]); a
 /// trip anywhere inside replaces whatever `f` returned with [`BUDGET_STOP`].
-fn budget_guarded<T>(
-    f: impl FnOnce() -> Result<T, PrimaryDecompositionError>,
-) -> Result<T, PrimaryDecompositionError> {
+fn budget_guarded<T>(f: impl FnOnce() -> Result<T, Stop>) -> Result<T, Stop> {
     let interrupts = crate::budget::arm();
     let result = f();
     match interrupts.trip() {
         Some(trip) => {
             crate::budget::record_trip(trip);
-            Err(BUDGET_STOP)
+            Err(BUDGET_STOP.into())
         }
         None => result,
     }
@@ -354,11 +373,10 @@ pub fn primary_decomposition(
     order: MonomialOrder,
 ) -> Result<Vec<PrimaryComponent>, PrimaryDecompositionError> {
     validate_gens(&gens)?;
-    forget_ideal_refusal();
-    budget_guarded(|| {
+    publish(budget_guarded(|| {
         let gb = GroebnerBasis::compute_exact(gens, order);
         if crate::budget::interrupt_pending() {
-            return Err(BUDGET_STOP);
+            return Err(BUDGET_STOP.into());
         }
         if is_unit_ideal(&gb) {
             return Ok(vec![]);
@@ -367,7 +385,7 @@ pub fn primary_decomposition(
         dedup_components(&mut raw);
         drop_redundant_components(&mut raw);
         Ok(raw)
-    })
+    }))
 }
 
 fn validate_gens(gens: &[GbPoly]) -> Result<(), PrimaryDecompositionError> {
@@ -516,12 +534,12 @@ fn decompose_recursive(
     gb: GroebnerBasis,
     order: MonomialOrder,
     depth: usize,
-) -> Result<Vec<PrimaryComponent>, PrimaryDecompositionError> {
+) -> Result<Vec<PrimaryComponent>, Stop> {
     if depth > MAX_SPLIT_DEPTH {
-        return Err(PrimaryDecompositionError::RecursionDepth);
+        return Err(PrimaryDecompositionError::RecursionDepth.into());
     }
     if crate::budget::interrupted() {
-        return Err(BUDGET_STOP);
+        return Err(BUDGET_STOP.into());
     }
     if is_unit_ideal(&gb) {
         return Ok(vec![]);
@@ -564,7 +582,7 @@ fn decompose_recursive(
         sum_gens.push(var_monomial(n_vars, i));
         let sum_gb = GroebnerBasis::compute_exact(sum_gens, order);
         if crate::budget::interrupt_pending() {
-            return Err(BUDGET_STOP);
+            return Err(BUDGET_STOP.into());
         }
 
         if is_unit_ideal(&sat_gb) || is_unit_ideal(&sum_gb) {
@@ -575,7 +593,7 @@ fn decompose_recursive(
         }
         let inter = ideal_intersection(sat_gb.generators(), sum_gb.generators(), order);
         if crate::budget::interrupt_pending() {
-            return Err(BUDGET_STOP);
+            return Err(BUDGET_STOP.into());
         }
         if !ideals_equal(&inter, &gb) {
             continue;

@@ -51,7 +51,6 @@ use crate::eval::symbols::collect_free_symbols;
 use crate::eval::{eval_complex_f64, ComplexF64};
 use crate::kernel::{ExprId, ExprPool};
 use crate::matrix::Matrix;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -205,27 +204,10 @@ impl crate::errors::AlkahestError for SpectrumRefusal {
     }
 }
 
-thread_local! {
-    /// The refusal behind the `UnsupportedIrreducibleDegree` the current thread
-    /// is about to return, when that error is a failed spectrum check rather
-    /// than a degree this module never had a formula for.
-    static LAST_REFUSAL: RefCell<Option<SpectrumRefusal>> = const { RefCell::new(None) };
-}
-
 /// Take the spectrum refusal recorded by the most recent eigen call on this
 /// thread, if it made one. Clears it.
 pub fn take_spectrum_refusal() -> Option<SpectrumRefusal> {
-    LAST_REFUSAL.with(|c| c.borrow_mut().take())
-}
-
-pub(crate) fn record_refusal(r: SpectrumRefusal) {
-    LAST_REFUSAL.with(|c| *c.borrow_mut() = Some(r));
-}
-
-/// Drop any refusal left on this thread, so a later, unrelated
-/// `UnsupportedIrreducibleDegree` cannot inherit `E-EIGEN-008`.
-pub(crate) fn forget_refusal() {
-    LAST_REFUSAL.with(|c| *c.borrow_mut() = None);
+    crate::matrix::report::take_spectrum()
 }
 
 // ---------------------------------------------------------------------------
