@@ -68,7 +68,6 @@ use crate::primitive::PrimitiveRegistry;
 use rug::{float::Round, ops::Pow, Assign, Float};
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
 // Precision constant
@@ -1611,8 +1610,7 @@ impl fmt::Display for AcbBall {
 /// functions accepted here is the set whose `numeric_ball` kernel returns
 /// `Some`, which is ground truth rather than a probed summary of it.
 fn registry() -> &'static PrimitiveRegistry {
-    static REGISTRY: OnceLock<PrimitiveRegistry> = OnceLock::new();
-    REGISTRY.get_or_init(PrimitiveRegistry::dispatch_registry)
+    crate::primitive::builtin()
 }
 
 /// Evaluates a symbolic expression using rigorous ball arithmetic.

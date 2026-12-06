@@ -1263,10 +1263,7 @@ fn is_real(e: ExprId, pool: &ExprPool, depth: u32) -> bool {
         K::All(a) => a.iter().all(|&x| is_real(x, pool, depth - 1)),
         K::Pow(b, x) => integer_literal(x, pool).is_some() && is_real(b, pool, depth - 1),
         K::Func(name, a) => {
-            matches!(
-                name.as_str(),
-                "sin" | "cos" | "exp" | "sinh" | "cosh" | "tanh" | "atan" | "erf" | "abs"
-            ) && is_real(a, pool, depth - 1)
+            crate::primitive::builtin().real_on_reals(&name) && is_real(a, pool, depth - 1)
         }
     }
 }
@@ -2067,9 +2064,7 @@ fn ball_eval(
         memo.insert(e, v.clone());
         v
     }
-    use std::sync::OnceLock;
-    static REG: OnceLock<crate::primitive::PrimitiveRegistry> = OnceLock::new();
-    let reg = REG.get_or_init(crate::primitive::PrimitiveRegistry::dispatch_registry);
+    let reg = crate::primitive::builtin();
     let mut memo = HashMap::new();
     go(expr, pool, bind, prec, &mut memo, reg, 0)
 }

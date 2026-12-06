@@ -2022,13 +2022,12 @@ fn is_provably_real(expr: ExprId, pool: &ExprPool, depth: u32) -> bool {
             }
             as_rational(exp, pool).is_some() && is_provably_nonneg(base, pool, depth - 1)
         }
-        // Real-valued on the whole real line (where defined).  `sqrt`/`log`
-        // are absent on purpose: both leave ℝ for a negative argument.
+        // Real-valued on the whole real line where defined (the registry's
+        // `real_on_reals`).  `sqrt`/`log` are not: both leave ℝ for a
+        // negative argument.
         RealKind::Func(name, arg) => {
-            matches!(
-                name.as_str(),
-                "abs" | "sin" | "cos" | "tan" | "exp" | "sinh" | "cosh" | "tanh" | "atan" | "erf"
-            ) && is_provably_real(arg, pool, depth - 1)
+            crate::primitive::builtin().real_on_reals(&name)
+                && is_provably_real(arg, pool, depth - 1)
         }
     }
 }
@@ -2592,6 +2591,26 @@ mod tests {
 
     fn p() -> ExprPool {
         ExprPool::new()
+    }
+
+    /// `is_provably_real` reads the registry's `real_on_reals`: `erfc`,
+    /// `gamma`, `Si` are real on ℝ, so `√(u⁴) = u²` for them as for `erf`;
+    /// `log` and `lambert_w` turn complex on part of ℝ and stay unrewritten.
+    #[test]
+    fn sqrt_of_fourth_power_uses_registry_reality() {
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        for name in ["erf", "erfc", "gamma", "Si", "bessel_j0"] {
+            let u = pool.func(name, vec![x]);
+            let e = pool.func("sqrt", vec![pool.pow(u, pool.integer(4))]);
+            assert!(is_provably_real(u, &pool, 8), "{name}");
+            let (after, _) = SqrtEvenPower.apply(e, &pool).expect(name);
+            assert_eq!(after, pool.pow(u, pool.integer(2)), "{name}");
+        }
+        for name in ["log", "lambert_w", "sqrt", "Ci"] {
+            let u = pool.func(name, vec![x]);
+            assert!(!is_provably_real(u, &pool, 8), "{name}");
+        }
     }
 
     // --- CollectThroughSum (F15) ---
