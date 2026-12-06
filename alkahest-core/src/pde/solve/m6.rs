@@ -9,7 +9,7 @@ use super::{Candidate, Ctx, PdeSolutionKind};
 
 /// Two independent variables, no side conditions, a nonlinear equation.
 pub(crate) fn applies_nonlinear(c: &Ctx) -> bool {
-    c.indep.len() == 2 && c.problem.conditions().is_empty() && c.nonlinear
+    c.indep.len() == 2 && c.problem.conditions().is_empty() && c.nonlinear()
 }
 
 fn candidates(sols: Vec<crate::pde::nonlinear::ReducedSolution>) -> Vec<Candidate> {

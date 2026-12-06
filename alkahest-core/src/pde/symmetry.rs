@@ -40,7 +40,8 @@ use crate::simplify::zero::{zero_test, ZeroStatus};
 use super::detsys::{atom_sym, canon_powers, parse_atom_sym, Alpha, DetSys, Lin};
 use super::error::PdeError;
 use super::jet::{decode_unknown, symbols_of, JetSpace};
-use super::solve::util::{contains, d, is_number, is_zero, simp};
+use super::solve::util::standard::is_zero;
+use super::solve::util::{contains, d, is_number, simp};
 
 // ---------------------------------------------------------------------------
 // Jet helpers shared with the conservation-law module
@@ -1026,7 +1027,7 @@ pub fn point_symmetries(
         let Some(&p) = params.iter().next() else {
             continue;
         };
-        let vals = super::solve::util::isolate(
+        let vals = super::solve::util::standard::isolate(
             pool.add(vec![s, pool.mul(vec![pool.integer(-1), v])]),
             p,
             pool,

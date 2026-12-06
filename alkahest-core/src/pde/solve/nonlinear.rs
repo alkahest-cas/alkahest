@@ -32,6 +32,7 @@ fn complete(
 
 /// `u = Σ xᵢpᵢ + f(p)` ⇒ `u = Σ aᵢxᵢ + f(a)`.
 pub(crate) fn solve_clairaut(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
+    let pol = &ctx.quad.clone();
     if !contains(ctx.f, ctx.w, pool) {
         return Vec::new();
     }
@@ -50,7 +51,7 @@ pub(crate) fn solve_clairaut(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
     }
     let consts: Vec<ExprId> = (0..ctx.p.len()).map(|_| ctx.fresh_constant(pool)).collect();
     let mut out = Vec::new();
-    for f in isolate(g, omega, pool) {
+    for f in isolate(pol, g, omega, pool) {
         let m: HashMap<ExprId, ExprId> =
             ctx.p.iter().copied().zip(consts.iter().copied()).collect();
         let fa = subs_map(f, &m, pool);
@@ -77,6 +78,7 @@ pub(crate) fn solve_clairaut(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
 
 /// `f(p₁, …, pₙ) = 0` ⇒ `u = Σ_{i≠k} aᵢxᵢ + Q(a) x_k + b`.
 pub(crate) fn solve_f_p(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
+    let pol = &ctx.quad.clone();
     let f = ctx.f;
     if contains(f, ctx.w, pool) || !free_of(f, &ctx.indep, pool) {
         return Vec::new();
@@ -87,7 +89,7 @@ pub(crate) fn solve_f_p(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
         if !contains(f, ctx.p[k], pool) {
             continue;
         }
-        let roots = isolate(f, ctx.p[k], pool);
+        let roots = isolate(pol, f, ctx.p[k], pool);
         if roots.is_empty() {
             continue;
         }
@@ -131,6 +133,7 @@ pub(crate) fn solve_f_p(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
 
 /// `f(u, p, q) = 0` ⇒ `u = U(ζ)`, `ζ = x + a y`, `f(U, U′, aU′) = 0`.
 pub(crate) fn solve_f_up(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
+    let pol = &ctx.quad.clone();
     let f = ctx.f;
     if !contains(f, ctx.w, pool) || !free_of(f, &ctx.indep, pool) {
         return Vec::new();
@@ -145,11 +148,11 @@ pub(crate) fn solve_f_up(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
     let h_eq = simp(subs_map(f, &m, pool), pool);
     let zeta = pool.add(vec![x, pool.mul(vec![a, y])]);
     let mut out = Vec::new();
-    for h in isolate(h_eq, v, pool) {
-        if is_zero(h, pool) {
+    for h in isolate(pol, h_eq, v, pool) {
+        if is_zero(pol, h, pool) {
             continue;
         }
-        let Some(hint) = quad(recip(h, pool), ctx.w, pool) else {
+        let Some(hint) = quad(pol, recip(h, pool), ctx.w, pool) else {
             continue;
         };
         let rel = simp(sub(hint, pool.add(vec![zeta, b]), pool), pool);
@@ -158,7 +161,7 @@ pub(crate) fn solve_f_up(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
             format!("U′ = {}", pool.display(h)),
             format!("∫ dU/U′ = {}", pool.display(hint)),
         ];
-        for e in isolate(rel, ctx.w, pool) {
+        for e in isolate(pol, rel, ctx.w, pool) {
             out.push(complete(e, false, vec![a, b], steps.clone()));
         }
         out.push(complete(
@@ -181,6 +184,7 @@ fn terms_of(e: ExprId, pool: &ExprPool) -> Vec<ExprId> {
 
 /// `Σ fᵢ(xᵢ, pᵢ) + c₀ = 0` ⇒ `fᵢ = aᵢ`, `u = Σ ∫ Pᵢ dxᵢ + b`.
 pub(crate) fn solve_separable(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
+    let pol = &ctx.quad.clone();
     let f = crate::simplify::engine::simplify_expanded(ctx.f, pool).value;
     if contains(f, ctx.w, pool) {
         return Vec::new();
@@ -223,10 +227,10 @@ pub(crate) fn solve_separable(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> 
                 pool,
             )
         };
-        let Some(pi) = isolate_one(sub(fi, rhs, pool), ctx.p[i], pool) else {
+        let Some(pi) = isolate_one(pol, sub(fi, rhs, pool), ctx.p[i], pool) else {
             return Vec::new();
         };
-        let Some(ii) = quad(pi, ctx.indep[i], pool) else {
+        let Some(ii) = quad(pol, pi, ctx.indep[i], pool) else {
             return Vec::new();
         };
         steps.push(format!("{} = {}", pool.display(ctx.p[i]), pool.display(pi)));
@@ -246,6 +250,7 @@ pub(crate) fn solve_separable(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> 
 /// miss it.  `φ = a` and `F = 0` give `p, q`; `du = p dx + q dy` is then
 /// integrated.
 pub(crate) fn solve_charpit(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
+    let pol = &ctx.quad.clone();
     let f = ctx.f;
     let (x, y) = (ctx.indep[0], ctx.indep[1]);
     let (p, q, w) = (ctx.p[0], ctx.p[1], ctx.w);
@@ -265,7 +270,7 @@ pub(crate) fn solve_charpit(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
     let b = ctx.fresh_constant(pool);
     let mut out = Vec::new();
     for (elim, keep, dkeep) in [(q, p, dp), (p, q, dq)] {
-        for root in isolate(f, elim, pool) {
+        for root in isolate(pol, f, elim, pool) {
             if contains(root, elim, pool) {
                 continue;
             }
@@ -274,13 +279,13 @@ pub(crate) fn solve_charpit(ctx: &mut Ctx, pool: &ExprPool) -> Vec<Candidate> {
                 .map(|&c| simp(subs1(c, elim, root, pool), pool))
                 .collect();
             let field = VectorField::new(vec![x, y, w, keep], comps, pool);
-            let mut search = IntegralSearch::new(&field, ctx.taken.clone());
+            let mut search = IntegralSearch::new(&field, ctx.names.taken().clone(), pol);
             search.run(3, pool);
             for &phi in &search.found {
                 if !contains(phi, keep, pool) {
                     continue;
                 }
-                for kv in isolate(sub(phi, a, pool), keep, pool) {
+                for kv in isolate(pol, sub(phi, a, pool), keep, pool) {
                     let ev = simp(subs1(root, keep, kv, pool), pool);
                     let (pp, qq) = if keep == p { (kv, ev) } else { (ev, kv) };
                     if !free_of(pp, &[p, q], pool) || !free_of(qq, &[p, q], pool) {
@@ -324,20 +329,21 @@ fn pfaff(
     steps: Vec<String>,
     pool: &ExprPool,
 ) -> Vec<Candidate> {
+    let pol = &ctx.quad.clone();
     let (x, y, w) = (ctx.indep[0], ctx.indep[1], ctx.w);
     let mut out = Vec::new();
     let (scale, pt, qt) = if !contains(pp, w, pool) && !contains(qq, w, pool) {
         (None, pp, qq)
     } else {
         // P = m(u) P̃(x, y), Q = m(u) Q̃(x, y).
-        let probe = if is_zero(pp, pool) { qq } else { pp };
+        let probe = if is_zero(pol, pp, pool) { qq } else { pp };
         let Some(g) = d(pool.func("log", vec![probe]), w, pool) else {
             return out;
         };
         if !free_of(g, &[x, y], pool) {
             return out;
         }
-        let Some(lg) = integrate(g, w, pool) else {
+        let Some(lg) = integrate(pol, g, w, pool) else {
             return out;
         };
         let m = simp(pool.func("exp", vec![lg]), pool);
@@ -348,7 +354,7 @@ fn pfaff(
         }
         (Some(m), pt, qt)
     };
-    let Some(i1) = quad(pt, x, pool) else {
+    let Some(i1) = quad(pol, pt, x, pool) else {
         return out;
     };
     let Some(di1) = d(i1, y, pool) else {
@@ -358,18 +364,18 @@ fn pfaff(
     if contains(r, x, pool) {
         return out;
     }
-    let Some(i2) = quad(r, y, pool) else {
+    let Some(i2) = quad(pol, r, y, pool) else {
         return out;
     };
     let rhs = pool.add(vec![i1, i2, b]);
     match scale {
         None => out.push(complete(rhs, false, vec![a, b], steps)),
         Some(m) => {
-            let Some(h) = integrate(recip(m, pool), w, pool) else {
+            let Some(h) = integrate(pol, recip(m, pool), w, pool) else {
                 return out;
             };
             let rel = simp(sub(h, rhs, pool), pool);
-            for e in isolate(rel, w, pool) {
+            for e in isolate(pol, rel, w, pool) {
                 out.push(complete(e, false, vec![a, b], steps.clone()));
             }
             out.push(complete(
@@ -391,13 +397,14 @@ pub(crate) fn singular_integral(
     constants: &[ExprId],
     pool: &ExprPool,
 ) -> Option<Candidate> {
+    let pol = &ctx.quad.clone();
     if constants.is_empty() {
         return None;
     }
     let mut eqs = Vec::new();
     for &c in constants {
         let dc = d(value, c, pool)?;
-        if is_number(dc, pool) && !is_zero(dc, pool) {
+        if is_number(dc, pool) && !is_zero(pol, dc, pool) {
             return None;
         }
         eqs.push(dc);
@@ -416,7 +423,7 @@ pub(crate) fn singular_integral(
                 continue;
             }
             for &v in &present {
-                let Some(val) = isolate_one(eqs[ei], v, pool) else {
+                let Some(val) = isolate_one(pol, eqs[ei], v, pool) else {
                     continue;
                 };
                 if !free_of(val, &unsolved, pool) && present.len() == 1 {
