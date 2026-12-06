@@ -183,6 +183,9 @@ impl Drop for DepthGuard {
 /// record ignore it.
 ///
 /// Segments are spawned scoped, so borrowed pools, rules and memos stay valid.
+/// The active budget and the ambient assumptions are carried onto the segment
+/// ([`crate::thread_context`]), so depth never changes what is computed; the
+/// memo is not, so a segment starts with an empty one.
 ///
 /// Inside a segment the ambient rayon pool is no longer installed, so nested
 /// `par_iter` calls fall back to the global pool.  That only affects subtrees
@@ -213,10 +216,14 @@ pub(crate) fn with_stack_segment<R: Send>(f: impl FnOnce(bool) -> R + Send) -> R
         let _level = DepthGuard;
         return f(false);
     }
+    // The segment is a different thread, so its thread-locals start empty: the
+    // budget frame and the ambient assumptions are carried over explicitly.
+    let ctx = crate::thread_context::ThreadContext::capture();
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(SEGMENT_STACK_BYTES)
             .spawn_scoped(scope, || {
+                let _ctx = ctx.enter();
                 // Fresh thread: its own thread-local, so the segment's base
                 // address and level count both start from here.
                 SEGMENT.with(|c| {
@@ -424,5 +431,47 @@ mod tests {
             fresh_count, 1,
             "expected exactly one segment root over {levels} levels, got {fresh_count}"
         );
+    }
+
+    /// Past a segment boundary the recursion is on another thread, and used to
+    /// run there with no budget and no ambient assumptions: a deep simplify
+    /// ignored its step limit, and `ExpOfLogNonZero` forgot `assuming(x > 0)`.
+    #[test]
+    fn a_segment_carries_the_budget_and_the_assumptions() {
+        use crate::kernel::{expr::PredicateKind, Domain, ExprPool};
+        use crate::simplify::assumptions::{
+            ambient_assumptions_active, enter_assumptions, AssumptionContext,
+        };
+        use std::sync::Mutex;
+
+        fn nest(levels: usize, fresh: bool, pool: &ExprPool, seen: &Mutex<Vec<(bool, bool)>>) {
+            if fresh {
+                seen.lock()
+                    .unwrap()
+                    .push((crate::budget::is_active(), ambient_assumptions_active(pool)));
+            }
+            if levels > 0 {
+                with_stack_segment(|f| nest(levels - 1, f, pool, seen));
+            }
+        }
+
+        let pool = ExprPool::new();
+        let x = pool.symbol("x", Domain::Real);
+        let mut ctx = AssumptionContext::new();
+        ctx.refine(
+            pool.predicate(PredicateKind::Gt, vec![x, pool.integer(0_i32)]),
+            &pool,
+        )
+        .unwrap();
+        let _assumed = enter_assumptions(&ctx, &pool);
+        let _budget = crate::budget::enter(crate::budget::Budget::new().with_max_steps(1 << 40));
+        let seen = Mutex::new(Vec::new());
+        nest(FOREIGN_DEPTH_BUDGET * 3, false, &pool, &seen);
+        let seen = seen.into_inner().unwrap();
+        assert!(!seen.is_empty(), "no segment was spawned");
+        for (budgeted, assumed) in seen {
+            assert!(budgeted, "a segment ran without the caller's budget");
+            assert!(assumed, "a segment ran without the caller's assumptions");
+        }
     }
 }
