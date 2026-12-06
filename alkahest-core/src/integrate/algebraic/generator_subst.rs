@@ -96,6 +96,7 @@
 //!   answer, and the genus-1 logarithmic part declines it downstream.  That is
 //!   reported as a decline of *this* route, with the inner message attached.
 
+use crate::integrate::ctx::IntegrateCtx;
 use std::collections::{HashMap, HashSet};
 
 use rug::Rational;
@@ -136,6 +137,7 @@ const MAX_ATTEMPTS: usize = 8;
 /// could not be closed — never a wrong answer, and never a non-elementarity
 /// claim.
 pub(super) fn try_generator_substitution(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -177,7 +179,7 @@ pub(super) fn try_generator_substitution(
                 continue;
             };
             attempts += 1;
-            match integrate_reduced(&red, var, t, expr, pool) {
+            match integrate_reduced(ctx, &red, var, t, expr, pool) {
                 Ok((cand, real)) => {
                     if best.map_or(true, |(seen, _)| real > seen) {
                         best = Some((real, cand));
@@ -227,6 +229,7 @@ fn in_domain_samples(expr: ExprId, var: ExprId, pool: &ExprPool) -> Vec<f64> {
 /// sample points at which it is a finite real — the ranking key for
 /// [`try_generator_substitution`]'s search.
 fn integrate_reduced(
+    ctx: &mut IntegrateCtx,
     red: &Reduction,
     var: ExprId,
     t: ExprId,
@@ -241,30 +244,31 @@ fn integrate_reduced(
     //
     // The suppression is per-frame, not per-subtree: if the reduced integral is
     // itself algebraic and reaches `parametrize`, that frame re-declares itself
-    // with `RootSumExpandedByCaller`, because it turns a `RootSum` into explicit
+    // with `RootSumUse::Expandable`, because it turns a `RootSum` into explicit
     // real `log`/`atan` before returning and so hands back something this gate
     // can read.  Suppressing through it instead is what used to make
     // `∫√(2+2·tan x+tan²x) dx` decline on a reduced integral that solves in
     // 0.01 s at top level.
     let f_t = {
-        let _guard = crate::integrate::risch::rational_integrate::RootSumSuppressed::enter();
         // Only `Ok` is consumed.  A `NonElementary` verdict on `∫h dt` is
         // deliberately *not* imported: it is a statement about `t`, and this
         // route is not allowed to turn a failed substitution into a
         // certificate about `x`.
-        crate::integrate::integrate(red.integrand, t, pool)
-            .map_err(|e| match e {
-                // Spelled out because the inner text reads as a verdict and the
-                // outer one must not: `t = g(x)` is not an elementary
-                // isomorphism, so "∫h dt is not elementary" is not "∫f dx is
-                // not elementary".
-                IntegrationError::NonElementary(msg) => format!(
-                    "the reduced integral ∫h(t) dt was reported non-elementary \
+        ctx.with_root_sum(crate::integrate::ctx::RootSumUse::Discard, |ctx| {
+            crate::integrate::engine::integrate_sub(ctx, red.integrand, t, pool)
+        })
+        .map_err(|e| match e {
+            // Spelled out because the inner text reads as a verdict and the
+            // outer one must not: `t = g(x)` is not an elementary
+            // isomorphism, so "∫h dt is not elementary" is not "∫f dx is
+            // not elementary".
+            IntegrationError::NonElementary(msg) => format!(
+                "the reduced integral ∫h(t) dt was reported non-elementary \
                      ({msg}); that is a statement about t and is not imported"
-                ),
-                other => format!("the reduced integral ∫h(t) dt declined: {other}"),
-            })?
-            .value
+            ),
+            other => format!("the reduced integral ∫h(t) dt declined: {other}"),
+        })?
+        .value
     };
     if contains_root_sum(f_t, pool) {
         return Err("the reduced integral needs an unevaluable RootSum".to_string());
@@ -1334,7 +1338,7 @@ mod tests {
     /// real `log`/`atan` before returning, so nothing containing a `RootSum` ever
     /// reaches the `contains_root_sum` check below or this route's gate.
     ///
-    /// While `RootSumSuppressed` reached through the nested `parametrize` frame,
+    /// While a `RootSumUse::Discard` frame reached through the nested `parametrize` frame,
     /// the sub-integral declined and so did this problem. The companion test is
     /// `rational_integrate::expandable_caller_still_refuses_a_cubic_root_sum`,
     /// which pins the shapes the narrowed guard still refuses.
@@ -1525,7 +1529,7 @@ mod tests {
         let x2 = pool.pow(x, pool.integer(2_i32));
         let e = sqrt(pool.add(vec![pool.integer(1_i32), x2]), &pool);
         assert!(!has_transcendental_radicand(e, x, &pool));
-        assert!(try_generator_substitution(e, x, &pool).is_none());
+        assert!(try_generator_substitution(&mut IntegrateCtx::detached(), e, x, &pool).is_none());
     }
 
     /// The radicand normalization is an identity up to one sign, and the

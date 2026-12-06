@@ -22,6 +22,7 @@
 //! Every value is checked against mpmath to 30 digits in the tests
 //! (`tests/test_classic_refusals.py`), so an entry cannot drift.
 
+use crate::integrate::ctx::IntegrateCtx;
 use std::collections::BTreeMap;
 
 use rug::Rational;
@@ -320,6 +321,7 @@ fn lookup(
 /// a constant multiple of one, or a sum with at least one table term whose
 /// other terms integrate on their own. `None` when no table entry is involved.
 pub(super) fn try_definite(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     lower: ExprId,
@@ -344,7 +346,7 @@ pub(super) fn try_definite(
     let mut values = Vec::with_capacity(terms.len());
     let mut log = DerivationLog::new();
     for t in terms {
-        match super::engine::integrate_definite(t, var, lower, upper, pool) {
+        match crate::integrate::engine::integrate_definite_in(ctx, t, var, lower, upper, pool) {
             Ok(d) => {
                 log = log.merge(d.log);
                 values.push(d.value);

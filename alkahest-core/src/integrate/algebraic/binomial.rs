@@ -23,6 +23,7 @@
 //! special-function routes, so a better answer (an elliptic closed form) is
 //! never displaced by a refusal.
 
+use crate::integrate::ctx::IntegrateCtx;
 use rug::Rational;
 
 use super::super::risch::poly_rde::is_free_of_var;
@@ -179,6 +180,7 @@ fn rexpr(r: &Rational, pool: &ExprPool) -> ExprId {
 
 /// Integrate an elementary binomial differential by `u = x^n`.
 pub(super) fn try_binomial(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -216,7 +218,7 @@ pub(super) fn try_binomial(
     };
     let scale = bi.c.clone() / bi.n.clone();
     let integrand_u = simplify(pool.mul(vec![rexpr(&scale, pool), core]), pool).value;
-    let inner = crate::integrate::engine::integrate(integrand_u, u, pool).ok()?;
+    let inner = crate::integrate::engine::integrate_sub(ctx, integrand_u, u, pool).ok()?;
     let mut map = std::collections::HashMap::new();
     map.insert(u, pool.pow(var, rexpr(&bi.n, pool)));
     let f = simplify(crate::kernel::subs::subs(inner.value, &map, pool), pool).value;
@@ -307,7 +309,10 @@ mod tests {
             let pool = ExprPool::new();
             let (e, x) = parse(src, &pool);
             let e = simplify(e, &pool).value;
-            assert!(try_binomial(e, x, &pool).is_some(), "{src}");
+            assert!(
+                try_binomial(&mut IntegrateCtx::detached(), e, x, &pool).is_some(),
+                "{src}"
+            );
         }
     }
 }

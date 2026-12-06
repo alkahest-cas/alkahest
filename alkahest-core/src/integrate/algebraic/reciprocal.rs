@@ -28,6 +28,7 @@
 //! to `a₄S(t)` identically), then gated by `d/dx F = f` against the original
 //! integrand.
 
+use crate::integrate::ctx::IntegrateCtx;
 use rug::Rational;
 
 use super::super::risch::poly_rde::{
@@ -103,6 +104,7 @@ fn ratfn_expr(n: &QPoly, d: &QPoly, var: ExprId, pool: &ExprPool) -> ExprId {
 
 /// Try `t = x + c/x`.  `None` when the shape does not apply or the gate fails.
 pub(super) fn try_reciprocal_pullback(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     sqrt_id: ExprId,
     p_expr: ExprId,
@@ -156,7 +158,7 @@ pub(super) fn try_reciprocal_pullback(
             pool,
         )
         .value;
-        let Ok(inner) = crate::integrate::engine::integrate(integrand_t, t, pool) else {
+        let Ok(inner) = crate::integrate::engine::integrate_sub(ctx, integrand_t, t, pool) else {
             continue;
         };
         // Back-substitute: √(a₄S(t)) := √a/x first, then t := x + c/x.
@@ -175,7 +177,7 @@ pub(super) fn try_reciprocal_pullback(
         let f_a = if is_zero_expr(a_part, pool) {
             pool.integer(0_i32)
         } else {
-            match crate::integrate::engine::integrate(a_part, var, pool) {
+            match crate::integrate::engine::integrate_sub(ctx, a_part, var, pool) {
                 Ok(d) => d.value,
                 Err(_) => return None,
             }

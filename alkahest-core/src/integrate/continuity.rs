@@ -32,7 +32,6 @@
 //! moment anything it needs cannot be established, and the caller keeps its
 //! previous behaviour (a coded refusal, or the local-validity label).
 
-use std::cell::Cell;
 use std::collections::HashMap;
 
 use rug::{Integer, Rational};
@@ -43,39 +42,6 @@ use crate::simplify::engine::simplify;
 
 /// Rule name of the global sawtooth correction (see [`periodic_step_correction`]).
 pub(crate) const STEP_CORRECTION_RULE: &str = "int_continuous_step_correction";
-
-thread_local! {
-    /// Set while the definite-integration path computes its antiderivative.
-    ///
-    /// That path splits the interval at substitution poles and takes one-sided
-    /// limits there, which is the exact form of the correction; a sawtooth
-    /// `atan2` term evaluated *at* its own branch point by plain substitution
-    /// would hand it the left limit from both sides.
-    static RAW_ANTIDERIVATIVE: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Guard: while alive, [`step_correction_enabled`] is `false` on this thread.
-pub(crate) struct RawAntiderivative {
-    prev: bool,
-}
-
-impl RawAntiderivative {
-    pub(crate) fn enter() -> Self {
-        let prev = RAW_ANTIDERIVATIVE.with(|c| c.replace(true));
-        RawAntiderivative { prev }
-    }
-}
-
-impl Drop for RawAntiderivative {
-    fn drop(&mut self) {
-        RAW_ANTIDERIVATIVE.with(|c| c.set(self.prev));
-    }
-}
-
-/// Whether indefinite results should be made globally continuous.
-pub(crate) fn step_correction_enabled() -> bool {
-    !RAW_ANTIDERIVATIVE.with(|c| c.get())
-}
 
 fn mentions(e: ExprId, var: ExprId, pool: &ExprPool) -> bool {
     crate::kernel::subs::mentions_var(e, var, pool)

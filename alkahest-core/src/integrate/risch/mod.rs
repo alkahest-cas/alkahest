@@ -111,12 +111,13 @@ pub mod tower_field;
 pub mod tower_integrate;
 
 use crate::deriv::log::{DerivationLog, DerivedExpr};
+use crate::integrate::ctx::IntegrateCtx;
 use crate::integrate::engine::IntegrationError;
 use crate::kernel::{ExprData, ExprId, ExprPool};
 use crate::simplify::engine::simplify;
 
-use exp_case::{integrate_exp_tower, needs_exp_risch};
-use log_case::{integrate_log_tower, needs_log_risch};
+use exp_case::{integrate_exp_tower_in, needs_exp_risch};
+use log_case::{integrate_log_tower_in, needs_log_risch};
 use tower::find_generators;
 use tower::TowerLevel;
 
@@ -227,7 +228,17 @@ pub fn integrate_risch(
     var: ExprId,
     pool: &ExprPool,
 ) -> Result<DerivedExpr<ExprId>, IntegrationError> {
-    match integrate_risch_unguarded(expr, var, pool) {
+    integrate_risch_in(&mut IntegrateCtx::detached(), expr, var, pool)
+}
+
+/// [`integrate_risch`] on the integrator's context.
+pub(crate) fn integrate_risch_in(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Result<DerivedExpr<ExprId>, IntegrationError> {
+    match integrate_risch_unguarded(ctx, expr, var, pool) {
         Err(IntegrationError::NonElementary(msg))
             if !tower_is_certifiably_transcendental(expr, var, pool) =>
         {
@@ -377,6 +388,7 @@ pub(crate) fn tower_is_certifiably_transcendental(
 }
 
 fn integrate_risch_unguarded(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -391,7 +403,7 @@ fn integrate_risch_unguarded(
     // purely additive — each returns `None` for everything the ordinary towers
     // already cover, so existing behavior is unchanged.
     // -----------------------------------------------------------------------
-    if let Some(result) = try_tower_algebraic_dispatch(expr, var, pool) {
+    if let Some(result) = try_tower_algebraic_dispatch(ctx, expr, var, pool) {
         return result;
     }
 
@@ -424,7 +436,7 @@ fn integrate_risch_unguarded(
     // -----------------------------------------------------------------------
     if !exp_gens.is_empty() && log_gens.is_empty() {
         let level = outermost_exp_generator(&exp_gens, pool);
-        let result = integrate_exp_tower(expr, level, var, pool, &mut log)?;
+        let result = integrate_exp_tower_in(ctx, expr, level, var, pool, &mut log)?;
         return finish(result, log);
     }
 
@@ -450,7 +462,7 @@ fn integrate_risch_unguarded(
         // integrand whose antiderivative is elementary, and the verdict
         // depended on term order.
         let level = outermost_log_generator(&log_gens, pool);
-        let result = integrate_log_tower(expr, level, var, pool, &mut log)?;
+        let result = integrate_log_tower_in(ctx, expr, level, var, pool, &mut log)?;
         return finish(result, log);
     }
 
@@ -464,7 +476,7 @@ fn integrate_risch_unguarded(
     // -----------------------------------------------------------------------
     if !exp_gens.is_empty() && !log_gens.is_empty() {
         let level = outermost_exp_generator(&exp_gens, pool);
-        match integrate_exp_tower(expr, level, var, pool, &mut log) {
+        match integrate_exp_tower_in(ctx, expr, level, var, pool, &mut log) {
             Ok(result) => {
                 return finish(result, log);
             }
@@ -495,7 +507,7 @@ fn integrate_risch_unguarded(
     // e.g., exp(x²) + log(x)² — each term has only one generator.
     // -----------------------------------------------------------------------
     if !generators.is_empty() {
-        if let Some(result) = try_decompose_by_sum(expr, var, pool, &mut log) {
+        if let Some(result) = try_decompose_by_sum(ctx, expr, var, pool, &mut log) {
             return finish(result, log);
         }
     }
@@ -538,12 +550,13 @@ fn integrate_risch_unguarded(
 /// Each hook returns `None` for everything outside its shape (so ordinary towers
 /// fall through unchanged) and is numeric-gated.  Returns the first `Some`.
 fn try_tower_algebraic_dispatch(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
 ) -> Option<Result<DerivedExpr<ExprId>, IntegrationError>> {
     if let Some(result) =
-        tower_integrate::try_integrate_radical_over_transcendental(expr, var, pool)
+        tower_integrate::try_integrate_radical_over_transcendental_in(ctx, expr, var, pool)
     {
         return Some(result);
     }
@@ -558,7 +571,9 @@ fn try_tower_algebraic_dispatch(
         return Some(result);
     }
 
-    if let Some(result) = radical_subst::try_integrate_radical_over_exp_subst(expr, var, pool) {
+    if let Some(result) =
+        radical_subst::try_integrate_radical_over_exp_subst_in(ctx, expr, var, pool)
+    {
         return Some(result);
     }
 
@@ -572,6 +587,7 @@ fn try_tower_algebraic_dispatch(
 /// Try to integrate `expr` by treating it as a sum and integrating each
 /// term independently.  Returns `None` if any term fails.
 fn try_decompose_by_sum(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -590,7 +606,7 @@ fn try_decompose_by_sum(
     for &term in &args {
         // Try Risch first; fall back to the rule-based engine.
         let int_term = if contains_risch_form(term, var, pool) {
-            match integrate_risch(term, var, pool) {
+            match integrate_risch_in(ctx, term, var, pool) {
                 Ok(d) => {
                     *log = std::mem::take(log).merge(d.log);
                     d.value
@@ -599,7 +615,7 @@ fn try_decompose_by_sum(
             }
         } else {
             let mut inner_log = DerivationLog::new();
-            match crate::integrate::engine::integrate_raw(term, var, pool, &mut inner_log) {
+            match crate::integrate::engine::integrate_raw(ctx, term, var, pool, &mut inner_log) {
                 Ok(r) => {
                     *log = std::mem::take(log).merge(inner_log);
                     r

@@ -128,7 +128,8 @@ use crate::kernel::{ExprData, ExprId, ExprPool};
 use crate::simplify::engine::{simplify, simplify_expanded};
 use std::collections::HashMap;
 
-use super::engine::{integrate, verify_antiderivative_status, IntegrationError};
+use super::ctx::IntegrateCtx;
+use super::engine::{integrate_sub, verify_antiderivative_status, IntegrationError};
 
 // ---------------------------------------------------------------------------
 // Outcome — two variants, by design
@@ -193,7 +194,7 @@ pub const MAX_IBP_STEPS: u32 = 3;
 /// nesting has not paid for itself on any measured corpus and is where the
 /// combinatorial blow-up lives.
 ///
-/// One exception, [`GROWN_CLOSE`]: the first-step closing attempt of a
+/// One exception, `IntegrateCtx::grown_close`: the first-step closing attempt of a
 /// by-parts call on the *caller's own* integrand may use one more level
 /// (`∫x·log(x²+1)·atan²x` closes through `∫atan x·log(x²+1)`, itself a by-parts
 /// problem).
@@ -204,39 +205,6 @@ const MAX_REENTRY_DEPTH: u32 = 1;
 /// quotient-rule fan-out in `du` while still rejecting `∫x²eˣ` split the wrong
 /// way (`x²eˣ → x³eˣ/3`, a ratio of ~1.9).
 const GROWTH_LIMIT: f64 = 1.6;
-
-thread_local! {
-    /// Re-entry depth of [`integrate_by_parts`] on the current thread.
-    static IBP_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// Set while the outermost by-parts call tries to close its first-step
-    /// residual (see `run_chain`): one extra nesting level is allowed inside it.
-    static GROWN_CLOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// RAII guard for [`GROWN_CLOSE`].
-struct GrownCloseGuard;
-
-impl GrownCloseGuard {
-    fn enter() -> Self {
-        GROWN_CLOSE.with(|g| g.set(true));
-        GrownCloseGuard
-    }
-}
-
-impl Drop for GrownCloseGuard {
-    fn drop(&mut self) {
-        GROWN_CLOSE.with(|g| g.set(false));
-    }
-}
-
-/// RAII guard restoring [`IBP_DEPTH`] on every exit path.
-struct DepthGuard;
-
-impl Drop for DepthGuard {
-    fn drop(&mut self) {
-        IBP_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-    }
-}
 
 // ---------------------------------------------------------------------------
 // LIATE
@@ -1697,7 +1665,12 @@ fn extract_square_monomial(r: ExprId, var: ExprId, pool: &ExprPool) -> (ExprId, 
 ///
 /// Returns the antiderivative of `w`, or `None`.  Every form is tried through
 /// the same public engine; nothing here is a new integration rule.
-fn close_integral(w_raw: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
+fn close_integral(
+    ctx: &mut IntegrateCtx,
+    w_raw: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Option<ExprId> {
     crate::budget::tripped().is_none().then_some(())?;
     let combined = simplify(w_raw, pool).value;
     let expanded = simplify_expanded(w_raw, pool).value;
@@ -1761,14 +1734,14 @@ fn close_integral(w_raw: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId>
         if crate::budget::check().is_err() {
             return None;
         }
-        if let Ok(res) = integrate(*form, var, pool) {
+        if let Ok(res) = integrate_sub(ctx, *form, var, pool) {
             return Some(res.value);
         }
     }
     // Last: split a top-level sum and send each summand through the *full*
     // pipeline rather than the sum rule's rule-engine-only path.
     for form in &forms {
-        if let Some(res) = integrate_additive(*form, var, pool) {
+        if let Some(res) = integrate_additive(ctx, *form, var, pool) {
             return Some(res);
         }
     }
@@ -1778,14 +1751,19 @@ fn close_integral(w_raw: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId>
 /// Integrate a top-level sum term-by-term through the full [`integrate`]
 /// pipeline.  Returns `None` if any summand declines — a partial answer is not
 /// an answer.
-fn integrate_additive(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
+fn integrate_additive(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Option<ExprId> {
     let ExprData::Add(args) = pool.get(expr) else {
         return None; // not a sum: `close_integral` already tried it directly
     };
     let mut terms = Vec::with_capacity(args.len());
     for a in args {
         crate::budget::check().ok()?;
-        terms.push(integrate(a, var, pool).ok()?.value);
+        terms.push(integrate_sub(ctx, a, var, pool).ok()?.value);
     }
     Some(pool.add(terms))
 }
@@ -1866,7 +1844,13 @@ fn has_var_radical(e: ExprId, var: ExprId, pool: &ExprPool) -> bool {
 ///
 /// Returns an *unverified* candidate; the caller gates it.  `None` means this
 /// starting split led nowhere — never that the integral does not exist.
-fn run_chain(integrand: ExprId, first: Split, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
+fn run_chain(
+    ctx: &mut IntegrateCtx,
+    integrand: ExprId,
+    first: Split,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Option<ExprId> {
     let mut acc = pool.integer(0_i32);
     let mut mult = Rat::one();
     let mut w = integrand;
@@ -1897,7 +1881,7 @@ fn run_chain(integrand: ExprId, first: Split, var: ExprId, pool: &ExprPool) -> O
         let v = if is_one(split.dv, pool) {
             var
         } else {
-            let raw = simplify(integrate(split.dv, var, pool).ok()?.value, pool).value;
+            let raw = simplify(integrate_sub(ctx, split.dv, var, pool).ok()?.value, pool).value;
             normalize_v(raw, split.dv, var, pool)
         };
         // `normalize_v` hands back what it has when the budget runs out, and
@@ -1933,13 +1917,15 @@ fn run_chain(integrand: ExprId, first: Split, var: ExprId, pool: &ExprPool) -> O
             // is immediate.  On the caller's own integrand the attempt is the
             // full `close_integral` with one extra level of by-parts nesting
             // (`∫x·log(x²+1)·atan²x`); on a sub-integral, one engine call.
-            let top = IBP_DEPTH.with(|d| d.get()) == 1 && !GROWN_CLOSE.with(|g| g.get());
+            let top = ctx.ibp_depth == 1 && !ctx.grown_close;
             if step == 0 && top {
-                let res = if super::engine::in_outermost_integrate() && extra_allowed {
-                    let _g = GrownCloseGuard::enter();
-                    close_integral(raw_w, var, pool)
+                let res = if ctx.is_caller_like() && extra_allowed {
+                    ctx.scoped(
+                        |c| c.grown_close = true,
+                        |ctx| close_integral(ctx, raw_w, var, pool),
+                    )
                 } else {
-                    integrate(next_w, var, pool).ok().map(|r| r.value)
+                    integrate_sub(ctx, next_w, var, pool).ok().map(|r| r.value)
                 };
                 if let Some(res) = res {
                     return Some(
@@ -1971,14 +1957,16 @@ fn run_chain(integrand: ExprId, first: Split, var: ExprId, pool: &ExprPool) -> O
         // leaves `∫x·tan²x + tan x`).
         let closed = if step == 0
             && extra_allowed
-            && IBP_DEPTH.with(|d| d.get()) == 1
-            && !GROWN_CLOSE.with(|g| g.get())
-            && super::engine::in_outermost_integrate()
+            && ctx.ibp_depth == 1
+            && !ctx.grown_close
+            && ctx.is_caller_like()
         {
-            let _g = GrownCloseGuard::enter();
-            close_integral(raw_w, var, pool)
+            ctx.scoped(
+                |c| c.grown_close = true,
+                |ctx| close_integral(ctx, raw_w, var, pool),
+            )
         } else {
-            close_integral(raw_w, var, pool)
+            close_integral(ctx, raw_w, var, pool)
         };
         if let Some(res) = closed {
             let tail = pool.mul(vec![mult.to_expr(pool), res]);
@@ -2087,16 +2075,37 @@ pub fn try_by_parts(
     pool: &ExprPool,
     log: &mut DerivationLog,
 ) -> Option<ExprId> {
+    try_by_parts_in(&mut IntegrateCtx::detached(), expr, var, pool, log)
+}
+
+/// [`try_by_parts`] on the integrator's context.
+pub(crate) fn try_by_parts_in(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+    log: &mut DerivationLog,
+) -> Option<ExprId> {
     // Re-entry guard.  The sub-integrals go through the full engine, which can
-    // route back here once the hook is in place.
-    let depth = IBP_DEPTH.with(|d| d.get());
-    let limit = MAX_REENTRY_DEPTH + u32::from(GROWN_CLOSE.with(|g| g.get()));
-    if depth >= limit {
+    // route back here.
+    let limit = MAX_REENTRY_DEPTH + u32::from(ctx.grown_close);
+    if ctx.ibp_depth >= limit {
         return None;
     }
-    IBP_DEPTH.with(|d| d.set(depth + 1));
-    let _guard = DepthGuard;
+    ctx.scoped(
+        |c| c.ibp_depth += 1,
+        |ctx| by_parts_search(ctx, expr, var, pool, log),
+    )
+}
 
+/// [`try_by_parts_in`] past its re-entry guard.
+fn by_parts_search(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+    log: &mut DerivationLog,
+) -> Option<ExprId> {
     // Nothing to do for a variable-free integrand, and the `dv = dx` split of a
     // bare symbol or of `x^n` is a strictly worse route than the power rule.
     if is_free_of(expr, var, pool) || expr == var {
@@ -2116,7 +2125,7 @@ pub fn try_by_parts(
 
     for split in candidate_splits(work, var, pool) {
         crate::budget::check().ok()?;
-        let Some(candidate) = run_chain(work, split, var, pool) else {
+        let Some(candidate) = run_chain(ctx, work, split, var, pool) else {
             continue;
         };
         // Soundness gate.  A candidate whose derivative is not confirmed equal
@@ -2136,6 +2145,7 @@ pub fn try_by_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::integrate::engine::integrate;
     use crate::kernel::{Domain, ExprPool};
 
     fn p() -> ExprPool {
@@ -3155,8 +3165,8 @@ mod tests {
                 // The engine currently certifies an elementary integrand.
                 // `close_integral` must swallow that, not relay it.
                 assert!(
-                    close_integral(sub, x, &pool).is_none()
-                        || close_integral(sub, x, &pool).is_some(),
+                    close_integral(&mut IntegrateCtx::detached(), sub, x, &pool).is_none()
+                        || close_integral(&mut IntegrateCtx::detached(), sub, x, &pool).is_some(),
                     "close_integral must return an Option, never an error"
                 );
             }

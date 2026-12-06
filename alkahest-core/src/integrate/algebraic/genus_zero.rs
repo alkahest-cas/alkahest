@@ -12,6 +12,7 @@ use super::poly_utils::{
     as_integer, as_linear, as_quadratic, is_free_of, poly_degree_in, poly_int_coeffs,
 };
 use crate::deriv::log::{DerivationLog, RewriteStep};
+use crate::integrate::ctx::IntegrateCtx;
 use crate::integrate::engine::IntegrationError;
 use crate::integrate::risch::alg_field::{AlgElem, RatFn};
 use crate::integrate::risch::number_field::KElem;
@@ -42,6 +43,7 @@ use super::trager_log::trager_log_criterion_alg;
 /// `sqrt_id` is the ExprId of the sqrt expression (used for building results).
 /// Returns `Err(NonElementary)` if P has degree ≥ 3 (elliptic/hyperelliptic).
 pub fn integrate_with_sqrt(
+    ctx: &mut IntegrateCtx,
     b: ExprId,
     p: ExprId,
     sqrt_id: ExprId,
@@ -53,7 +55,7 @@ pub fn integrate_with_sqrt(
     let p_deg = poly_degree_in(p, var, pool).unwrap_or(u32::MAX);
 
     match p_deg {
-        0 => integrate_b_sqrt_const(b, p, sqrt_id, var, pool, log),
+        0 => integrate_b_sqrt_const(ctx, b, p, sqrt_id, var, pool, log),
         1 => integrate_b_sqrt_linear(b, p, sqrt_id, var, pool, log),
         2 => integrate_b_sqrt_quadratic(b, p, sqrt_id, var, pool, log),
         _ => {
@@ -64,7 +66,7 @@ pub fn integrate_with_sqrt(
             if actual_deg <= 2 {
                 // Re-dispatch with corrected degree
                 match actual_deg {
-                    0 => integrate_b_sqrt_const(b, p, sqrt_id, var, pool, log),
+                    0 => integrate_b_sqrt_const(ctx, b, p, sqrt_id, var, pool, log),
                     1 => integrate_b_sqrt_linear(b, p, sqrt_id, var, pool, log),
                     2 => integrate_b_sqrt_quadratic(b, p, sqrt_id, var, pool, log),
                     _ => unreachable!(),
@@ -82,6 +84,7 @@ pub fn integrate_with_sqrt(
 // ---------------------------------------------------------------------------
 
 fn integrate_b_sqrt_const(
+    ctx: &mut IntegrateCtx,
     b: ExprId,
     _p: ExprId,
     sqrt_id: ExprId,
@@ -90,7 +93,7 @@ fn integrate_b_sqrt_const(
     log: &mut DerivationLog,
 ) -> Result<ExprId, IntegrationError> {
     // ∫ B(x)·sqrt(c) dx = sqrt(c) · ∫ B(x) dx
-    let int_b = crate::integrate::engine::integrate_raw(b, var, pool, log)?;
+    let int_b = crate::integrate::engine::integrate_raw(ctx, b, var, pool, log)?;
     let result = pool.mul(vec![sqrt_id, int_b]);
     log.push(RewriteStep::simple("alg_sqrt_const", b, result));
     Ok(result)
@@ -1491,7 +1494,12 @@ mod genus2_log_tests {
                     }
                 }
             };
-            let Err(e) = crate::integrate::engine::integrate(integrand, x, &pool) else {
+            let Err(e) = crate::integrate::engine::integrate_sub(
+                &mut IntegrateCtx::detached(),
+                integrand,
+                x,
+                &pool,
+            ) else {
                 solved += 1;
                 continue; // solved outright: nothing to say about a decline
             };
@@ -1631,7 +1639,12 @@ mod genus2_log_tests {
             sqrt_of(&a, x, &pool),
             pool.pow(x, pool.integer(-1_i32)),
         ]);
-        let res = crate::integrate::engine::integrate(integrand, x, &pool);
+        let res = crate::integrate::engine::integrate_sub(
+            &mut IntegrateCtx::detached(),
+            integrand,
+            x,
+            &pool,
+        );
         assert!(
             matches!(res, Err(IntegrationError::NonElementary(_))),
             "expected NonElementary, got {res:?}"
@@ -1646,7 +1659,12 @@ mod genus2_log_tests {
         let x = pool.symbol("x", Domain::Real);
         let a = qp(&[1, 0, 0, 0, 0, 1]); // x⁵ + 1
         let integrand = pool.pow(sqrt_of(&a, x, &pool), pool.integer(-1_i32));
-        let res = crate::integrate::engine::integrate(integrand, x, &pool);
+        let res = crate::integrate::engine::integrate_sub(
+            &mut IntegrateCtx::detached(),
+            integrand,
+            x,
+            &pool,
+        );
         assert!(
             matches!(res, Err(IntegrationError::NonElementary(_))),
             "expected NonElementary, got {res:?}"

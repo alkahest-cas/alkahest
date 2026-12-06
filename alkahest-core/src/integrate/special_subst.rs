@@ -42,7 +42,6 @@
 //! derivatives, else the in-domain numeric screen.  A failed candidate is a
 //! decline.  Nothing here produces or changes a non-elementarity verdict.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 
 use rug::Rational;
@@ -50,37 +49,10 @@ use rug::Rational;
 use crate::kernel::{Domain, ExprData, ExprId, ExprPool};
 use crate::simplify::engine::simplify;
 
-use super::engine::{integrate, is_free_of};
+use super::ctx::{IntegrateCtx, Pass};
+use super::engine::{integrate_sub, is_free_of};
 use super::risch::poly_rde::{degree, poly_deriv, poly_mul, trim, QPoly};
 use super::risch::rational_rde::{expr_to_qrational, poly_divrem, poly_gcd, poly_sub};
-
-thread_local! {
-    /// Set while a composite candidate is being built: the inner integrals it
-    /// starts may reach the special-function post-pass again, which must then
-    /// stick to the table.
-    static ACTIVE: Cell<bool> = const { Cell::new(false) };
-}
-
-struct ActiveGuard;
-
-impl ActiveGuard {
-    fn enter() -> Option<Self> {
-        ACTIVE.with(|a| {
-            if a.get() {
-                None
-            } else {
-                a.set(true);
-                Some(ActiveGuard)
-            }
-        })
-    }
-}
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        ACTIVE.with(|a| a.set(false));
-    }
-}
 
 /// Most inner functions tried per integrand; each success costs a full
 /// recursive `integrate`.
@@ -100,21 +72,29 @@ fn recip(e: ExprId, pool: &ExprPool) -> ExprId {
 
 /// Antiderivative candidates for `expr`, **unverified**.  The caller gates
 /// every one of them.
-pub(crate) fn composite_candidates(expr: ExprId, var: ExprId, pool: &ExprPool) -> Vec<ExprId> {
-    let Some(_guard) = ActiveGuard::enter() else {
-        return Vec::new();
-    };
+pub(crate) fn composite_candidates(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Vec<ExprId> {
+    ctx.enter_pass(Pass::SpecialSubst, |ctx| candidates(ctx, expr, var, pool))
+        .unwrap_or_default()
+}
+
+/// [`composite_candidates`] past its re-entry guard.
+fn candidates(ctx: &mut IntegrateCtx, expr: ExprId, var: ExprId, pool: &ExprPool) -> Vec<ExprId> {
     let mut out = Vec::new();
     if crate::budget::check().is_err() {
         return out;
     }
-    if let Some(f) = ei_part(expr, var, pool) {
+    if let Some(f) = ei_part(ctx, expr, var, pool) {
         out.push(f);
     }
-    if let Some(f) = li_part(expr, var, pool) {
+    if let Some(f) = li_part(ctx, expr, var, pool) {
         out.push(f);
     }
-    out.extend(substitution_candidates(expr, var, pool));
+    out.extend(substitution_candidates(ctx, expr, var, pool));
     out
 }
 
@@ -295,7 +275,12 @@ fn replace_radicals(expr: ExprId, roots: &[(ExprId, ExprId)], pool: &ExprPool) -
     }
 }
 
-fn substitution_candidates(expr: ExprId, var: ExprId, pool: &ExprPool) -> Vec<ExprId> {
+fn substitution_candidates(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+) -> Vec<ExprId> {
     let mut out = Vec::new();
     let u = pool.symbol("__special_subst_u", Domain::Real);
     let mut tried = 0usize;
@@ -340,9 +325,9 @@ fn substitution_candidates(expr: ExprId, var: ExprId, pool: &ExprPool) -> Vec<Ex
         // The pre-normalising tier (`eᵘ·sin³u` by product-to-sum) runs only
         // at the outermost `integrate`; this inner integral is a fresh
         // problem in `u`, so give it that tier explicitly.
-        let inner = match integrate(h, u, pool) {
+        let inner = match integrate_sub(ctx, h, u, pool) {
             Ok(v) => v.value,
-            Err(_) => match super::prenorm::try_prenormalised(h, u, pool) {
+            Err(_) => match super::prenorm::try_prenormalised(ctx, h, u, pool) {
                 Ok(Some(v)) => v.value,
                 _ => continue,
             },
@@ -430,7 +415,7 @@ fn constant_mod(num: &QPoly, den: &QPoly, p: &QPoly) -> Option<Rational> {
 /// which must then be elementary: Bronstein's
 /// `∫ (2 log²x − log x − x²)/(log³x − x² log x) dx
 ///   = li(x) + ½ log(x + log x) − ½ log(x − log x)`.
-fn li_part(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
+fn li_part(ctx: &mut IntegrateCtx, expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
     let work = simplify(expr, pool).value;
     let log_x = pool.func("log", vec![var]);
     let t = pool.symbol("__special_li_t", Domain::Real);
@@ -495,7 +480,7 @@ fn li_part(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
     .value;
     let mut parts = vec![pool.mul(vec![c_expr, special])];
     if !super::algebraic::poly_utils::is_zero_expr(rest, pool) {
-        let f = integrate(rest, var, pool).ok()?.value;
+        let f = integrate_sub(ctx, rest, var, pool).ok()?.value;
         if !super::special::basis_functions_used(f, pool).is_empty() {
             return None;
         }
@@ -504,7 +489,7 @@ fn li_part(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
     Some(simplify(pool.add(parts), pool).value)
 }
 
-fn ei_part(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
+fn ei_part(ctx: &mut IntegrateCtx, expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
     let work = simplify(expr, pool).value;
     // Group the exponential terms by argument.
     let mut groups: Vec<(ExprId, Vec<ExprId>)> = Vec::new();
@@ -583,7 +568,7 @@ fn ei_part(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
     let rest = simplify(pool.add(rest_terms), pool).value;
     let mut parts = ei_terms;
     if !super::algebraic::poly_utils::is_zero_expr(rest, pool) {
-        let f = integrate(rest, var, pool).ok()?.value;
+        let f = integrate_sub(ctx, rest, var, pool).ok()?.value;
         if !super::special::basis_functions_used(f, pool).is_empty() {
             return None; // the remainder is meant to be elementary
         }
@@ -595,6 +580,7 @@ fn ei_part(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::integrate::engine::integrate;
     use crate::integrate::engine::verify_antiderivative_status;
 
     fn solves_with(src: &str, name: &str) {

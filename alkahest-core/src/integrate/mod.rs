@@ -4,6 +4,7 @@ pub(crate) mod branch_check;
 pub mod by_parts;
 mod classics;
 mod continuity;
+pub(crate) mod ctx;
 mod derivative;
 mod elliptic_exact;
 mod elliptic_trig;

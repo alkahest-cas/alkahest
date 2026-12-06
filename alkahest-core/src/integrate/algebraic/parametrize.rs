@@ -29,6 +29,7 @@
 //! check.
 
 use crate::deriv::log::{DerivationLog, DerivedExpr, RewriteStep};
+use crate::integrate::ctx::IntegrateCtx;
 use crate::integrate::engine::IntegrationError;
 use crate::integrate::risch::poly_rde::{
     degree, is_free_of_var, poly_mul, qpoly_to_expr, rational_to_expr, trim,
@@ -45,6 +46,7 @@ type QPoly = Vec<rug::Rational>;
 /// radical.  Returns `None` when the integrand is not of this shape (caller falls
 /// through).
 pub(super) fn try_parametrize_genus0(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -89,13 +91,13 @@ pub(super) fn try_parametrize_genus0(
     let f_s = {
         // This frame consumes a `RootSum` rather than passing one up: see
         // `expand_rootsums` on the next line.  Say so, or an enclosing
-        // `RootSumSuppressed` (from `generator_subst`, `subst` or the engine's
+        // `RootSumUse::Discard` (from `generator_subst`, `subst` or the engine's
         // Weierstrass / u-substitution routes) reaches down through this
         // sub-integration and suppresses the very `RootSum` this route exists
         // to expand.
-        let _expanded =
-            crate::integrate::risch::rational_integrate::RootSumExpandedByCaller::enter();
-        match crate::integrate::engine::integrate(integrand_s, s, pool) {
+        match ctx.with_root_sum(crate::integrate::ctx::RootSumUse::Expandable, |ctx| {
+            crate::integrate::engine::integrate_sub(ctx, integrand_s, s, pool)
+        }) {
             Ok(d) => d.value,
             Err(_) => return None,
         }
@@ -138,6 +140,7 @@ pub(super) fn try_parametrize_genus0(
 /// when neither leading nor constant coefficient is a rational square (a rational
 /// point at infinity / at `x=0` is then unavailable in this bounded form).
 pub(super) fn try_euler_quadratic(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -216,9 +219,9 @@ pub(super) fn try_euler_quadratic(
         // As in `try_genus0_rational_radicand`: this frame expands `RootSum`s
         // instead of passing them up, so an enclosing suppression must not
         // reach into it.
-        let _expanded =
-            crate::integrate::risch::rational_integrate::RootSumExpandedByCaller::enter();
-        match crate::integrate::engine::integrate(integrand_t, t, pool) {
+        match ctx.with_root_sum(crate::integrate::ctx::RootSumUse::Expandable, |ctx| {
+            crate::integrate::engine::integrate_sub(ctx, integrand_t, t, pool)
+        }) {
             Ok(d) => d.value,
             Err(_) => return None,
         }
@@ -299,6 +302,7 @@ fn collapse_euler_shape(
 /// so an unsupported reduction (e.g. one needing an `arctan` the constant-coefficient
 /// rational engine cannot form) simply declines — never a wrong integral.
 pub(super) fn try_euler_quadratic_general(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -363,9 +367,9 @@ pub(super) fn try_euler_quadratic_general(
     // function `N(t)/D(t)`, integrate that pure ℚ(t) integrand with the engine,
     // and multiply the constant back (linearity).
     let f_t = {
-        let _expanded =
-            crate::integrate::risch::rational_integrate::RootSumExpandedByCaller::enter();
-        integrate_scaled_rational(integrand_t, t, pool)?
+        ctx.with_root_sum(crate::integrate::ctx::RootSumUse::Expandable, |ctx| {
+            integrate_scaled_rational(ctx, integrand_t, t, pool)
+        })?
     };
     // As in `try_euler_quadratic`: resolve an algebraic-residue `RootSum` into
     // real `log`/`atan` before back-substitution, or decline.
@@ -441,6 +445,7 @@ pub(super) fn try_euler_quadratic_general(
 /// `log((√(1−x²)−1)/x)`, singular at `0`).  The derivative, which is what the
 /// gate checks, is unaffected away from `x₀`.
 pub(super) fn try_euler_conic_point(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -510,9 +515,9 @@ pub(super) fn try_euler_conic_point(
     let dx_dm = simplify(crate::diff::diff(x_of_m, m, pool).ok()?.value, pool).value;
     let integrand_m = simplify(pool.mul(vec![core, dx_dm]), pool).value;
     let f_m = {
-        let _expanded =
-            crate::integrate::risch::rational_integrate::RootSumExpandedByCaller::enter();
-        match crate::integrate::engine::integrate(integrand_m, m, pool) {
+        match ctx.with_root_sum(crate::integrate::ctx::RootSumUse::Expandable, |ctx| {
+            crate::integrate::engine::integrate_sub(ctx, integrand_m, m, pool)
+        }) {
             Ok(d) => d.value,
             Err(_) => return None,
         }
@@ -695,6 +700,7 @@ pub(super) fn try_arcsin_quadratic(
 /// that differentiates or re-integrates it cannot see an `asin` any more
 /// (`∫asin(x)·√(1−x²)/x²` needs exactly that).  Gate-verified as a whole.
 pub(super) fn try_arcsin_rational_split(
+    ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
@@ -742,7 +748,7 @@ pub(super) fn try_arcsin_rational_split(
             inv_sqrt,
         ]);
         parts.push(
-            crate::integrate::engine::integrate(proper, var, pool)
+            crate::integrate::engine::integrate_sub(ctx, proper, var, pool)
                 .ok()?
                 .value,
         );
@@ -750,7 +756,7 @@ pub(super) fn try_arcsin_rational_split(
     let a_part = simplify(a_raw, pool).value;
     if !super::poly_utils::is_zero_expr(a_part, pool) {
         parts.push(
-            crate::integrate::engine::integrate(a_part, var, pool)
+            crate::integrate::engine::integrate_sub(ctx, a_part, var, pool)
                 .ok()?
                 .value,
         );
@@ -1077,7 +1083,12 @@ fn to_t_scaled(
 /// indeterminate — sees a pure rational function), integrated, and the constant
 /// multiplied back.  `None` if any term's `t`-part is not rational in `t` or the
 /// engine cannot integrate it.
-fn integrate_scaled_rational(expr: ExprId, t: ExprId, pool: &ExprPool) -> Option<ExprId> {
+fn integrate_scaled_rational(
+    ctx: &mut IntegrateCtx,
+    expr: ExprId,
+    t: ExprId,
+    pool: &ExprPool,
+) -> Option<ExprId> {
     let terms: Vec<ExprId> = match pool.get(expr) {
         ExprData::Add(args) => args.clone(),
         _ => vec![expr],
@@ -1105,7 +1116,7 @@ fn integrate_scaled_rational(expr: ExprId, t: ExprId, pool: &ExprPool) -> Option
                 qpoly_to_expr(&trim(num), t, pool),
                 pool.pow(qpoly_to_expr(&trim(den), t, pool), pool.integer(-1)),
             ]);
-            crate::integrate::engine::integrate(frac, t, pool)
+            crate::integrate::engine::integrate_sub(ctx, frac, t, pool)
                 .ok()?
                 .value
         };
