@@ -6662,12 +6662,37 @@ fn singular_part_limit(
         // `Ei`/`li` singular factor with a constant (`var`-free) coefficient.
         // The identity `Ei(w) = γ + log|w| + A(w)` holds for *real* `w` only
         // (`Ei(iy) − Ei(−iy) → iπ`, not `0`), so `w` — for `li(u)`, `u`, which
-        // is near `1 > 0` at the endpoint — and `c` must be provably real;
+        // is near `1 > 0` at the endpoint; for a `log u` factor of `w`, `u`
+        // real with a positive endpoint value — and `c` must be provably real;
         // otherwise the factor stays in the group and the route refuses.
         let real = |e: ExprId| crate::simplify::rules::is_provably_real(e, pool, 32);
+        // `log u` is real near the endpoint when `u` is provably real and its
+        // endpoint value is a positive number (`Ei(2·log x)` at `x = 1`).
+        let real_log = |u: ExprId| {
+            real(u)
+                && match pool.get(simplify(at(u), pool).value) {
+                    ExprData::Integer(n) => n.0 > 0,
+                    ExprData::Rational(r) => r.0 > 0,
+                    _ => false,
+                }
+        };
+        let real_near = |w: ExprId| {
+            real(w)
+                || match pool.get(w) {
+                    ExprData::Func { name, args } if name == "log" && args.len() == 1 => {
+                        real_log(args[0])
+                    }
+                    ExprData::Mul(fs) => fs.iter().all(|&g| {
+                        real(g)
+                            || matches!(pool.get(g), ExprData::Func { name, args }
+                                if name == "log" && args.len() == 1 && real_log(args[0]))
+                    }),
+                    _ => false,
+                }
+        };
         let log_arg = match pool.get(l) {
             ExprData::Func { name, args } if args.len() == 1 => match name.as_str() {
-                "Ei" if real(args[0]) => Some(args[0]),
+                "Ei" if real_near(args[0]) => Some(args[0]),
                 "li" if real(args[0]) => Some(pool.func("log", vec![args[0]])),
                 _ => None,
             },
@@ -7884,7 +7909,8 @@ mod tests {
             crate::jit::eval_interp(simplify(v, &pool).value, &HashMap::new(), &pool)
         };
         // (integrand, lower, upper, value at k = a = 3, must answer)
-        let cases: [(&str, ExprId, ExprId, f64, bool); 5] = [
+        let cases: [(&str, ExprId, ExprId, f64, bool); 6] = [
+            ("(x - 1)/log(x)", half, one, 0.433_138_193_946, true),
             ("log(x*(1-x))", zero, one, -2.0, true),
             ("(exp(x) - exp(-x))/x", zero, one, 2.114_501_750_751, true),
             (
