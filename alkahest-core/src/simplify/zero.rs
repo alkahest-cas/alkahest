@@ -50,6 +50,7 @@
 //! verdict is `None`, never `True`.
 
 use super::idmap::IdMap;
+use super::reality::{real_kind, Effort, RealKind, SignQuery, SignSet};
 use super::rules::{NodeKinds, RewriteRule};
 use crate::ball::{ArbBall, IntervalEval};
 use crate::deriv::log::{DerivationLog, RewriteStep, SideCondition};
@@ -300,15 +301,15 @@ impl<'p> Normalizer<'p> {
 
     /// May `exp(r·log b)` be read as `b^r` (and `b^y` as `exp(y·log b)`)?
     fn log_ok(&self, b: ExprId) -> bool {
-        !self.limits.strict_real || self.is_positive(b, 6)
+        !self.limits.strict_real || self.is_positive(b)
     }
 
     /// May the radical `b^(1/L)` be reduced by `t^L = b`?
     fn root_relation_ok(&self, b: ExprId) -> bool {
         !self.limits.strict_real
             || rational_literal(b, self.pool).is_some()
-            || super::special_values::is_nonneg(b, self.pool, 6)
-            || self.is_positive(b, 6)
+            || super::reality::is_nonneg(b, self.pool)
+            || self.is_positive(b)
     }
 
     /// The exponent of `exp(·)` that `b^y` (non-rational `y`) stands for.
@@ -993,7 +994,7 @@ impl<'p> Normalizer<'p> {
         }
         let data = pool.get(u);
         match data {
-            ExprData::Mul(fs) if fs.iter().all(|&f| self.is_positive(f, 6)) => {
+            ExprData::Mul(fs) if fs.iter().all(|&f| self.is_positive(f)) => {
                 let mut acc = Rf::constant(&Rational::from(0));
                 for f in fs {
                     let l = pool.func("log", vec![f]);
@@ -1003,7 +1004,7 @@ impl<'p> Normalizer<'p> {
                 Ok(acc)
             }
             ExprData::Pow { base, exp }
-                if rational_literal(exp, pool).is_some() && self.is_positive(base, 6) =>
+                if rational_literal(exp, pool).is_some() && self.is_positive(base) =>
             {
                 let r = rational_literal(exp, pool).unwrap();
                 let l = pool.func("log", vec![base]);
@@ -1011,14 +1012,16 @@ impl<'p> Normalizer<'p> {
                 self.mul(&Rf::constant(&r), &t)
             }
             ExprData::Func { name, args }
-                if name == "sqrt" && args.len() == 1 && self.is_positive(args[0], 6) =>
+                if name == "sqrt" && args.len() == 1 && self.is_positive(args[0]) =>
             {
                 let l = pool.func("log", vec![args[0]]);
                 let t = self.convert(l)?;
                 self.mul(&Rf::constant(&Rational::from((1, 2))), &t)
             }
             ExprData::Func { name, args }
-                if name == "exp" && args.len() == 1 && is_real(args[0], pool, 6) =>
+                if name == "exp"
+                    && args.len() == 1
+                    && real_kind(args[0], pool) == RealKind::Real =>
             {
                 self.convert(args[0])
             }
@@ -1027,61 +1030,11 @@ impl<'p> Normalizer<'p> {
     }
 
     /// Conservative positivity, including the caller's positive facts.
-    fn is_positive(&self, e: ExprId, depth: u32) -> bool {
-        if depth == 0 {
-            return false;
-        }
-        if self.positive.contains(&e) {
-            return true;
-        }
-        let pool = self.pool;
-        enum K {
-            Yes,
-            No,
-            All(Vec<ExprId>),
-            Pow(ExprId, ExprId),
-            Func(String, ExprId),
-        }
-        let k = pool.with(e, |d| match d {
-            ExprData::Integer(n) => {
-                if n.0 > 0 {
-                    K::Yes
-                } else {
-                    K::No
-                }
-            }
-            ExprData::Rational(r) => {
-                if r.0 > 0 {
-                    K::Yes
-                } else {
-                    K::No
-                }
-            }
-            ExprData::Symbol { name, domain, .. } => {
-                if *domain == Domain::Positive
-                    || crate::eval::symbols::constant_value_f64(name).is_some_and(|v| v > 0.0)
-                {
-                    K::Yes
-                } else {
-                    K::No
-                }
-            }
-            ExprData::Add(a) | ExprData::Mul(a) => K::All(a.clone()),
-            ExprData::Pow { base, exp } => K::Pow(*base, *exp),
-            ExprData::Func { name, args } if args.len() == 1 => K::Func(name.clone(), args[0]),
-            _ => K::No,
-        });
-        match k {
-            K::Yes => true,
-            K::No => false,
-            K::All(a) => a.iter().all(|&x| self.is_positive(x, depth - 1)),
-            K::Pow(b, x) => self.is_positive(b, depth - 1) && is_real(x, pool, depth - 1),
-            K::Func(name, a) => match name.as_str() {
-                "exp" | "cosh" => is_real(a, pool, depth - 1),
-                "sqrt" => self.is_positive(a, depth - 1),
-                _ => false,
-            },
-        }
+    fn is_positive(&self, e: ExprId) -> bool {
+        SignQuery::new(self.pool, Effort::Probe)
+            .with_positive(&self.positive)
+            .sign(e)
+            .is_some_and(SignSet::is_pos)
     }
 
     /// Convert `expr` and test the numerator.
@@ -1226,49 +1179,6 @@ fn free_symbols(e: ExprId, pool: &ExprPool) -> Vec<ExprId> {
         });
     }
     out
-}
-
-/// Structural reality (conservative).
-fn is_real(e: ExprId, pool: &ExprPool, depth: u32) -> bool {
-    if depth == 0 {
-        return false;
-    }
-    enum K {
-        Yes,
-        No,
-        All(Vec<ExprId>),
-        Pow(ExprId, ExprId),
-        Func(String, ExprId),
-    }
-    let k = pool.with(e, |d| match d {
-        ExprData::Integer(_) | ExprData::Rational(_) | ExprData::Float(_) => K::Yes,
-        ExprData::Symbol { domain, .. } => {
-            if matches!(
-                domain,
-                Domain::Real | Domain::Integer | Domain::Positive | Domain::NonNegative
-            ) {
-                K::Yes
-            } else {
-                K::No
-            }
-        }
-        ExprData::Add(a) | ExprData::Mul(a) => K::All(a.clone()),
-        ExprData::Pow { base, exp } => K::Pow(*base, *exp),
-        ExprData::Func { name, args } if args.len() == 1 => K::Func(name.clone(), args[0]),
-        _ => K::No,
-    });
-    match k {
-        K::Yes => true,
-        K::No => false,
-        K::All(a) => a.iter().all(|&x| is_real(x, pool, depth - 1)),
-        K::Pow(b, x) => integer_literal(x, pool).is_some() && is_real(b, pool, depth - 1),
-        K::Func(name, a) => {
-            matches!(
-                name.as_str(),
-                "sin" | "cos" | "exp" | "sinh" | "cosh" | "tanh" | "atan" | "erf" | "abs"
-            ) && is_real(a, pool, depth - 1)
-        }
-    }
 }
 
 /// `n = Π p^k` over primes below 10 000, or `None` if a larger prime divides.

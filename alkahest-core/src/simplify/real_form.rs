@@ -48,183 +48,23 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::assumptions::{assumed_sign, assumed_weak_sign, enter_assumptions, AssumptionContext};
+use super::assumptions::{assumed_sign, enter_assumptions, AssumptionContext};
+use super::reality::{self, Effort, SignQuery, SignSet};
 use super::Sign;
 use crate::kernel::{Domain, ExprData, ExprId, ExprPool};
-
-// ---------------------------------------------------------------------------
-// Sign sets
-// ---------------------------------------------------------------------------
-
-/// The set of signs a real quantity may take. Never empty in practice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SignSet {
-    neg: bool,
-    zero: bool,
-    pos: bool,
-}
-
-impl SignSet {
-    pub(crate) const POS: SignSet = SignSet {
-        neg: false,
-        zero: false,
-        pos: true,
-    };
-    pub(crate) const NEG: SignSet = SignSet {
-        neg: true,
-        zero: false,
-        pos: false,
-    };
-    pub(crate) const ZERO: SignSet = SignSet {
-        neg: false,
-        zero: true,
-        pos: false,
-    };
-    pub(crate) const NONNEG: SignSet = SignSet {
-        neg: false,
-        zero: true,
-        pos: true,
-    };
-    pub(crate) const NONPOS: SignSet = SignSet {
-        neg: true,
-        zero: true,
-        pos: false,
-    };
-    pub(crate) const NONZERO: SignSet = SignSet {
-        neg: true,
-        zero: false,
-        pos: true,
-    };
-    pub(crate) const ANY: SignSet = SignSet {
-        neg: true,
-        zero: true,
-        pos: true,
-    };
-
-    fn of_sign(s: Sign) -> SignSet {
-        match s {
-            Sign::Negative => SignSet::NEG,
-            Sign::Zero => SignSet::ZERO,
-            Sign::Positive => SignSet::POS,
-        }
-    }
-
-    fn of_ordering(o: std::cmp::Ordering) -> SignSet {
-        match o {
-            std::cmp::Ordering::Less => SignSet::NEG,
-            std::cmp::Ordering::Equal => SignSet::ZERO,
-            std::cmp::Ordering::Greater => SignSet::POS,
-        }
-    }
-
-    /// `true` when every value in the set is `≥ 0`.
-    pub(crate) fn is_nonneg(self) -> bool {
-        !self.neg
-    }
-
-    /// `true` when every value in the set is `≤ 0`.
-    pub(crate) fn is_nonpos(self) -> bool {
-        !self.pos
-    }
-
-    /// `true` when the quantity is strictly positive.
-    pub(crate) fn is_pos(self) -> bool {
-        self == SignSet::POS
-    }
-
-    /// `true` when the quantity is strictly negative.
-    pub(crate) fn is_neg(self) -> bool {
-        self == SignSet::NEG
-    }
-
-    /// `true` when zero is excluded.
-    pub(crate) fn is_nonzero(self) -> bool {
-        !self.zero
-    }
-
-    /// The exact sign when the set is a singleton.
-    pub(crate) fn to_sign(self) -> Option<Sign> {
-        match (self.neg, self.zero, self.pos) {
-            (true, false, false) => Some(Sign::Negative),
-            (false, true, false) => Some(Sign::Zero),
-            (false, false, true) => Some(Sign::Positive),
-            _ => None,
-        }
-    }
-
-    fn negate(self) -> SignSet {
-        SignSet {
-            neg: self.pos,
-            zero: self.zero,
-            pos: self.neg,
-        }
-    }
-
-    /// Intersection of two independent facts about the same quantity. An
-    /// empty intersection means the facts contradict each other; the first
-    /// is kept rather than inventing a sign.
-    fn meet(self, other: SignSet) -> SignSet {
-        let m = SignSet {
-            neg: self.neg && other.neg,
-            zero: self.zero && other.zero,
-            pos: self.pos && other.pos,
-        };
-        if m.neg || m.zero || m.pos {
-            m
-        } else {
-            self
-        }
-    }
-
-    fn mul(self, other: SignSet) -> SignSet {
-        SignSet {
-            neg: (self.neg && other.pos) || (self.pos && other.neg),
-            zero: self.zero || other.zero,
-            pos: (self.pos && other.pos) || (self.neg && other.neg),
-        }
-    }
-
-    fn add(self, other: SignSet) -> SignSet {
-        SignSet {
-            neg: self.neg || other.neg,
-            pos: self.pos || other.pos,
-            zero: (self.zero && other.zero) || (self.pos && other.neg) || (self.neg && other.pos),
-        }
-    }
-
-    /// Sign set of `x^n` for an integer `n` (`x ≠ 0` implied when `n < 0`).
-    fn pow_int(self, n: i64) -> SignSet {
-        if n == 0 {
-            return SignSet::POS;
-        }
-        let zero = self.zero && n > 0;
-        if n % 2 == 0 {
-            SignSet {
-                neg: false,
-                zero,
-                pos: self.pos || self.neg,
-            }
-        } else {
-            SignSet {
-                neg: self.neg,
-                zero,
-                pos: self.pos,
-            }
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Real sign prover
 // ---------------------------------------------------------------------------
 
-const MAX_SIGN_DEPTH: u32 = 32;
 /// Polynomials with more terms than this are not certified.
 const MAX_CERT_TERMS: usize = 64;
 /// Polynomial expansion cap (terms) for conversion.
 const MAX_POLY_TERMS: usize = 512;
 /// Largest exponent expanded when converting to a polynomial.
 const MAX_POLY_EXP: i64 = 16;
+/// Nesting bound of the polynomial conversion.
+const MAX_SIGN_DEPTH: u32 = 32;
 
 /// The sign of a **real** expression, as far as structure, symbol domains,
 /// the explicit `assumptions` and the ambient assumption scope establish it.
@@ -243,31 +83,10 @@ pub fn real_sign(
     sign_set(expr, pool).and_then(SignSet::to_sign)
 }
 
-/// Sign set of a real expression under the ambient scope; `None` when the
-/// expression is not known to be real.
+/// Sign set of a real expression under the ambient scope, with the polynomial
+/// certificate below; `None` when the expression is not known to be real.
 pub(crate) fn sign_set(expr: ExprId, pool: &ExprPool) -> Option<SignSet> {
-    let mut memo = HashMap::new();
-    sign_set_at(expr, pool, 0, &mut memo)
-}
-
-fn stated(expr: ExprId, pool: &ExprPool) -> SignSet {
-    let mut s = SignSet::ANY;
-    // Without an ambient frame `assumed_sign` only re-derives what the
-    // structural rules below already know; skip its (recursive) walk.
-    if !super::assumptions::ambient_assumptions_active(pool) {
-        return s;
-    }
-    if let Some(sign) = assumed_sign(expr, pool) {
-        s = s.meet(SignSet::of_sign(sign));
-    }
-    let (nonneg, nonpos) = assumed_weak_sign(expr, pool);
-    if nonneg {
-        s = s.meet(SignSet::NONNEG);
-    }
-    if nonpos {
-        s = s.meet(SignSet::NONPOS);
-    }
-    s
+    reality::sign_set(expr, pool, Effort::Certified)
 }
 
 fn literal_rational(e: ExprId, pool: &ExprPool) -> Option<rug::Rational> {
@@ -287,127 +106,6 @@ fn small_int(e: ExprId, pool: &ExprPool) -> Option<i64> {
 
 fn is_half(e: ExprId, pool: &ExprPool) -> bool {
     literal_rational(e, pool).is_some_and(|r| r == rug::Rational::from((1, 2)))
-}
-
-fn sign_set_at(
-    expr: ExprId,
-    pool: &ExprPool,
-    depth: u32,
-    memo: &mut HashMap<ExprId, Option<SignSet>>,
-) -> Option<SignSet> {
-    if depth > MAX_SIGN_DEPTH {
-        return None;
-    }
-    if let Some(v) = memo.get(&expr) {
-        return *v;
-    }
-    let v = sign_set_uncached(expr, pool, depth, memo);
-    memo.insert(expr, v);
-    v
-}
-
-fn sign_set_uncached(
-    expr: ExprId,
-    pool: &ExprPool,
-    depth: u32,
-    memo: &mut HashMap<ExprId, Option<SignSet>>,
-) -> Option<SignSet> {
-    let structural = match pool.get(expr) {
-        ExprData::Integer(n) => return Some(SignSet::of_ordering(n.0.cmp0())),
-        ExprData::Rational(r) => return Some(SignSet::of_ordering(r.0.cmp0())),
-        ExprData::Float(f) => {
-            if !f.inner.is_finite() {
-                return None;
-            }
-            return Some(SignSet::of_ordering(f.inner.cmp0()?));
-        }
-        ExprData::Symbol { domain, .. } => {
-            if pool.is_imaginary_unit(expr) || domain == Domain::Complex {
-                return None;
-            }
-            if crate::eval::symbols::is_real_constant(expr, pool) {
-                return Some(SignSet::POS);
-            }
-            match domain {
-                Domain::Positive => SignSet::POS,
-                Domain::NonNegative => SignSet::NONNEG,
-                Domain::NonZero => SignSet::NONZERO,
-                _ => SignSet::ANY,
-            }
-        }
-        ExprData::Mul(args) => {
-            let mut acc = SignSet::POS;
-            for a in args {
-                acc = acc.mul(sign_set_at(a, pool, depth + 1, memo)?);
-            }
-            acc
-        }
-        ExprData::Add(args) => {
-            let mut acc = SignSet::ZERO;
-            for &a in &args {
-                acc = acc.add(sign_set_at(a, pool, depth + 1, memo)?);
-            }
-            if acc.neg && acc.pos {
-                if let Some(c) = poly_certificate(expr, pool, depth, memo) {
-                    acc = acc.meet(c);
-                }
-            }
-            acc
-        }
-        ExprData::Pow { base, exp } => {
-            let b = sign_set_at(base, pool, depth + 1, memo)?;
-            if let Some(n) = small_int(exp, pool) {
-                b.pow_int(n)
-            } else if let Some(r) = literal_rational(exp, pool) {
-                // A fractional power is real only on a non-negative base.
-                if !b.is_nonneg() {
-                    return None;
-                }
-                SignSet {
-                    neg: false,
-                    zero: b.zero && r > 0,
-                    pos: true,
-                }
-            } else {
-                // `b^e` with a positive base and a real exponent is positive.
-                sign_set_at(exp, pool, depth + 1, memo)?;
-                if !b.is_pos() {
-                    return None;
-                }
-                SignSet::POS
-            }
-        }
-        ExprData::Func { name, args } if args.len() == 1 => {
-            let a = sign_set_at(args[0], pool, depth + 1, memo)?;
-            match name.as_str() {
-                "exp" | "cosh" => SignSet::POS,
-                "sinh" | "tanh" | "atan" | "asinh" | "erf" => a,
-                "abs" => SignSet {
-                    neg: false,
-                    zero: a.zero,
-                    pos: a.pos || a.neg,
-                },
-                "sqrt" => {
-                    if !a.is_nonneg() {
-                        return None;
-                    }
-                    a
-                }
-                "sign" => a,
-                "heaviside" => SignSet::NONNEG,
-                "sin" | "cos" | "tan" | "floor" | "ceil" => SignSet::ANY,
-                "log" | "ln" => {
-                    if !a.is_pos() {
-                        return None;
-                    }
-                    SignSet::ANY
-                }
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    Some(structural.meet(stated(expr, pool)))
 }
 
 // ---------------------------------------------------------------------------
@@ -702,12 +400,10 @@ fn nonneg_certificate(p: &QPoly, signs: &[SignSet]) -> Option<SignSet> {
 
 /// Sign of a polynomial-shaped `expr` from the AM–GM certificate or, failing
 /// that, from its factorisation over ℤ.
-fn poly_certificate(
-    expr: ExprId,
-    pool: &ExprPool,
-    depth: u32,
-    memo: &mut HashMap<ExprId, Option<SignSet>>,
-) -> Option<SignSet> {
+/// The sign of the mixed-sign sum `expr`, from a certificate on it as a
+/// polynomial in its real atoms; the atoms' signs come from `q`.
+pub(super) fn poly_certificate(expr: ExprId, q: &mut SignQuery<'_>, depth: u32) -> Option<SignSet> {
+    let pool = q.pool;
     if crate::budget::check().is_err() {
         return None;
     }
@@ -720,7 +416,7 @@ fn poly_certificate(
     for &a in &atoms.list {
         // An atom that is itself a sum would recurse back here; a sum inside
         // an atom (`exp(a+b)`) is fine.
-        signs.push(sign_set_at(a, pool, depth + 1, memo)?);
+        signs.push(q.sign_at(a, depth + 1)?);
     }
     if let Some(c) = p.is_constant() {
         return Some(SignSet::of_ordering(c.cmp0()));
