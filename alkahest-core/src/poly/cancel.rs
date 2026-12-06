@@ -185,6 +185,15 @@ impl Drop for CancelMemoScope {
 /// too, or a later, unrelated call that consults [`crate::budget::take_trip`]
 /// reports this stop as its own cause. A trip that was already pending when
 /// this was called is left as it was.
+///
+/// Only a trip `cancel` itself recorded is cleared, and clearing it loses no
+/// stop. `cancel` records one only through [`poll_budget`], i.e. only when the
+/// active budget is already exhausted (wall clock, step count or
+/// cancellation). That condition does not go away: the caller's next
+/// [`crate::budget::check`] reports it again, and an armed caller's next
+/// [`crate::budget::interrupted`] poll re-detects it through
+/// [`crate::budget::check_all`] and records it afresh — attributed to the
+/// computation that actually stops.
 pub(crate) fn cancel_or_none(expr: ExprId, vars: Vec<ExprId>, pool: &ExprPool) -> Option<ExprId> {
     let prior = crate::budget::take_trip();
     let out = cancel(expr, vars, pool).ok();
