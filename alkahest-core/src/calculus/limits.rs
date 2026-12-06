@@ -5,7 +5,8 @@
 use crate::budget::BudgetError;
 use crate::calculus::asymptotic::regularize_at_zero;
 use crate::calculus::gruntz::try_gruntz;
-use crate::calculus::series::{enter_coeff_ceiling, local_expansion, LocalExpansion};
+use crate::calculus::limit_ctx::LimitCtx;
+use crate::calculus::series::{local_expansion_with, LocalExpansion};
 use crate::diff::{diff, DiffError};
 use crate::kernel::pool::POS_INFINITY_SYMBOL;
 use crate::kernel::{subs, ExprData, ExprId, ExprPool};
@@ -14,7 +15,7 @@ use crate::simplify::{
     ambient_assumptions_active, ambient_equalities, assumed_sign, simplify, simplify_expanded, Sign,
 };
 use crate::SeriesError;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -139,85 +140,21 @@ impl From<DiffError> for LimitError {
 /// hundred milliseconds.
 const MAX_LIMIT_POOL_GROWTH: usize = 100_000;
 
+/// What the most recent public [`limit`] call on this thread reported out of
+/// band: the budget behind a [`LimitError::DepthExceeded`], and the sign it
+/// needed and did not have. Written once, as `limit` returns — every rule in
+/// between works on the call's own [`LimitCtx`].
+#[derive(Default)]
+struct Published {
+    budget_trip: Option<BudgetError>,
+    missing: Option<MissingAssumption>,
+}
+
 thread_local! {
-    /// `pool.len()` when the outermost [`limit`] call on this thread started.
-    /// `None` outside any `limit` call.
-    static WORK_BASELINE: Cell<Option<usize>> = const { Cell::new(None) };
-    /// The [`BudgetError`] that tripped the most recent outermost [`limit`]
-    /// call, if any — see [`last_budget_trip`].
-    static BUDGET_TRIP: Cell<Option<BudgetError>> = const { Cell::new(None) };
+    static PUBLISHED: RefCell<Published> = RefCell::new(Published::default());
 }
 
-/// RAII marker for the outermost [`limit`] frame on this thread.
-///
-/// [`limit`] re-enters itself (Gruntz sub-limits, growth comparisons), and the
-/// work ceiling must bound the *whole* call rather than restart at every
-/// re-entry, so only the outermost frame installs and clears the baseline.
-struct WorkFrame {
-    outermost: bool,
-}
-
-impl Drop for WorkFrame {
-    fn drop(&mut self) {
-        if self.outermost {
-            WORK_BASELINE.with(|c| c.set(None));
-        }
-    }
-}
-
-fn enter_work_frame(pool: &ExprPool) -> WorkFrame {
-    WORK_BASELINE.with(|c| {
-        if c.get().is_some() {
-            return WorkFrame { outermost: false };
-        }
-        c.set(Some(pool.len()));
-        WorkFrame { outermost: true }
-    })
-}
-
-/// `true` while a [`limit`] call is running on this thread (at any depth).
-pub(crate) fn limit_in_progress() -> bool {
-    WORK_BASELINE.with(|c| c.get().is_some())
-}
-
-/// `true` once this `limit` call has interned more than
-/// [`MAX_LIMIT_POOL_GROWTH`] nodes.
-fn work_exhausted(pool: &ExprPool) -> bool {
-    WORK_BASELINE.with(|c| match c.get() {
-        Some(base) => pool.len().saturating_sub(base) > MAX_LIMIT_POOL_GROWTH,
-        None => false,
-    })
-}
-
-/// The absolute `pool.len()` ceiling for the current `limit` call, for handing
-/// to [`enter_coeff_ceiling`] so the Taylor-coefficient loop stops at the same
-/// place this engine's own checkpoints do.
-fn coeff_ceiling(pool: &ExprPool) -> usize {
-    WORK_BASELINE.with(|c| {
-        c.get()
-            .unwrap_or_else(|| pool.len())
-            .saturating_add(MAX_LIMIT_POOL_GROWTH)
-    })
-}
-
-/// Cooperative checkpoint for the limit engine: honours [`crate::budget`] and
-/// the internal work ceiling.
-///
-/// Placed on every path that can iterate or recurse — see [`limit_inner`],
-/// [`canonical_polynomial_quotient_in_var`], [`try_expansion_limit`],
-/// [`try_regularized_infinity_limit`] and [`crate::calculus::gruntz`].
-pub(crate) fn checkpoint(pool: &ExprPool) -> Result<(), LimitError> {
-    if let Err(e) = crate::budget::check() {
-        BUDGET_TRIP.with(|c| c.set(Some(e)));
-        return Err(LimitError::DepthExceeded);
-    }
-    if work_exhausted(pool) {
-        return Err(LimitError::DepthExceeded);
-    }
-    Ok(())
-}
-
-/// The [`BudgetError`] that stopped the most recent outermost [`limit`] call on
+/// The [`BudgetError`] that stopped the most recent [`limit`] call on
 /// this thread, or `None` if that call was not stopped by a budget.
 ///
 /// [`LimitError`] is an exhaustive public enum, so it cannot grow a `Budget`
@@ -228,10 +165,10 @@ pub(crate) fn checkpoint(pool: &ExprPool) -> Result<(), LimitError> {
 /// tells a caller *why* it gave up, so bindings can raise a dedicated
 /// budget-exceeded error carrying the `E-BUDGET-*` code.
 ///
-/// Cleared at the start of every outermost `limit` call, so it only ever
-/// describes the call that just returned.
+/// Written by every `limit` call as it returns, so it only ever describes
+/// the call that just returned.
 pub fn last_budget_trip() -> Option<BudgetError> {
-    BUDGET_TRIP.with(|c| c.get())
+    PUBLISHED.with(|c| c.borrow().budget_trip)
 }
 
 // ---------------------------------------------------------------------------
@@ -280,14 +217,7 @@ impl crate::errors::AlkahestError for MissingAssumption {
     }
 }
 
-thread_local! {
-    /// The first fact the current outermost [`limit`] call went looking for and
-    /// did not find. See [`last_missing_assumption`].
-    static MISSING_ASSUMPTION: RefCell<Option<MissingAssumption>> =
-        const { RefCell::new(None) };
-}
-
-/// The assumption the most recent outermost [`limit`] call on this thread
+/// The assumption the most recent [`limit`] call on this thread
 /// needed and did not have, if that is why it failed.
 ///
 /// Reported out of band for the same reason [`last_budget_trip`] is:
@@ -298,10 +228,10 @@ thread_local! {
 /// as "this candidate does not diverge" and carries on — so even a richer
 /// error type would not reach the caller. A thread-local does.
 ///
-/// Cleared at the start of every outermost `limit` call, so it only ever
-/// describes the call that just returned.
+/// Written by every `limit` call as it returns, so it only ever describes
+/// the call that just returned.
 pub fn last_missing_assumption() -> Option<MissingAssumption> {
-    MISSING_ASSUMPTION.with(|c| c.borrow().clone())
+    PUBLISHED.with(|c| c.borrow().missing.clone())
 }
 
 /// Record that the sign of `quantity` decided a limit and was not established.
@@ -312,18 +242,21 @@ pub fn last_missing_assumption() -> Option<MissingAssumption> {
 /// genuinely unknown sign with nothing for the user to assume is an ordinary
 /// `Unsupported`, and telling them to "assume the sign of `sin(x)`" would be
 /// worse than saying nothing.
-pub(crate) fn note_missing_assumption(quantity: ExprId, var: ExprId, pool: &ExprPool) {
-    MISSING_ASSUMPTION.with(|c| {
-        if c.borrow().is_some() {
-            return;
-        }
-        let Some(parameter) = first_free_parameter(quantity, var, pool) else {
-            return;
-        };
-        *c.borrow_mut() = Some(MissingAssumption {
-            parameter,
-            quantity: format!("{}", pool.display(quantity)),
-        });
+pub(crate) fn note_missing_assumption(
+    quantity: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+    ctx: &mut LimitCtx,
+) {
+    if ctx.missing.is_some() {
+        return;
+    }
+    let Some(parameter) = first_free_parameter(quantity, var, pool) else {
+        return;
+    };
+    ctx.missing = Some(MissingAssumption {
+        parameter,
+        quantity: format!("{}", pool.display(quantity)),
     });
 }
 
@@ -420,22 +353,31 @@ pub fn limit(
     direction: LimitDirection,
     pool: &ExprPool,
 ) -> Result<ExprId, LimitError> {
-    let frame = enter_work_frame(pool);
-    if frame.outermost {
-        BUDGET_TRIP.with(|c| c.set(None));
-        crate::calculus::series::clear_coeff_overrun();
-        MISSING_ASSUMPTION.with(|c| *c.borrow_mut() = None);
-    }
-    // Bound the Taylor-coefficient loop in `series` for the whole call, not
-    // just at the boundaries this module can see: a single `local_expansion`
-    // at order 32 is one uninterruptible call from here.
-    let _ceiling = enter_coeff_ceiling(coeff_ceiling(pool));
+    let mut ctx = LimitCtx::for_limit(pool, MAX_LIMIT_POOL_GROWTH);
+    let out = limit_entry(expr, var, point, direction, pool, &mut ctx);
+    PUBLISHED.with(|c| {
+        *c.borrow_mut() = Published {
+            budget_trip: ctx.stop().and_then(|s| s.budget()),
+            missing: ctx.missing.take(),
+        }
+    });
+    out
+}
 
+/// The body of [`limit`], on its context.
+fn limit_entry(
+    expr: ExprId,
+    var: ExprId,
+    point: ExprId,
+    direction: LimitDirection,
+    pool: &ExprPool,
+    ctx: &mut LimitCtx,
+) -> Result<ExprId, LimitError> {
     // An undefined function of `var` (`f(t)`, `Derivative(f(t), t)`) is opaque:
     // no rule here may treat it as continuous or differentiable. Use
     // `calculus::limit_with_continuous` to state the one fact that makes it
     // meaningful.
-    if frame.outermost && !crate::diff::undefined::var_dependent_nodes(expr, var, pool).is_empty() {
+    if !crate::diff::undefined::var_dependent_nodes(expr, var, pool).is_empty() {
         return Err(LimitError::Unsupported);
     }
     let expr = substitute_assumed_equalities(expr, var, pool);
@@ -447,10 +389,43 @@ pub fn limit(
     // in size each order without ever simplifying. `lim_{x→1} (0⁻¹ + x)` ran
     // for hours and `lim_{x→1} x·0⁻¹` exhausted memory (audit C4). Refuse up
     // front, before any rule runs.
-    if frame.outermost && has_undefined_constant(expr, var, pool) {
+    if has_undefined_constant(expr, var, pool) {
         return Err(LimitError::Unsupported);
     }
-    limit_body(expr, var, point, direction, pool).map_err(|e| attribute_failure(e, pool))
+    limit_body(expr, var, point, direction, pool, ctx, 0).map_err(|e| ctx.conclude(e, pool))
+}
+
+/// A limit taken *inside* another limit call (Gruntz's growth comparisons and
+/// sub-limits), on the caller's context: the same work allowance, the same
+/// stop and missing-sign record, and nothing published.
+pub(crate) fn limit_nested(
+    expr: ExprId,
+    var: ExprId,
+    point: ExprId,
+    direction: LimitDirection,
+    pool: &ExprPool,
+    ctx: &mut LimitCtx,
+) -> Result<ExprId, LimitError> {
+    let expr = substitute_assumed_equalities(expr, var, pool);
+    let depth = ctx.depth + 1;
+    limit_body(expr, var, point, direction, pool, ctx, depth).map_err(|e| ctx.conclude(e, pool))
+}
+
+/// [`try_gruntz`] from a `limit_inner` frame at `depth`: the Gruntz sub-limits
+/// continue the recursion count from this frame (through
+/// [`LimitCtx::depth`]) rather than restarting it, so the depth cap bounds the
+/// whole call as it does every other rewrite.
+fn try_gruntz_at(
+    expr: ExprId,
+    var: ExprId,
+    pool: &ExprPool,
+    ctx: &mut LimitCtx,
+    depth: u32,
+) -> Result<Option<ExprId>, LimitError> {
+    let outer = std::mem::replace(&mut ctx.depth, depth);
+    let r = try_gruntz(expr, var, pool, ctx);
+    ctx.depth = outer;
+    r
 }
 
 /// True when `expr` contains a subterm free of `var` that denotes no number:
@@ -545,43 +520,16 @@ fn substitute_assumed_equalities(expr: ExprId, var: ExprId, pool: &ExprPool) -> 
     simplify(subs(expr, &map, pool), pool).value
 }
 
-/// Re-attribute a failed [`limit`] to the resource that actually stopped it.
-///
-/// Every rule in this engine turns a failed sub-problem into "this rule does
-/// not apply" (`Err(_) => Ok(None)`), and the coefficient loop in
-/// [`crate::calculus::series`] simply stops producing terms. So a call that ran
-/// out of budget usually surfaces as `Unsupported` — "no rule worked" — which
-/// is true but useless: it tells the caller to rewrite the problem when what
-/// they need to do is raise the budget. Any failure that coincides with an
-/// exhausted budget, a cancellation, or a blown work ceiling is reported as
-/// [`LimitError::DepthExceeded`], with [`last_budget_trip`] carrying the
-/// `E-BUDGET-*` cause when there was one.
-fn attribute_failure(e: LimitError, pool: &ExprPool) -> LimitError {
-    if let Some(b) = crate::calculus::series::take_predicted_wall_trip() {
-        BUDGET_TRIP.with(|c| c.set(Some(b)));
-        return LimitError::DepthExceeded;
-    }
-    if BUDGET_TRIP.with(|c| c.get()).is_some()
-        || work_exhausted(pool)
-        || crate::calculus::series::coeff_overrun_predicted()
-    {
-        return LimitError::DepthExceeded;
-    }
-    if let Err(b) = crate::budget::check() {
-        BUDGET_TRIP.with(|c| c.set(Some(b)));
-        return LimitError::DepthExceeded;
-    }
-    e
-}
-
 fn limit_body(
     expr: ExprId,
     var: ExprId,
     point: ExprId,
     direction: LimitDirection,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
+    depth: u32,
 ) -> Result<ExprId, LimitError> {
-    let r = limit_inner(expr, var, point, direction, pool, 0)?;
+    let r = limit_inner(expr, var, point, direction, pool, ctx, depth)?;
     let r_simp = simplify(r, pool).value;
     let r_fold = fold_known_reals(r_simp, pool);
     let result = simplify(r_fold, pool).value;
@@ -1094,10 +1042,11 @@ fn try_log_scale_up(
     expr: ExprId,
     var: ExprId,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<Option<ExprId>, LimitError> {
     const MAX_SCALE_UPS: usize = 2;
-    let level = SCALE_UPS.with(|c| c.get());
+    let level = ctx.scale_ups;
     if level >= MAX_SCALE_UPS || depth > 24 {
         return Ok(None);
     }
@@ -1105,27 +1054,23 @@ fn try_log_scale_up(
     let mut m = HashMap::new();
     m.insert(var, pool.func("exp".to_string(), vec![s]));
     let lifted = simplify(subs(expr, &m, pool), pool).value;
-    SCALE_UPS.with(|c| c.set(level + 1));
+    ctx.scale_ups = level + 1;
     let r = limit_inner(
         lifted,
         s,
         pool.pos_infinity(),
         LimitDirection::Bidirectional,
         pool,
+        ctx,
         depth + 1,
     );
-    SCALE_UPS.with(|c| c.set(level));
+    ctx.scale_ups = level;
     match r {
         Ok(v) if !depends_on(v, s, pool) => Ok(Some(v)),
         Ok(_) => Ok(None),
         Err(LimitError::DepthExceeded) => Err(LimitError::DepthExceeded),
         Err(_) => Ok(None),
     }
-}
-
-thread_local! {
-    /// Nesting of [`try_log_scale_up`] on this thread.
-    static SCALE_UPS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// True when `expr` holds a negative power of a literal `0` (a pole left by
@@ -1244,6 +1189,7 @@ fn canonical_polynomial_quotient_in_var(
     expr: ExprId,
     t: ExprId,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
 ) -> Result<ExprId, LimitError> {
     let (n_raw, d_raw) = numerator_denominator(expr, pool);
     let has_trivial_denom = d_raw == pool.integer(1_i32);
@@ -1256,7 +1202,7 @@ fn canonical_polynomial_quotient_in_var(
         // Each pass runs `simplify_expanded` twice on the whole expression, so
         // a 41-iteration sweep over a large input is long enough to need to be
         // interruptible even though the loop count itself is bounded.
-        checkpoint(pool)?;
+        ctx.checkpoint(pool)?;
         let tk = pool.pow(t, pool.integer(k));
         let n = simplify_expanded(pool.mul(vec![tk, n_raw]), pool).value;
         let d = simplify_expanded(pool.mul(vec![tk, d_raw]), pool).value;
@@ -1281,6 +1227,7 @@ fn limit_inner(
     point: ExprId,
     direction: LimitDirection,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<ExprId, LimitError> {
     const MAX_DEPTH: u32 = 48;
@@ -1288,7 +1235,7 @@ fn limit_inner(
     if depth > MAX_DEPTH {
         return Err(LimitError::DepthExceeded);
     }
-    checkpoint(pool)?;
+    ctx.checkpoint(pool)?;
 
     if !depends_on(expr, var, pool) {
         if substitution_is_singular(expr, pool) {
@@ -1301,30 +1248,30 @@ fn limit_inner(
         return Ok(r);
     }
 
-    if let Some(r) = try_stirling_limit(expr, var, point, pool, depth)? {
+    if let Some(r) = try_stirling_limit(expr, var, point, pool, ctx, depth)? {
         return Ok(r);
     }
 
     // The special-function basis the integrator emits over. Placed with the
     // other table lookups and ahead of the `x ↦ 1/t` substitution, which would
     // hand `erf(1/t)` to a Taylor expansion that cannot see through it.
-    if let Some(r) = try_special_basis_limit(expr, var, point, direction, pool, depth)? {
+    if let Some(r) = try_special_basis_limit(expr, var, point, direction, pool, ctx, depth)? {
         return Ok(r);
     }
-    if let Some(r) = try_special_basis_algebra(expr, var, point, direction, pool, depth)? {
+    if let Some(r) = try_special_basis_algebra(expr, var, point, direction, pool, ctx, depth)? {
         return Ok(r);
     }
-    if let Some(r) = try_continuous_composition(expr, var, point, direction, pool, depth)? {
+    if let Some(r) = try_continuous_composition(expr, var, point, direction, pool, ctx, depth)? {
         return Ok(r);
     }
 
     // Indeterminate power f^g (1^∞, 0^0, ∞^0): rewrite to exp(g·log f).
     // Runs for finite points as well as ±∞ so textbook forms like
     // `(1+x)^(1/x) → e` as `x → 0` are not lost to the `1^anything → 1` fold.
-    if let Some(r) = try_indeterminate_power(expr, var, point, direction, pool, depth)? {
+    if let Some(r) = try_indeterminate_power(expr, var, point, direction, pool, ctx, depth)? {
         return Ok(r);
     }
-    if let Some(r) = try_parameter_base_power(expr, var, point, direction, pool, depth)? {
+    if let Some(r) = try_parameter_base_power(expr, var, point, direction, pool, ctx, depth)? {
         return Ok(r);
     }
 
@@ -1338,7 +1285,7 @@ fn limit_inner(
     // Gruntz algorithm — best for exp/log expressions at +∞ (runs before the 1/t substitution
     // so the exp structure is still visible in the original variable).
     if is_pos_infinity(point, pool) {
-        if let Some(r) = try_gruntz(expr, var, pool)? {
+        if let Some(r) = try_gruntz_at(expr, var, pool, ctx, depth)? {
             return Ok(r);
         }
     }
@@ -1349,7 +1296,7 @@ fn limit_inner(
     // differentiates it thirty-two times.
     if is_pos_infinity(point, pool) || is_neg_infinity(point, pool) {
         let toward_pos = is_pos_infinity(point, pool);
-        if let Some(r) = try_regularized_infinity_limit(expr, var, toward_pos, pool)? {
+        if let Some(r) = try_regularized_infinity_limit(expr, var, toward_pos, pool, ctx)? {
             return Ok(r);
         }
     }
@@ -1361,7 +1308,7 @@ fn limit_inner(
         m.insert(var, inv_t);
         let after_subs = subs(expr, &m, pool);
         let after_flatten = flatten_nested_integer_pow(after_subs, pool);
-        let after_canon = canonical_polynomial_quotient_in_var(after_flatten, t, pool)?;
+        let after_canon = canonical_polynomial_quotient_in_var(after_flatten, t, pool, ctx)?;
         let e2 = simplify(after_canon, pool).value;
         let substituted = limit_inner(
             e2,
@@ -1369,11 +1316,12 @@ fn limit_inner(
             pool.integer(0_i32),
             LimitDirection::Plus,
             pool,
+            ctx,
             depth + 1,
         );
         if let Err(e) = &substituted {
             if !matches!(e, LimitError::DepthExceeded) && mentions_log_of(expr, var, pool) {
-                if let Some(v) = try_log_scale_up(expr, var, pool, depth)? {
+                if let Some(v) = try_log_scale_up(expr, var, pool, ctx, depth)? {
                     return Ok(v);
                 }
             }
@@ -1393,6 +1341,7 @@ fn limit_inner(
             flatten_nested_integer_pow(subs(expr, &m, pool), pool),
             t,
             pool,
+            ctx,
         )?;
         let e2 = simplify(canon, pool).value;
         let substituted = limit_inner(
@@ -1401,6 +1350,7 @@ fn limit_inner(
             pool.integer(0_i32),
             LimitDirection::Plus,
             pool,
+            ctx,
             depth + 1,
         );
         // **Reflection fallback**, on the unresolved path only.
@@ -1425,7 +1375,7 @@ fn limit_inner(
             Ok(v) => contains_zero_to_negative_power(*v, pool) || depends_on(*v, t, pool),
         };
         if unresolved {
-            if let Ok(v) = reflected_limit(expr, var, direction, pool, depth) {
+            if let Ok(v) = reflected_limit(expr, var, direction, pool, ctx, depth) {
                 return Ok(v);
             }
         }
@@ -1440,23 +1390,34 @@ fn limit_inner(
         return Ok(r);
     }
 
-    if let Some(r) = try_x_log_x_at_zero(expr, var, point, direction, pool, depth)? {
+    if let Some(r) = try_x_log_x_at_zero(expr, var, point, direction, pool, ctx, depth)? {
         return Ok(r);
     }
 
-    if let Some(r) = try_lhopital(expr, var, point, direction, pool, depth)? {
+    if let Some(r) = try_log_factor_split(expr, var, point, direction, pool, ctx, depth)? {
+        return Ok(r);
+    }
+    if let Some(r) = try_log_term_sum(expr, var, point, direction, pool, ctx, depth)? {
         return Ok(r);
     }
 
-    if let Some(r) = try_expansion_limit(expr, var, point, direction, pool, SERIES_ORDER)? {
+    // Ahead of L'Hôpital and the integer-power expansion: both work in integer
+    // powers, and on a fractional power (`(√x + x)/x^{1/3}`) they spend the
+    // whole work allowance differentiating radicals before this exact
+    // substitution gets its turn.
+    if let Some(r) = try_puiseux_substitution(expr, var, point, direction, pool, ctx, depth)? {
         return Ok(r);
     }
 
-    if let Some(r) = try_puiseux_substitution(expr, var, point, direction, pool, depth)? {
+    if let Some(r) = try_lhopital(expr, var, point, direction, pool, ctx, depth)? {
         return Ok(r);
     }
 
-    if let Some(r) = try_constant_factor(expr, var, point, direction, pool, depth)? {
+    if let Some(r) = try_expansion_limit(expr, var, point, direction, pool, ctx, SERIES_ORDER)? {
+        return Ok(r);
+    }
+
+    if let Some(r) = try_constant_factor(expr, var, point, direction, pool, ctx, depth)? {
         return Ok(r);
     }
 
@@ -1473,6 +1434,7 @@ fn try_stirling_limit(
     var: ExprId,
     point: ExprId,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<Option<ExprId>, LimitError> {
     use crate::calculus::limit_stirling::{mentions_gamma_family, Rewriter};
@@ -1485,7 +1447,7 @@ fn try_stirling_limit(
         goes_to_infinity: |u: ExprId| {
             !mentions_gamma_family(u, var, pool)
                 && matches!(
-                    limit_inner(u, var, point, LimitDirection::Bidirectional, pool, depth + 1),
+                    limit_inner(u, var, point, LimitDirection::Bidirectional, pool, ctx, depth + 1),
                     Ok(v) if is_pos_infinity(v, pool)
                 )
         },
@@ -1499,7 +1461,7 @@ fn try_stirling_limit(
     // that cancellation (and run out of depth). Take the limit of the
     // collected exponent instead when every other factor is a positive
     // constant or a constant power of something tending to `+∞`.
-    if let Some((exponent, constant)) = exp_log_form(rewritten, var, point, pool, depth) {
+    if let Some((exponent, constant)) = exp_log_form(rewritten, var, point, pool, ctx, depth) {
         let exponent = simplify_expanded(
             crate::calculus::limit_stirling::split_polynomial_logs(exponent, var, pool),
             pool,
@@ -1511,6 +1473,7 @@ fn try_stirling_limit(
             point,
             LimitDirection::Bidirectional,
             pool,
+            ctx,
             depth + 1,
         ) {
             Ok(l) if is_pos_infinity(l, pool) => return Ok(Some(pool.pos_infinity())),
@@ -1529,6 +1492,7 @@ fn try_stirling_limit(
         point,
         LimitDirection::Bidirectional,
         pool,
+        ctx,
         depth + 1,
     ) {
         Ok(v) => Ok(Some(v)),
@@ -1546,6 +1510,7 @@ fn exp_log_form(
     var: ExprId,
     point: ExprId,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Option<(ExprId, ExprId)> {
     // Flatten products and constant powers of products: `(a·b)^c → a^c, b^c`.
@@ -1576,9 +1541,9 @@ fn exp_log_form(
     let mut exponent = Vec::new();
     let mut constant = Vec::new();
     let mut saw_exp = false;
-    let to_infinity = |b: ExprId| {
+    let mut to_infinity = |b: ExprId| {
         matches!(
-            limit_inner(b, var, point, LimitDirection::Bidirectional, pool, depth + 1),
+            limit_inner(b, var, point, LimitDirection::Bidirectional, pool, ctx, depth + 1),
             Ok(v) if is_pos_infinity(v, pool)
         )
     };
@@ -1642,6 +1607,7 @@ fn try_constant_factor(
     point: ExprId,
     direction: LimitDirection,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<Option<ExprId>, LimitError> {
     let ExprData::Mul(args) = pool.get(expr) else {
@@ -1666,7 +1632,7 @@ fn try_constant_factor(
     let rest = regroup(varying);
     // `rest` is a strict sub-product of `expr` whose every factor depends on
     // `var`, so this rule cannot fire on it again and the recursion is one deep.
-    let rest_limit = match limit_inner(rest, var, point, direction, pool, depth + 1) {
+    let rest_limit = match limit_inner(rest, var, point, direction, pool, ctx, depth + 1) {
         Ok(l) => l,
         Err(LimitError::Unsupported) => return Ok(None),
         Err(e) => return Err(e),
@@ -1694,7 +1660,7 @@ fn try_constant_factor(
         // limit was asked for is the constant `0`.
         Some(Sign::Zero) => Ok(Some(pool.integer(0_i32))),
         None => {
-            note_missing_assumption(coefficient, var, pool);
+            note_missing_assumption(coefficient, var, pool, ctx);
             Ok(None)
         }
     }
@@ -1734,6 +1700,7 @@ fn try_puiseux_substitution(
     point: ExprId,
     direction: LimitDirection,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<Option<ExprId>, LimitError> {
     if is_pos_infinity(point, pool) || is_neg_infinity(point, pool) {
@@ -1742,9 +1709,9 @@ fn try_puiseux_substitution(
     let Some(q) = fractional_power_denominator(expr, var, pool) else {
         return Ok(None);
     };
-    checkpoint(pool)?;
+    ctx.checkpoint(pool)?;
 
-    let one_side = |toward_plus: bool| -> Result<Option<ExprId>, LimitError> {
+    let mut one_side = |toward_plus: bool| -> Result<Option<ExprId>, LimitError> {
         let h = pool.symbol(
             if toward_plus {
                 "__lt_puiseux_p"
@@ -1762,6 +1729,10 @@ fn try_puiseux_substitution(
         let mut m = HashMap::new();
         m.insert(var, pool.add(vec![point, offset]));
         let substituted = simplify(subs(expr, &m, pool), pool).value;
+        // `(h⁶)^{1/3}`, `√(h⁶)`: the simplifier does not merge a power of a
+        // power with a fractional outer exponent, which is right in general
+        // and safe here, where `h > 0`.
+        let substituted = simplify(collapse_positive_powers(substituted, h, pool), pool).value;
         // Termination: this rule may not hand itself back a problem of the
         // same shape. If a fractional power survived the substitution (it can,
         // for a nested radical such as `√(x + √x)`), decline rather than
@@ -1775,6 +1746,7 @@ fn try_puiseux_substitution(
             pool.integer(0_i32),
             LimitDirection::Plus,
             pool,
+            ctx,
             depth + 1,
         ) {
             Ok(r) => Ok(Some(r)),
@@ -1880,6 +1852,81 @@ fn fractional_power_denominator(expr: ExprId, var: ExprId, pool: &ExprPool) -> O
     (acc > 1).then_some(acc)
 }
 
+/// `(hᵃ)ᵇ ↦ h^{ab}`, `√(hᵃ) ↦ h^{a/2}`, `∛(hᵃ) ↦ h^{a/3}` for rational
+/// `a`, `b`, everywhere in `expr`. Sound only because `h > 0`: for a positive
+/// base every real power is the principal one and the exponents multiply.
+fn collapse_positive_powers(expr: ExprId, h: ExprId, pool: &ExprPool) -> ExprId {
+    fn exponent_of_h(e: ExprId, h: ExprId, pool: &ExprPool) -> Option<rug::Rational> {
+        if e == h {
+            return Some(rug::Rational::from(1));
+        }
+        let ExprData::Pow { base, exp } = pool.get(e) else {
+            return None;
+        };
+        if base != h {
+            return None;
+        }
+        match pool.get(exp) {
+            ExprData::Integer(n) => Some(rug::Rational::from(n.0.clone())),
+            ExprData::Rational(r) => Some(r.0.clone()),
+            _ => None,
+        }
+    }
+    fn h_pow(h: ExprId, q: rug::Rational, pool: &ExprPool) -> ExprId {
+        let (n, d) = q.into_numer_denom();
+        if d == 1 {
+            pool.pow(h, pool.integer(n))
+        } else {
+            pool.pow(h, pool.rational(n, d))
+        }
+    }
+    if !depends_on(expr, h, pool) {
+        return expr;
+    }
+    match pool.get(expr) {
+        ExprData::Pow { base, exp } => {
+            let base = collapse_positive_powers(base, h, pool);
+            let outer = match pool.get(exp) {
+                ExprData::Integer(n) => Some(rug::Rational::from(n.0.clone())),
+                ExprData::Rational(r) => Some(r.0.clone()),
+                _ => None,
+            };
+            if let (Some(a), Some(b)) = (exponent_of_h(base, h, pool), outer) {
+                return h_pow(h, a * b, pool);
+            }
+            pool.pow(base, collapse_positive_powers(exp, h, pool))
+        }
+        ExprData::Func { name, args } => {
+            let args: Vec<ExprId> = args
+                .iter()
+                .map(|&a| collapse_positive_powers(a, h, pool))
+                .collect();
+            let root = match name.as_str() {
+                "sqrt" => Some(2),
+                "cbrt" => Some(3),
+                _ => None,
+            };
+            if let (Some(k), [a]) = (root, args.as_slice()) {
+                if let Some(e) = exponent_of_h(*a, h, pool) {
+                    return h_pow(h, e / rug::Rational::from(k), pool);
+                }
+            }
+            pool.func(name, args)
+        }
+        ExprData::Add(xs) => pool.add(
+            xs.iter()
+                .map(|&x| collapse_positive_powers(x, h, pool))
+                .collect(),
+        ),
+        ExprData::Mul(xs) => pool.mul(
+            xs.iter()
+                .map(|&x| collapse_positive_powers(x, h, pool))
+                .collect(),
+        ),
+        _ => expr,
+    }
+}
+
 /// Largest Puiseux index [`try_puiseux_substitution`] will substitute.
 const MAX_PUISEUX_INDEX: u32 = 12;
 
@@ -1943,6 +1990,7 @@ fn try_regularized_infinity_limit(
     var: ExprId,
     toward_pos: bool,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
 ) -> Result<Option<ExprId>, LimitError> {
     // Escalated rather than fixed: only the first nonzero coefficient of `u`
     // decides the limit, and every further coefficient costs one more symbolic
@@ -1977,8 +2025,8 @@ fn try_regularized_infinity_limit(
 
     let zero = pool.integer(0_i32);
     for order in ORDERS {
-        checkpoint(pool)?;
-        let Ok(exp) = local_expansion(analytic, t, zero, order, pool) else {
+        ctx.checkpoint(pool)?;
+        let Ok(exp) = local_expansion_with(analytic, t, zero, order, pool, ctx) else {
             return Ok(None);
         };
         let LocalExpansion {
@@ -2001,7 +2049,7 @@ fn try_regularized_infinity_limit(
         // routes below may still settle it by other means, and the missing
         // fact has already been recorded for the refusal message if they do
         // not. Every other error still propagates.
-        match expansion_to_limit(shifted, t, pool, LimitDirection::Plus) {
+        match expansion_to_limit(shifted, t, pool, ctx, LimitDirection::Plus) {
             Ok(Some(r)) => return Ok(Some(r)),
             Ok(None) => {}
             Err(LimitError::Unsupported) => return Ok(None),
@@ -2017,6 +2065,7 @@ fn try_x_log_x_at_zero(
     point: ExprId,
     direction: LimitDirection,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<Option<ExprId>, LimitError> {
     if direction == LimitDirection::Minus {
@@ -2055,8 +2104,159 @@ fn try_x_log_x_at_zero(
         point,
         LimitDirection::Plus,
         pool,
+        ctx,
         depth + 1,
     )?))
+}
+
+/// `false` when the parts of a sum or product have no real values in common
+/// on the approach: one part is undefined on the approach side
+/// (`log x + √(−x)` at `0⁺`), or, two-sided, one part is undefined on each
+/// side. Splitting such an expression into separate limits would combine
+/// limits taken over disjoint sets and answer a question the whole expression
+/// does not pose. Positive evidence only, as for
+/// [`approach_side_is_outside_the_domain`].
+fn real_domains_meet(
+    parts: &[ExprId],
+    var: ExprId,
+    point: ExprId,
+    direction: LimitDirection,
+    pool: &ExprPool,
+) -> bool {
+    let outside = |side: LimitDirection| {
+        parts
+            .iter()
+            .any(|&t| approach_side_is_outside_the_domain(t, var, point, side, pool))
+    };
+    match direction {
+        LimitDirection::Bidirectional => {
+            !(outside(LimitDirection::Plus) && outside(LimitDirection::Minus))
+        }
+        side => !outside(side),
+    }
+}
+
+/// `lim Σ tᵢ = Σ lim tᵢ` for a sum with a logarithmic term, when every term
+/// has a limit and no two of them are infinities of opposite sign.
+///
+/// The counterpart of [`try_log_factor_split`] for sums: `log x + 1` at `0⁺`
+/// has no Laurent expansion and no quotient form, and every general route
+/// declined it, although it is `−∞ + 1`. Finite terms add; one-signed
+/// infinities absorb the finite terms; `∞ − ∞` declines.
+fn try_log_term_sum(
+    expr: ExprId,
+    var: ExprId,
+    point: ExprId,
+    direction: LimitDirection,
+    pool: &ExprPool,
+    ctx: &mut LimitCtx,
+    depth: u32,
+) -> Result<Option<ExprId>, LimitError> {
+    let ExprData::Add(terms) = pool.get(expr) else {
+        return Ok(None);
+    };
+    if !terms.iter().any(|&t| mentions_log_of(t, var, pool))
+        || !real_domains_meet(&terms, var, point, direction, pool)
+    {
+        return Ok(None);
+    }
+    let mut finite = Vec::with_capacity(terms.len());
+    let mut infinity: Option<i8> = None;
+    for &t in &terms {
+        let l = match limit_inner(t, var, point, direction, pool, ctx, depth + 1) {
+            Ok(l) => l,
+            Err(LimitError::DepthExceeded) => return Err(LimitError::DepthExceeded),
+            Err(_) => return Ok(None),
+        };
+        let sign = if is_pos_infinity(l, pool) {
+            1
+        } else if is_neg_infinity(l, pool) {
+            -1
+        } else if is_finite_limit_value(l, pool) && is_usable_limit_value(l, pool) {
+            finite.push(l);
+            continue;
+        } else {
+            return Ok(None);
+        };
+        match infinity {
+            Some(s) if s != sign => return Ok(None),
+            _ => infinity = Some(sign),
+        }
+    }
+    if let Some(sign) = infinity {
+        return Ok(Some(signed_infinity(pool, sign)));
+    }
+    Ok(Some(simplify(pool.add(finite), pool).value))
+}
+
+/// `lim f·g = lim f · lim g` for a product split into its logarithmic factors
+/// `g` and the rest `f`, when `f` tends to a **finite non-zero** limit of known
+/// sign.
+///
+/// A logarithm is what the integer-power machinery cannot expand: neither the
+/// Laurent route nor L'Hôpital's quotient form sees through `log x` at `0`, so
+/// `(x − sin x)·log(x)/x³` (`= (x − sin x)/x³ · log x → ⅙ · (−∞)`) and
+/// `xˣ·(log x + 1)` (L'Hôpital's step for `(xˣ − 1)/x`) were refused or ran
+/// out of room although each factor's limit is elementary. With `lim f = c`,
+/// `c ≠ 0` finite, the product has limit `c · lim g` whether `lim g` is finite
+/// or `±∞` (the sign of `c` decides which infinity), so no indeterminate form
+/// is ever multiplied out: a zero or infinite `lim f` declines.
+fn try_log_factor_split(
+    expr: ExprId,
+    var: ExprId,
+    point: ExprId,
+    direction: LimitDirection,
+    pool: &ExprPool,
+    ctx: &mut LimitCtx,
+    depth: u32,
+) -> Result<Option<ExprId>, LimitError> {
+    let ExprData::Mul(args) = pool.get(expr) else {
+        return Ok(None);
+    };
+    let (logs, rest): (Vec<ExprId>, Vec<ExprId>) =
+        args.iter().partition(|&&a| mentions_log_of(a, var, pool));
+    if logs.is_empty()
+        || rest.is_empty()
+        || !rest.iter().any(|&a| depends_on(a, var, pool))
+        || !real_domains_meet(&args, var, point, direction, pool)
+    {
+        return Ok(None);
+    }
+    let regroup = |factors: Vec<ExprId>| match factors.len() {
+        1 => factors[0],
+        _ => pool.mul(factors),
+    };
+    let (g, f) = (regroup(logs), regroup(rest));
+    let declined = |e: LimitError| match e {
+        LimitError::DepthExceeded => Err(LimitError::DepthExceeded),
+        _ => Ok(None),
+    };
+    let c = match limit_inner(f, var, point, direction, pool, ctx, depth + 1) {
+        Ok(c) => simplify(c, pool).value,
+        Err(e) => return declined(e),
+    };
+    if !is_finite_limit_value(c, pool) || !is_usable_limit_value(c, pool) {
+        return Ok(None);
+    }
+    let c_sign = match factor_sign(c, pool) {
+        Some(Sign::Positive) => 1_i8,
+        Some(Sign::Negative) => -1_i8,
+        _ => return Ok(None),
+    };
+    let l = match limit_inner(g, var, point, direction, pool, ctx, depth + 1) {
+        Ok(l) => l,
+        Err(e) => return declined(e),
+    };
+    if is_pos_infinity(l, pool) {
+        return Ok(Some(signed_infinity(pool, c_sign)));
+    }
+    if is_neg_infinity(l, pool) {
+        return Ok(Some(signed_infinity(pool, -c_sign)));
+    }
+    if !is_finite_limit_value(l, pool) {
+        return Ok(None);
+    }
+    Ok(Some(simplify(pool.mul(vec![c, l]), pool).value))
 }
 
 /// Detect an indeterminate power `base^exp` as `var → ±∞` and rewrite it to
@@ -2078,6 +2278,7 @@ fn try_indeterminate_power(
     point: ExprId,
     direction: LimitDirection,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<Option<ExprId>, LimitError> {
     let ExprData::Pow { base, exp } = pool.get(expr) else {
@@ -2090,7 +2291,7 @@ fn try_indeterminate_power(
     }
 
     // Limits of the base and exponent (independently).
-    let base_lim = match limit_inner(base, var, point, direction, pool, depth + 1) {
+    let base_lim = match limit_inner(base, var, point, direction, pool, ctx, depth + 1) {
         Ok(b) => b,
         Err(_) => return Ok(None),
     };
@@ -2101,7 +2302,7 @@ fn try_indeterminate_power(
     if is_one_like(base_lim, pool) {
         let log_base = pool.func("log", vec![base]);
         let inner = simplify(pool.mul(vec![exp, log_base]), pool).value;
-        if let Ok(inner_lim) = limit_inner(inner, var, point, direction, pool, depth + 1) {
+        if let Ok(inner_lim) = limit_inner(inner, var, point, direction, pool, ctx, depth + 1) {
             if is_pos_infinity(inner_lim, pool) {
                 return Ok(Some(pool.pos_infinity()));
             }
@@ -2113,7 +2314,7 @@ fn try_indeterminate_power(
         }
     }
 
-    let exp_lim = match limit_inner(exp, var, point, direction, pool, depth + 1) {
+    let exp_lim = match limit_inner(exp, var, point, direction, pool, ctx, depth + 1) {
         Ok(e) => e,
         Err(_) => return Ok(None),
     };
@@ -2149,7 +2350,7 @@ fn try_indeterminate_power(
     // give e.g. exp(1) for (1+2/x)^x instead of exp(2).
     let log_base = pool.func("log", vec![base]);
     let inner = simplify(pool.mul(vec![exp, log_base]), pool).value;
-    let inner_lim = match limit_inner(inner, var, point, direction, pool, depth + 1) {
+    let inner_lim = match limit_inner(inner, var, point, direction, pool, ctx, depth + 1) {
         Ok(l) => l,
         Err(_) => return Ok(None),
     };
@@ -2177,6 +2378,7 @@ fn try_parameter_base_power(
     point: ExprId,
     direction: LimitDirection,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<Option<ExprId>, LimitError> {
     let rewritten = rewrite_parameter_powers(expr, var, pool, 0);
@@ -2184,7 +2386,7 @@ fn try_parameter_base_power(
         return Ok(None);
     }
     // Not re-simplified: that could fold `exp(g·log r)` straight back to `r^g`.
-    match limit_inner(rewritten, var, point, direction, pool, depth + 1) {
+    match limit_inner(rewritten, var, point, direction, pool, ctx, depth + 1) {
         Ok(l) => Ok(Some(l)),
         Err(_) => Ok(None),
     }
@@ -2349,6 +2551,7 @@ fn try_continuous_composition(
     point: ExprId,
     direction: LimitDirection,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<Option<ExprId>, LimitError> {
     let ExprData::Func { name, args } = pool.get(expr) else {
@@ -2370,7 +2573,7 @@ fn try_continuous_composition(
     // A failed inner limit is this rule declining, not the limit failing:
     // `lim_{x→0} e^{1/x}` has no two-sided inner limit, and Gruntz and the
     // expansion routes below may still know something.
-    let Ok(inner_limit) = limit_inner(inner, var, point, direction, pool, depth + 1) else {
+    let Ok(inner_limit) = limit_inner(inner, var, point, direction, pool, ctx, depth + 1) else {
         return Ok(None);
     };
     for (matches_end, value) in [
@@ -2429,6 +2632,7 @@ fn try_special_basis_limit(
     point: ExprId,
     direction: LimitDirection,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<Option<ExprId>, LimitError> {
     let ExprData::Func { name, args } = pool.get(expr) else {
@@ -2453,7 +2657,8 @@ fn try_special_basis_limit(
     ) {
         return Ok(None);
     }
-    let Some(toward_pos) = argument_runs_to_infinity(args[0], var, point, direction, pool, depth)
+    let Some(toward_pos) =
+        argument_runs_to_infinity(args[0], var, point, direction, pool, ctx, depth)
     else {
         return Ok(None);
     };
@@ -2516,9 +2721,10 @@ fn argument_runs_to_infinity(
     point: ExprId,
     direction: LimitDirection,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Option<bool> {
-    if let Ok(inner) = limit_inner(arg, var, point, direction, pool, depth + 1) {
+    if let Ok(inner) = limit_inner(arg, var, point, direction, pool, ctx, depth + 1) {
         if is_pos_infinity(inner, pool) {
             return Some(true);
         }
@@ -2665,6 +2871,7 @@ fn try_special_basis_algebra(
     point: ExprId,
     direction: LimitDirection,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<Option<ExprId>, LimitError> {
     let args = match pool.get(expr) {
@@ -2678,7 +2885,7 @@ fn try_special_basis_algebra(
 
     let mut parts = Vec::with_capacity(args.len());
     for a in args {
-        let Ok(v) = limit_inner(a, var, point, direction, pool, depth + 1) else {
+        let Ok(v) = limit_inner(a, var, point, direction, pool, ctx, depth + 1) else {
             return Ok(None);
         };
         if !is_finite_limit_value(v, pool) || depends_on(v, var, pool) {
@@ -2706,6 +2913,7 @@ fn reflected_limit(
     var: ExprId,
     direction: LimitDirection,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<ExprId, LimitError> {
     let y = pool.symbol("__lt_refl", crate::kernel::Domain::Real);
@@ -2717,7 +2925,15 @@ fn reflected_limit(
         LimitDirection::Minus => LimitDirection::Plus,
         LimitDirection::Bidirectional => LimitDirection::Bidirectional,
     };
-    limit_inner(reflected, y, pool.pos_infinity(), flipped, pool, depth + 1)
+    limit_inner(
+        reflected,
+        y,
+        pool.pos_infinity(),
+        flipped,
+        pool,
+        ctx,
+        depth + 1,
+    )
 }
 
 fn neg_infinity(pool: &ExprPool) -> ExprId {
@@ -2970,6 +3186,7 @@ fn try_lhopital(
     point: ExprId,
     direction: LimitDirection,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<Option<ExprId>, LimitError> {
     let (nume, deno) = numerator_denominator(expr, pool);
@@ -2982,13 +3199,13 @@ fn try_lhopital(
         return Ok(None);
     }
     for part in [deno, nume] {
-        if !tends_to_zero(part, var, point, direction, pool, depth)? {
+        if !tends_to_zero(part, var, point, direction, pool, ctx, depth)? {
             return Ok(None);
         }
     }
 
     // A failed sub-problem means "this rule does not apply", as for every
-    // other rule here (see [`attribute_failure`]): the cascade's later rules
+    // other rule here (see [`LimitCtx::conclude`]): the cascade's later rules
     // still get their turn. Two failures are conclusions rather than
     // non-applicability and still propagate — running out of room
     // (`DepthExceeded`, or any failure once the budget / work ceiling has
@@ -3003,10 +3220,10 @@ fn try_lhopital(
         return Ok(None);
     }
     let quot = rational_quotient(dn, dd, pool);
-    match limit_inner(quot, var, point, direction, pool, depth + 1) {
+    match limit_inner(quot, var, point, direction, pool, ctx, depth + 1) {
         Ok(v) => Ok(Some(v)),
         Err(e @ (LimitError::DepthExceeded | LimitError::NeedsOneSided)) => Err(e),
-        Err(e) if BUDGET_TRIP.with(|c| c.get()).is_some() || work_exhausted(pool) => Err(e),
+        Err(e) if ctx.budget_reported_or_work_exhausted(pool) => Err(e),
         Err(_) => Ok(None),
     }
 }
@@ -3027,6 +3244,7 @@ fn tends_to_zero(
     point: ExprId,
     direction: LimitDirection,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     depth: u32,
 ) -> Result<bool, LimitError> {
     let mut m = HashMap::new();
@@ -3038,7 +3256,7 @@ fn tends_to_zero(
             pool,
         ));
     }
-    match limit_inner(expr, var, point, direction, pool, depth + 1) {
+    match limit_inner(expr, var, point, direction, pool, ctx, depth + 1) {
         Ok(l) => Ok(is_zero_like(l, pool)),
         Err(LimitError::DepthExceeded) => Err(LimitError::DepthExceeded),
         Err(_) => Ok(false),
@@ -3197,24 +3415,25 @@ fn try_expansion_limit(
     point: ExprId,
     direction: LimitDirection,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     order: u32,
 ) -> Result<Option<ExprId>, LimitError> {
     if has_essential_singularity(expr, var, point, pool) {
         return Ok(None);
     }
-    let exp = match local_expansion(expr, var, point, order, pool) {
+    let exp = match local_expansion_with(expr, var, point, order, pool, ctx) {
         Ok(e) => e,
         Err(_) => {
-            checkpoint(pool)?;
+            ctx.checkpoint(pool)?;
             return Ok(None);
         }
     };
-    let r = expansion_to_limit(exp, var, pool, direction)?;
+    let r = expansion_to_limit(exp, var, pool, ctx, direction)?;
     if r.is_none() {
         // The expansion resolved nothing. If that is because the coefficient
         // loop hit the work ceiling (or a budget) part-way, say so rather than
         // letting the caller report `Unsupported`.
-        checkpoint(pool)?;
+        ctx.checkpoint(pool)?;
     }
     Ok(r)
 }
@@ -3282,6 +3501,7 @@ fn expansion_to_limit(
     exp: LocalExpansion,
     var: ExprId,
     pool: &ExprPool,
+    ctx: &mut LimitCtx,
     direction: LimitDirection,
 ) -> Result<Option<ExprId>, LimitError> {
     let LocalExpansion {
@@ -3347,7 +3567,7 @@ fn expansion_to_limit(
         // coefficient is zero for a reason the structural test cannot see — an
         // assumption pinning a parameter to 0. There is no pole of this order.
         Some(Sign::Zero) | None => {
-            note_missing_assumption(coeff, var, pool);
+            note_missing_assumption(coeff, var, pool, ctx);
             return Err(LimitError::Unsupported);
         }
     };
@@ -3422,7 +3642,15 @@ mod tests {
             pool.add(vec![x, wiggle]),
             pool.pow(x, pool.integer(-1)),
         ]);
-        let r = try_lhopital(expr, x, pool.integer(0), LimitDirection::Plus, &pool, 0);
+        let r = try_lhopital(
+            expr,
+            x,
+            pool.integer(0),
+            LimitDirection::Plus,
+            &pool,
+            &mut LimitCtx::for_limit(&pool, MAX_LIMIT_POOL_GROWTH),
+            0,
+        );
         assert!(matches!(r, Ok(None)), "{r:?}");
     }
 
@@ -3706,7 +3934,13 @@ mod tests {
             p.pow(p.add(vec![p.integer(1), inv]), p.integer(-1)),
         ]);
         let folded = flatten_nested_integer_pow(ex, &p);
-        let canon = canonical_polynomial_quotient_in_var(folded, t, &p).unwrap();
+        let canon = canonical_polynomial_quotient_in_var(
+            folded,
+            t,
+            &p,
+            &mut LimitCtx::for_limit(&p, MAX_LIMIT_POOL_GROWTH),
+        )
+        .unwrap();
         let r = simplify(canon, &p).value;
         let mut m = HashMap::new();
         m.insert(t, p.integer(0));
@@ -3844,20 +4078,127 @@ mod termination_tests {
         assert_eq!(last_budget_trip(), None, "stale trip left behind");
     }
 
-    /// The work ceiling bounds a whole `limit` call, not each re-entry: Gruntz
-    /// sub-limits call back into `limit`, and a per-call baseline would reset
-    /// the ceiling every time and never trip.
+    fn parse_x(src: &str, p: &ExprPool) -> (ExprId, ExprId) {
+        let x = p.symbol("x", Domain::Real);
+        let mut syms = HashMap::from([("x".to_string(), x)]);
+        (crate::parse::parse(src, p, &mut syms).unwrap(), x)
+    }
+
+    /// Limits the engine used to give up on (review leftovers): a product
+    /// with a logarithmic factor, a product with a logarithmic sum (the step
+    /// L'Hôpital takes for `(xˣ − 1)/x`), and a quotient of fractional powers
+    /// that ran out of room before the exact `x = h^q` substitution got its
+    /// turn.
     #[test]
-    fn work_baseline_is_installed_once_and_cleared_on_exit() {
+    fn leftover_limits_at_zero_from_the_right() {
+        for (src, want) in [
+            ("(x-sin(x))*log(x)/x^3", "-inf"),
+            ("x^x*(log(x)+1)", "-inf"),
+            ("(sqrt(x)+x)/x^(1/3)", "0"),
+        ] {
+            let p = ExprPool::new();
+            let (e, x) = parse_x(src, &p);
+            let r = limit(e, x, p.integer(0), LimitDirection::Plus, &p)
+                .unwrap_or_else(|err| panic!("{src}: {err}"));
+            let want = match want {
+                "-inf" => neg_infinity(&p),
+                "0" => p.integer(0),
+                _ => unreachable!(),
+            };
+            assert_eq!(r, want, "{src}: {}", p.display(r));
+        }
+    }
+
+    /// The sum/product splits decline when the parts have no real values in
+    /// common on the approach (`√(−x)` is not real for `x > 0`).
+    #[test]
+    fn log_splits_decline_over_disjoint_real_domains() {
+        let p = ExprPool::new();
+        for src in ["log(x)+sqrt(-x)", "log(x)*sqrt(-x)"] {
+            let (e, x) = parse_x(src, &p);
+            assert!(
+                limit(e, x, p.integer(0), LimitDirection::Plus, &p).is_err(),
+                "{src}"
+            );
+        }
+    }
+
+    /// A claimed infinity is not refuted by sampling: at offsets `≥ 10⁻⁴`
+    /// a correct divergence with a small coefficient or a large offset looks
+    /// settled (`log(x)/10⁴`, `1/(10⁸·x)`, `10⁸ + 1/x`), and a refutation
+    /// that fired on those would turn right answers into refusals. These stay
+    /// answered.
+    #[test]
+    fn small_coefficient_divergences_are_not_refuted() {
+        let p = ExprPool::new();
+        let zero = p.integer(0);
+        for (src, dir, want_pos) in [
+            ("log(x)/10000", LimitDirection::Plus, false),
+            ("log(x)/5000", LimitDirection::Plus, false),
+            ("1/(10^8*x)", LimitDirection::Plus, true),
+            ("-1/(10^8*x)", LimitDirection::Minus, true),
+            ("10^8+1/x", LimitDirection::Plus, true),
+            ("x^x*(log(x)+1)/10000", LimitDirection::Plus, false),
+            ("(x-sin(x))*log(x)/(1000*x^3)", LimitDirection::Plus, false),
+        ] {
+            let (e, x) = parse_x(src, &p);
+            let r = limit(e, x, zero, dir, &p).unwrap_or_else(|err| panic!("{src}: {err}"));
+            let want = if want_pos {
+                p.pos_infinity()
+            } else {
+                neg_infinity(&p)
+            };
+            assert_eq!(r, want, "{src}: {}", p.display(r));
+        }
+    }
+
+    /// Gruntz's sub-limits continue the recursion count of the frame that
+    /// called Gruntz instead of restarting at 0 (they used to go through the
+    /// public `limit`, which reset it), so the depth cap bounds them too.
+    #[test]
+    fn gruntz_sub_limits_continue_the_callers_depth() {
         let p = ExprPool::new();
         let x = p.symbol("x", Domain::Real);
-        assert!(WORK_BASELINE.with(|c| c.get()).is_none());
-        let ex = simplify(p.pow(x, p.integer(2)), &p).value;
-        let _ = limit(ex, x, p.pos_infinity(), LimitDirection::Bidirectional, &p);
-        assert!(
-            WORK_BASELINE.with(|c| c.get()).is_none(),
-            "baseline leaked past the outermost call"
+        let ex = p.mul(vec![p.func("exp", vec![x]), p.pow(x, p.integer(-1))]);
+        let mut ctx = LimitCtx::for_limit(&p, MAX_LIMIT_POOL_GROWTH);
+        ctx.depth = 48;
+        let r = limit_nested(
+            ex,
+            x,
+            p.pos_infinity(),
+            LimitDirection::Bidirectional,
+            &p,
+            &mut ctx,
         );
+        assert!(matches!(r, Err(LimitError::DepthExceeded)), "{r:?}");
+        let mut ctx = LimitCtx::for_limit(&p, MAX_LIMIT_POOL_GROWTH);
+        let r = limit_nested(
+            ex,
+            x,
+            p.pos_infinity(),
+            LimitDirection::Bidirectional,
+            &p,
+            &mut ctx,
+        );
+        assert_eq!(r.unwrap(), p.pos_infinity());
+    }
+
+    /// The work ceiling bounds a whole `limit` call, not each re-entry: Gruntz
+    /// sub-limits run on the caller's context, so an allowance the call has
+    /// already spent is spent for them too (a per-call baseline would reset
+    /// the ceiling every time and never trip).
+    #[test]
+    fn nested_limits_share_the_callers_work_allowance() {
+        let p = ExprPool::new();
+        let x = p.symbol("x", Domain::Real);
+        let ex = p.mul(vec![x, p.func("sin", vec![p.pow(x, p.integer(-1))])]);
+        let mut ctx = LimitCtx::for_limit(&p, 0);
+        // Spend the (empty) allowance.
+        let _ = p.func("cos", vec![p.add(vec![x, p.integer(7)])]);
+        let r = limit_nested(ex, x, p.integer(0), LimitDirection::Plus, &p, &mut ctx);
+        assert!(matches!(r, Err(LimitError::DepthExceeded)), "{r:?}");
+        // A fresh public call has its own allowance.
+        assert!(limit(ex, x, p.integer(0), LimitDirection::Plus, &p).is_ok());
     }
 }
 
@@ -4366,6 +4707,7 @@ mod numeric_refutation_tests {
             p.pos_infinity(),
             LimitDirection::Bidirectional,
             &p,
+            &mut LimitCtx::for_limit(&p, MAX_LIMIT_POOL_GROWTH),
             0
         )
         .unwrap()
