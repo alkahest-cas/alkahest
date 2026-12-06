@@ -6270,8 +6270,18 @@ fn eval_bound(
         // powers of one base changes nothing near the endpoint and lets the
         // limit see `σ·(4πσ)^0 = σ`.
         let merged = simplify(merge_like_powers(f, pool), pool).value;
-        let lim = crate::calculus::limit(f, var, bound, dir, pool)
-            .or_else(|e| crate::calculus::limit(merged, var, bound, dir, pool).map_err(|_| e));
+        // The limit engine is not trusted with `Ei`/`Ci`/`Chi`/`li` at their
+        // logarithmic singular points (it takes `k·(Ei(2·log x) − Ei(log x))`
+        // to `0` at `x → 1`; the limit is `k·log 2`): only the exact
+        // regrouping below may evaluate those.
+        let lim = if special_singular_node(substituted, pool) {
+            singular_part_limit(f, var, bound, dir, pool)
+                .ok_or(crate::calculus::LimitError::Unsupported)
+        } else {
+            crate::calculus::limit(f, var, bound, dir, pool)
+                .or_else(|e| crate::calculus::limit(merged, var, bound, dir, pool).map_err(|_| e))
+                .or_else(|e| singular_part_limit(f, var, bound, dir, pool).ok_or(e))
+        };
         // A trip inside `limit` is a trip, not a failed limit.
         if let Some(stop) = crate::budget::tripped() {
             return Err(stop.into());
@@ -6591,18 +6601,196 @@ fn merge_like_powers(e: ExprId, pool: &ExprPool) -> ExprId {
     }
 }
 
+/// The endpoint value of `f` when its whole limit is out of the limit
+/// engine's reach but its singular part is not.  `f` is expanded into
+/// summands (an exact rewrite); the summands that are finite at `bound` are
+/// substituted; the singular ones are regrouped and only their combination is
+/// handed to the limit engine:
+///
+/// * summands `cᵢ·L` sharing one singular factor `L` become `(Σcᵢ)·L`
+///   (`−log(x(1−x)) + x·log(x(1−x)) = (x − 1)·log(x(1−x))` at `x → 1`);
+/// * `c·Ei(w)` with a constant (`var`-free) `c` and `w → 0` — on the real line
+///   `Ei(w) = γ + log|w| + A(w)` with `A` entire and `A(0) = 0` — becomes
+///   `c·log|w|` when the constants `c` sum to zero (the `γ` terms cancel and
+///   the `A` terms vanish), and `li(w) = Ei(log w)` with `w → 1` likewise
+///   (`Ei(x) − Ei(−x) → log|x| − log|−x| = 0`).  `Ci`/`Chi` are not treated
+///   so: off the positive axis they carry an `iπ` that need not cancel.
+///
+/// `None` unless the limit engine establishes the regrouped limit.
+fn singular_part_limit(
+    f: ExprId,
+    var: ExprId,
+    bound: ExprId,
+    dir: crate::calculus::LimitDirection,
+    pool: &ExprPool,
+) -> Option<ExprId> {
+    let expanded = simplify_expanded(f, pool).value;
+    let terms = match pool.get(expanded) {
+        ExprData::Add(ts) => ts,
+        _ => vec![expanded],
+    };
+    let at = |e: ExprId| subs_var(e, var, bound, pool);
+    let mut finite = Vec::new();
+    // (singular factor, coefficients) in first-seen order.
+    let mut by_factor: Vec<(ExprId, Vec<ExprId>)> = Vec::new();
+    let mut log_parts = Vec::new();
+    let mut log_terms: Vec<(ExprId, ExprId)> = Vec::new();
+    let mut other = Vec::new();
+    for t in terms {
+        if !endpoint_value_is_singular(at(t), pool) {
+            finite.push(at(t));
+            continue;
+        }
+        let factors = match pool.get(t) {
+            ExprData::Mul(fs) => fs,
+            _ => vec![t],
+        };
+        let (sing, coeff): (Vec<ExprId>, Vec<ExprId>) = factors
+            .iter()
+            .partition(|&&g| endpoint_value_is_singular(at(g), pool));
+        if sing.len() != 1 {
+            other.push(t);
+            continue;
+        }
+        let c = match coeff.len() {
+            0 => pool.integer(1_i32),
+            1 => coeff[0],
+            _ => pool.mul(coeff.clone()),
+        };
+        let l = sing[0];
+        // `Ei`-type singular factor with a rational constant coefficient.
+        let log_arg = match pool.get(l) {
+            ExprData::Func { name, args } if args.len() == 1 => match name.as_str() {
+                "Ei" => Some(args[0]),
+                "li" => Some(pool.func("log", vec![args[0]])),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(w) = log_arg.filter(|_| is_free_of(c, var, pool)) {
+            if simplify(at(w), pool).value == pool.integer(0_i32) {
+                log_terms.push((c, w));
+                log_parts
+                    .push(pool.mul(vec![c, pool.func("log", vec![pool.func("abs", vec![w])])]));
+                continue;
+            }
+        }
+        match by_factor.iter_mut().find(|(g, _)| *g == l) {
+            Some(slot) => slot.1.push(c),
+            None => by_factor.push((l, vec![c])),
+        }
+    }
+    if !log_terms.is_empty() {
+        let weight = simplify(pool.add(log_terms.iter().map(|&(c, _)| c).collect()), pool).value;
+        if weight != pool.integer(0_i32) {
+            return None;
+        }
+    }
+    // `Σ cᵢ·log|wᵢ|` with every `wᵢ = qᵢ·w₀` for rational `qᵢ` and `Σ cᵢ = 0`
+    // is the constant `Σ cᵢ·log|qᵢ|` — exactly, with no limit to take
+    // (`li(x²) − li(x)` at `x = 1`: `log 2`).
+    let mut singular = match log_constant(&log_terms, pool) {
+        Some(c) => {
+            finite.push(c);
+            Vec::new()
+        }
+        None => log_parts,
+    };
+    singular.extend(other);
+    for (l, cs) in by_factor {
+        singular.push(pool.mul(vec![simplify(pool.add(cs), pool).value, l]));
+    }
+    // What is left for the limit engine must not hold a special function at
+    // its singular point (see `eval_bound`).
+    if singular.iter().any(|&g| special_singular_node(at(g), pool)) {
+        return None;
+    }
+    let lim = if singular.is_empty() {
+        pool.integer(0_i32)
+    } else {
+        let group = simplify(pool.add(singular), pool).value;
+        crate::calculus::limit(group, var, bound, dir, pool).ok()?
+    };
+    let value = simplify(pool.add(vec![pool.add(finite), lim]), pool).value;
+    (!mentions_var(value, var, pool) && !expr_is_non_finite(value, pool)).then_some(value)
+}
+
+/// Whether `e` holds `Ei`, `Ci`, `Chi` or `li` at its logarithmic singular
+/// point (argument simplifying to `0`, resp. `1` for `li`).
+fn special_singular_node(e: ExprId, pool: &ExprPool) -> bool {
+    match pool.get(e) {
+        ExprData::Func { name, args } => {
+            (args.len() == 1
+                && matches!(name.as_str(), "Ei" | "Ci" | "Chi" | "li")
+                && expr_is_non_finite(pool.func(&name, vec![simplify(args[0], pool).value]), pool))
+                || args.iter().any(|&a| special_singular_node(a, pool))
+        }
+        ExprData::Add(ts) | ExprData::Mul(ts) => ts.iter().any(|&t| special_singular_node(t, pool)),
+        ExprData::Pow { base, exp } => {
+            special_singular_node(base, pool) || special_singular_node(exp, pool)
+        }
+        _ => false,
+    }
+}
+
+/// `Σ cᵢ·log|wᵢ|` as a constant when every `wᵢ` is a rational multiple
+/// `qᵢ·w₀` of the first and `Σ cᵢ = 0`: then it is `Σ cᵢ·log|qᵢ|`.
+fn log_constant(terms: &[(ExprId, ExprId)], pool: &ExprPool) -> Option<ExprId> {
+    let &(_, w0) = terms.first()?;
+    let mut parts = Vec::new();
+    for (c, w) in terms {
+        let q = simplify(pool.mul(vec![*w, pool.pow(w0, pool.integer(-1_i32))]), pool).value;
+        let q = match pool.get(q) {
+            ExprData::Integer(n) => rug::Rational::from(n.0.clone()),
+            ExprData::Rational(r) => r.0.clone(),
+            _ => return None,
+        };
+        if q == 0 {
+            return None;
+        }
+        let q = q.abs();
+        if q != 1 {
+            let qe = pool.rational(q.numer().clone(), q.denom().clone());
+            parts.push(pool.mul(vec![*c, pool.func("log", vec![qe])]));
+        }
+    }
+    Some(match parts.len() {
+        0 => pool.integer(0_i32),
+        _ => simplify(pool.add(parts), pool).value,
+    })
+}
+
 /// Whether some summand of an endpoint substitution, simplified on its own, is
 /// not a finite value.  Termwise and before the summands are combined: in
 /// `Ei(0) − Ei(0)` (`F(0)` of `Ei(−x) − Ei(−2x)`) each term is `−∞` and the
 /// simplified sum is a meaningless `0`.
 fn endpoint_value_is_singular(substituted: ExprId, pool: &ExprPool) -> bool {
-    let terms = match pool.get(substituted) {
-        ExprData::Add(ts) => ts,
-        _ => vec![substituted],
-    };
-    terms
-        .into_iter()
-        .any(|t| expr_is_non_finite(t, pool) || expr_is_non_finite(simplify(t, pool).value, pool))
+    expr_is_non_finite(simplify(substituted, pool).value, pool) || singular_node(substituted, pool)
+}
+
+/// [`endpoint_value_is_singular`] on every node: each summand of every sum
+/// (wherever it is nested — `k·(Ei(log 1) − Ei(2·log 1))`) simplified on its
+/// own, and every logarithmic-singular function whose simplified argument is
+/// its singular point (`Ei(log 1)` is `Ei(0)`).
+fn singular_node(e: ExprId, pool: &ExprPool) -> bool {
+    match pool.get(e) {
+        ExprData::Add(ts) => ts
+            .iter()
+            .any(|&t| expr_is_non_finite(simplify(t, pool).value, pool) || singular_node(t, pool)),
+        ExprData::Mul(ts) => ts.iter().any(|&t| singular_node(t, pool)),
+        ExprData::Pow { base, exp } => {
+            is_zero_power_pole(simplify(base, pool).value, exp, pool)
+                || singular_node(base, pool)
+                || singular_node(exp, pool)
+        }
+        ExprData::Func { name, args } => {
+            let at_point = args.len() == 1
+                && matches!(name.as_str(), "log" | "Ei" | "Ci" | "Chi" | "li")
+                && expr_is_non_finite(pool.func(&name, vec![simplify(args[0], pool).value]), pool);
+            at_point || args.iter().any(|&a| singular_node(a, pool))
+        }
+        _ => false,
+    }
 }
 
 /// `0^e` with a literal negative exponent, integer or rational: a pole, not a
@@ -7660,6 +7848,80 @@ mod tests {
             pool.func("log", vec![pool.integer(0_i32)]),
             &pool
         ));
+    }
+
+    /// Endpoint singularities inside a product (`k·(Ei(log 1) − Ei(2·log 1))`)
+    /// are seen, and a singular endpoint whose regrouped singular part has a
+    /// limit is answered: `∫₀¹ log(x(1−x)) dx = −2` and
+    /// `∫₀¹ (eˣ − e^{−x})/x dx = 2·Shi(1)` (both answered on main by luck of
+    /// cancellation, refused after termwise checking).  Expected values by
+    /// quadrature (mpmath, 30 digits); `k`, `a` are checked at `k = a = 3`.
+    #[test]
+    fn regrouped_endpoint_limits_and_factored_singularities() {
+        let pool = p();
+        let mut syms = HashMap::new();
+        let x = pool.symbol("x", Domain::Real);
+        let k = pool.symbol("k", Domain::Positive);
+        let a = pool.symbol("a", Domain::Real);
+        for (n, s) in [("x", x), ("k", k), ("a", a)] {
+            syms.insert(n.to_string(), s);
+        }
+        let half = pool.rational(1, 2);
+        let (zero, one) = (pool.integer(0_i32), pool.integer(1_i32));
+        let at3 = |v: ExprId| {
+            let v = subs_var(
+                subs_var(v, k, pool.integer(3_i32), &pool),
+                a,
+                pool.integer(3_i32),
+                &pool,
+            );
+            crate::jit::eval_interp(simplify(v, &pool).value, &HashMap::new(), &pool)
+        };
+        // (integrand, lower, upper, value at k = a = 3, must answer)
+        let cases: [(&str, ExprId, ExprId, f64, bool); 5] = [
+            ("log(x*(1-x))", zero, one, -2.0, true),
+            ("(exp(x) - exp(-x))/x", zero, one, 2.114_501_750_751, true),
+            (
+                "k*(x - 1)/log(x)",
+                half,
+                one,
+                3.0 * 0.433_138_193_946,
+                false,
+            ),
+            (
+                "a*(x - 1)/log(x)",
+                half,
+                one,
+                3.0 * 0.433_138_193_946,
+                false,
+            ),
+            (
+                "(x - 1)/(k*log(x))",
+                half,
+                one,
+                0.433_138_193_946 / 3.0,
+                false,
+            ),
+        ];
+        for (src, lo, hi, want, must) in cases {
+            let f = crate::parse::parse(src, &pool, &mut syms).expect("parses");
+            match integrate_definite(f, x, lo, hi, &pool) {
+                Ok(v) => {
+                    let got = at3(v.value).unwrap_or_else(|| {
+                        panic!("{src}: {} does not evaluate", pool.display(v.value))
+                    });
+                    assert!(
+                        (got - want).abs() < 1e-8,
+                        "{src}: {} = {got}, want {want}",
+                        pool.display(v.value)
+                    );
+                }
+                Err(e) => {
+                    assert!(!must, "{src} must be answered: {e}");
+                    assert!(!e.is_divergent(), "{src}: {e}");
+                }
+            }
+        }
     }
 
     /// The route order is semantic (verification strength, ownership, cost of
