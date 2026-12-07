@@ -435,23 +435,29 @@ impl Lowering {
             simd,
             sqrt_inline: !profile.sqrt_call(),
             wide_sum_min_args: WIDE_SUM_MIN_ARGS,
-            scalar_entry: !(simd && profile.nodes > SCALAR_ENTRY_MAX_NODES),
+            scalar_entry: !(simd && profile.calls == 0 && profile.nodes > SCALAR_ENTRY_MAX_NODES),
         }
     }
 }
 
-/// Above this many nodes, a DAG that gets the vector column loop gets no
-/// separate one-point entry: a point is a one-point batch of the column
-/// entry, whose tail splats it into both lanes and keeps lane 0 — the same
-/// rounding, bit for bit.
+/// Above this many nodes, an **arithmetic-only** DAG (no trampoline calls)
+/// that gets the vector column loop gets no separate one-point entry: a point
+/// is a one-point batch of the column entry, whose tail splats it into both
+/// lanes and keeps lane 0 — the same rounding, bit for bit.
 ///
 /// Both entries are one large call-free block, and register allocation of
 /// such a block is superlinear in its size: compiling the scalar entry cost
-/// as much as the column entry for the 2000-term arithmetic expressions of
-/// #609 (`sqrt`-only and rational), which is why those still compiled about
-/// twice as slowly as in 3.14 while evaluating 2–3× faster. A one-point call
-/// through the column entry costs a few extra loads and a loop test, which is
-/// noise next to a function of this size.
+/// about as much as the column entry for the 2000-term arithmetic expressions
+/// of #609 (`sqrt`-only and rational), which is why those still compiled about
+/// twice as slowly as in 3.14 while evaluating 2–3× faster.
+///
+/// The price is the one-point call: it runs the two-lane body, so every
+/// operation is done on both lanes — measured +15–45% per call on those
+/// expressions (bigarith 3.9 → 5.6 µs). A DAG with trampoline calls keeps its
+/// scalar entry: in vector code each call is made once per lane, which made a
+/// one-point call +77% on an `exp`-carrying DAG, and such DAGs compile with
+/// calls splitting the block anyway. Batch evaluation never uses the scalar
+/// entry.
 pub(super) const SCALAR_ENTRY_MAX_NODES: usize = 4096;
 
 /// Call a math trampoline: directly, or once per lane in vector code (the
@@ -2084,9 +2090,6 @@ mod tests {
         }
     }
 
-    /// The benchmark-shaped expression is call-heavy: no vector loop (it
-    /// would be slower) and, being large, `sqrt` through the trampoline.
-    /// Arithmetic with the odd call keeps both.
     /// A large arithmetic DAG that gets the vector loop gets no scalar entry;
     /// a one-point call then runs as a one-point batch of the column entry
     /// and returns exactly the scalar entry's bits.
@@ -2130,6 +2133,15 @@ mod tests {
         );
         let lowering = Lowering::for_profile(&profile);
         assert_eq!(lowering.scalar_entry, !lowering.simd, "{lowering:?}");
+        // With a trampoline call in it the scalar entry stays: a one-point
+        // call of vector code would make every call on both lanes.
+        let with_call = pool.add(vec![e, pool.func("exp", vec![x])]);
+        let called = DagProfile::of(&[with_call], &xs, &pool);
+        assert!(
+            called.calls > 0 && called.nodes > SCALAR_ENTRY_MAX_NODES,
+            "{called:?}"
+        );
+        assert!(Lowering::for_profile(&called).scalar_entry);
         if !lowering.simd || !(has_hw_fma() && cfg!(target_arch = "x86_64")) {
             return;
         }
@@ -2156,6 +2168,9 @@ mod tests {
         }
     }
 
+    /// The benchmark-shaped expression is call-heavy: no vector loop (it
+    /// would be slower) and, being large, `sqrt` through the trampoline.
+    /// Arithmetic with the odd call keeps both.
     #[test]
     fn call_density_picks_the_lowering() {
         let pool = p();
