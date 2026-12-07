@@ -743,6 +743,23 @@ fn deep_expressions_expand_without_recursion() {
     assert_eq!(out, want);
 }
 
+/// The total-cap refusal itself is stack-safe: the message names the range
+/// by index and bounds, not by displaying the (possibly deep) input.
+#[test]
+fn the_work_cap_refusal_on_a_deep_input_does_not_recurse() {
+    let s = setup();
+    let p = &s.pool;
+    let body = particle(s.x, p.mul(vec![s.i, s.j]), None, p).unwrap();
+    let inner = super::super::sum::sum(body, s.j, p.integer(1), p.integer(2000), p).unwrap();
+    let mut e = super::super::sum::sum(inner, s.i, p.integer(1), p.integer(2000), p).unwrap();
+    for _ in 0..100_000 {
+        e = p.func("sin", vec![e]);
+    }
+    let err = expand_finite(e, p).unwrap_err();
+    assert_eq!(err.code(), "E-MB-009", "{err}");
+    assert!(err.to_string().contains("from 1 to 2000"), "{err}");
+}
+
 /// Free-label discovery visits each distinct node once: `eₙ₊₁ = sin eₙ + cos eₙ`
 /// at depth 40 has 2⁴⁰ paths to its leaf. The labels are those a walk of
 /// every path finds: the free `i`, not the bound `j`.

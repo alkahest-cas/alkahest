@@ -317,6 +317,16 @@ const MAX_RANGE_TERMS: i128 = 100_000;
 /// `100 000` terms whose inner body uses both indices (`Indexed(x, i·j)`) make
 /// a different inner sum for each outer term, which the memo cannot share —
 /// ten billion substitutions, each within the per-range cap.
+///
+/// The check is made when a literal range is entered, charging its own terms
+/// plus `count × m`, where `m` is the largest literal range inside its body
+/// that depends on its index ([`dependent_inner_terms`]). That is a lower
+/// bound of what the nest will produce: it takes the largest inner range, not
+/// the product over deeper levels, and an inner range whose bounds become
+/// literal only after substitution is charged when it is entered — such nests
+/// are refused part-way rather than up front. Nests of about a million terms
+/// or more are refused; the main branch expanded them (slowly), e.g.
+/// `Σᵢ Σⱼ (i + j + k)` over `1000 × 1000`, or three levels of `80 × 100 × 150`.
 const MAX_EXPANSION_TERMS: i128 = 1_000_000;
 
 /// `expr` with every `Sum` and `Product` whose bounds evaluate to integers
@@ -422,10 +432,13 @@ fn expand_finite_raw(expr: ExprId, pool: &ExprPool) -> R<ExprId> {
                             if produced.saturating_add(count.saturating_mul(inner))
                                 > MAX_EXPANSION_TERMS
                             {
+                                // Name the range by its index and bounds only:
+                                // displaying the input (or the range body)
+                                // recurses, and the input may be deep.
                                 return Err(PairSumError::ConcreteN(format!(
-                                    "expanding {} needs more than {MAX_EXPANSION_TERMS} terms \
-                                     over all its sums and products",
-                                    pool.display(expr)
+                                    "the range over {} from {a} to {b} nests ranges that \
+                                     need more than {MAX_EXPANSION_TERMS} terms in total",
+                                    pool.display(k)
                                 )));
                             }
                             let terms = (a..=b)
