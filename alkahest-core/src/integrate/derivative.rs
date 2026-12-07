@@ -37,18 +37,11 @@ fn refuse<T>(msg: impl Into<String>) -> Result<T, IntegrationError> {
     Err(IntegrationError::NotImplemented(msg.into()))
 }
 
-/// `Some(result)` when `expr` has an undefined function (or a derivative of
-/// one) of `var`.
-pub(crate) fn try_integrate(
-    ctx: &mut IntegrateCtx,
-    expr: ExprId,
-    var: ExprId,
-    pool: &ExprPool,
-) -> Option<IntResult> {
-    if var_dependent_nodes(expr, var, pool).is_empty() {
-        return None;
-    }
-    Some(integrate_undefined(ctx, expr, var, pool))
+/// Whether this route owns `expr`: it has an undefined function (or a
+/// derivative of one) of `var`, and [`integrate_undefined`]'s verdict on it is
+/// final.
+pub(crate) fn owns(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
+    !var_dependent_nodes(expr, var, pool).is_empty()
 }
 
 /// Definite integral `∫_lower^upper expr d var` of an integrand with an
@@ -103,7 +96,7 @@ fn d(e: ExprId, var: ExprId, pool: &ExprPool) -> Option<ExprId> {
         .map(|r| simplify(r.value, pool).value)
 }
 
-fn integrate_undefined(
+pub(crate) fn integrate_undefined(
     ctx: &mut IntegrateCtx,
     expr: ExprId,
     var: ExprId,
