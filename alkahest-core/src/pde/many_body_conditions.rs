@@ -330,10 +330,17 @@ pub fn many_body_conditions(
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
+        let shown = format!("{}^{}", pool.display(base), pool.display(lam));
         if labels.len() != 2 {
+            if !labels.is_empty() {
+                out.push(cond(
+                    "coincidence",
+                    "not_analysed",
+                    format!("pair factor {shown}: not of the form g(x_i - x_j) of two particle coordinates; its behaviour at coincidences is not analysed"),
+                ));
+            }
             continue;
         }
-        let shown = format!("{}^{}", pool.display(base), pool.display(lam));
         if sys.dim > 1 {
             out.push(cond(
                 "coincidence",
@@ -351,7 +358,17 @@ pub fn many_body_conditions(
         let g = crate::kernel::subs::subs(inner, &m, pool);
         let mut at0 = HashMap::new();
         at0.insert(t, pool.integer(0));
-        if !is_zero(crate::kernel::subs::subs(g, &at0, pool), pool) {
+        let g0 = crate::kernel::subs::subs(g, &at0, pool);
+        if !is_zero(g0, pool) {
+            // a base proved non-zero at coincidence needs no item; one that
+            // is merely not proved zero is reported, not dropped
+            if !proved_nonzero(g0, pool) {
+                out.push(cond(
+                    "coincidence",
+                    "not_analysed",
+                    format!("pair factor {shown}: whether its base vanishes at coincidences could not be decided; its behaviour there is not analysed"),
+                ));
+            }
             continue;
         }
         let Some(order) = vanishing_order(g, t, pool) else {

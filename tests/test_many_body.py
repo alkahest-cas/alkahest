@@ -538,3 +538,18 @@ def test_coincidence_order_and_sign(S):
         if c["kind"] == "coincidence"
     ]
     assert st == ["sectors_only"]
+
+
+def test_unreadable_pair_factors_are_reported_not_dropped(S):
+    xi, xj = S.X(S.i), S.X(S.j)
+    om = ak.exp(-akx.Sum(xi**2, S.i, 1, S.N) / 2)
+    for body in (
+        ak.abs((xi - xj) ** S.p.rational(1, 3)) ** 3,
+        ak.abs(xi - xj) ** S.p.rational(9, 2),
+        ak.sqrt(ak.abs(xi - xj)) ** 3,
+    ):
+        psi = akx.pair_product(body, S.i, S.j, S.N) * om
+        items = akx._many_body._native._mb_conditions(psi, S.p.integer(0), S.x, S.N, 1)
+        st = [c["status"] for c in items if c["kind"] == "coincidence"]
+        assert len(st) == 1, (body, items)
+        assert st[0] in ("proved", "sectors_only", "not_analysed")
