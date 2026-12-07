@@ -19,9 +19,6 @@ import Alkahest.Kernel.Rel
 
 namespace Alkahest.Kernel
 
-/-- A cofactor: terms `(monomial, numerator, denominator)`. -/
-abbrev Cof := List (Mono × Int × Nat)
-
 /-- The polynomial of a cofactor. -/
 def Cof.toPoly (c : Cof) : Poly := Poly.ofTerms (c.map fun t => (t.1, mkRat t.2.1 t.2.2))
 
@@ -37,14 +34,36 @@ def relPoly (NT : NTable) (r : Rel) : Option Poly :=
   | some p, some q => some (Poly.sub p q)
   | _, _ => none
 
-/-- `Σ cᵢ·gᵢ`. -/
+/-- The cofactors certifying a congruence's argument equality (`[]` for other relations). -/
+def Rel.cofs : Rel → List Cof
+  | .congr _ _ _ cs => cs
+  | _ => []
+
+/-- A congruence `f a = f b` is admissible when `a - b` is the combination `s` of the
+relations after it; every other relation is. -/
+def congrOk (NT : NTable) (r : Rel) (s : Option Poly) : Bool :=
+  match r with
+  | .congr _ a b _ =>
+    match norm NT a, norm NT b, s with
+    | some p, some q, some s => (Poly.sub (Poly.sub p q) s).isEmpty
+    | _, _, _ => false
+  | _ => true
+
+/-- `Σ cᵢ·gᵢ` (missing trailing cofactors are `0`). -/
 def combo (NT : NTable) : List Rel → List Cof → Option Poly
   | [], _ => some []
-  | _ :: _, [] => none
+  | _ :: _, [] => some []
   | r :: rs, c :: cs =>
     match relPoly NT r, combo NT rs cs with
     | some g, some s => some (Poly.add (Poly.mulS c.toPoly g) s)
     | _, _ => none
+
+/-- Every congruence is certified by the relations *after* it, so the certified equalities
+are well founded. Each one's combination is computed once; for other relations the
+(lazily evaluated) combination is never forced. -/
+def congrsOk (NT : NTable) : List Rel → Bool
+  | [] => true
+  | r :: rs => congrOk NT r (combo NT rs r.cofs) && congrsOk NT rs
 
 /-- Side conditions of all relations. -/
 def relConds : List Rel → List Cond
@@ -57,6 +76,7 @@ def checkEq (H : List Cond) (lhs rhs : AExpr) (w : Witness) : Bool :=
   match buildNT w.atoms with
   | none => false
   | some NT =>
+    congrsOk NT w.rels &&
     match norm NT lhs, norm NT rhs, combo NT w.rels w.cofs with
     | some p, some q, some s => (Poly.sub (Poly.sub p q) s).isEmpty
     | _, _, _ => false
@@ -69,18 +89,20 @@ theorem relConds_mem {r : Rel} {c : Cond} : ∀ {rs : List Rel}, r ∈ rs → c 
     · simp [relConds, hc]
     · simp [relConds, relConds_mem h hc]
 
+/-- Every relation of a list holds at `ρ`. -/
+def RelsHold (ρ : List ℝ) (rs : List Rel) : Prop := ∀ r ∈ rs, r.lhs.eval ρ = r.rhs.eval ρ
+
 theorem combo_sound {ρ vals : List ℝ} {NT : NTable} (hG : Good ρ vals NT) :
-    ∀ {rs : List Rel} {cs : List Cof} {s : Poly}, (∀ c ∈ relConds rs, c.holds ρ) →
+    ∀ {rs : List Rel} {cs : List Cof} {s : Poly}, RelsHold ρ rs →
       combo NT rs cs = some s → s.eval vals = 0
   | [], _, s, _, h => by simp [combo] at h; subst h; rfl
-  | _ :: _, [], _, _, h => by simp [combo] at h
-  | r :: rs, c :: cs, s, hc, h => by
+  | _ :: _, [], _, _, h => by simp [combo] at h; subst h; rfl
+  | r :: rs, c :: cs, s, hR, h => by
     unfold combo at h
     split at h
     · rename_i g s' hg hs
       simp at h; subst h
-      have hr : r.lhs.eval ρ = r.rhs.eval ρ :=
-        Rel.sound ρ r fun d hd => hc d (relConds_mem (List.mem_cons_self) hd)
+      have hr : r.lhs.eval ρ = r.rhs.eval ρ := hR r List.mem_cons_self
       have hg0 : g.eval vals = 0 := by
         unfold relPoly at hg
         split at hg
@@ -89,9 +111,39 @@ theorem combo_sound {ρ vals : List ℝ} {NT : NTable} (hG : Good ρ vals NT) :
           rw [Poly.eval_sub, norm_sound hG hp, norm_sound hG hq, hr, sub_self]
         · simp at hg
       have hs0 : s'.eval vals = 0 :=
-        combo_sound hG (fun d hd => hc d (by simp [relConds, hd])) hs
+        combo_sound hG (fun r' hr' => hR r' (List.mem_cons_of_mem _ hr')) hs
       rw [Poly.eval_add, Poly.eval_mulS, hg0, hs0]; ring
     · simp at h
+
+/-- The relations hold under their side conditions, each congruence by the ones after it. -/
+theorem congrsOk_sound {ρ vals : List ℝ} {NT : NTable} (hG : Good ρ vals NT) :
+    ∀ {rs : List Rel}, (∀ c ∈ relConds rs, c.holds ρ) → congrsOk NT rs = true → RelsHold ρ rs
+  | [], _, _ => by intro r hr; simp at hr
+  | r :: rs, hc, h => by
+    simp only [congrsOk, Bool.and_eq_true] at h
+    obtain ⟨hk, h⟩ := h
+    have hR : RelsHold ρ rs :=
+      congrsOk_sound hG (fun d hd => hc d (by simp [relConds, hd])) h
+    -- a congruence's argument equality, from the relations after it
+    have hcg : ∀ f a b ds, r = .congr f a b ds → a.eval ρ = b.eval ρ := by
+      intro f a b ds hr
+      subst hr
+      simp only [congrOk, Rel.cofs] at hk
+      split at hk
+      · rename_i p q t hp hq ht
+        have h0 : Poly.sub (Poly.sub p q) t = [] := List.isEmpty_iff.1 hk
+        have := congrArg (Poly.eval vals) h0
+        rw [Poly.eval_sub, Poly.eval_sub, norm_sound hG hp, norm_sound hG hq,
+          combo_sound hG hR ht] at this
+        simp at this
+        linarith
+      · simp at hk
+    have hr : r.lhs.eval ρ = r.rhs.eval ρ :=
+      Rel.sound ρ r (fun d hd => hc d (relConds_mem List.mem_cons_self hd)) hcg
+    intro r' hr'
+    rcases List.mem_cons.1 hr' with rfl | hr'
+    · exact hr
+    · exact hR r' hr'
 
 theorem checkEq_sound {H : List Cond} {lhs rhs : AExpr} {w : Witness}
     (h : checkEq H lhs rhs w = true) (ρ : List ℝ) (hH : HoldsAll ρ H) :
@@ -104,12 +156,15 @@ theorem checkEq_sound {H : List Cond} {lhs rhs : AExpr} {w : Witness}
   · simp at h
   · rename_i NT hNT
     have hG := buildNT_good (ρ := ρ) hNT
+    simp only [Bool.and_eq_true] at h
+    obtain ⟨hk, h⟩ := h
+    have hR := congrsOk_sound hG hrc hk
     split at h
     · rename_i p q s hp hq hs
       have h0 : Poly.sub (Poly.sub p q) s = [] := List.isEmpty_iff.1 h
       have := congrArg (Poly.eval (atomVals ρ w.atoms)) h0
       rw [Poly.eval_sub, Poly.eval_sub, norm_sound hG hp, norm_sound hG hq,
-        combo_sound hG hrc hs] at this
+        combo_sound hG hR hs] at this
       simp at this
       linarith
     · simp at h
