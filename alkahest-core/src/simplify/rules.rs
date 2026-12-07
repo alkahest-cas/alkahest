@@ -1665,7 +1665,12 @@ impl RewriteRule for MergeSymbolicPowers {
                 .iter()
                 .enumerate()
                 .any(|(j, &(c, _))| j != i && c == b);
-            if repeated && !is_zero(b, pool) && !pool.has_non_finite(b) {
+            // `x^(∞·x) · x^(−∞·x)` is not `x^0`: an exponent that may be
+            // non-finite keeps that base's factors apart.
+            let finite_exponents = !split
+                .iter()
+                .any(|&(c, f)| c == b && f.is_some_and(|f| pool.has_non_finite(f)));
+            if repeated && finite_exponents && !is_zero(b, pool) && !pool.has_non_finite(b) {
                 merge.push(b);
             }
         }
@@ -3292,6 +3297,12 @@ mod tests {
         let inf = pool.pos_infinity();
         assert!(MergeSymbolicPowers
             .apply(pool.mul(vec![pool.pow(inf, a), inf]), &pool)
+            .is_none());
+        // A non-finite exponent: `x^(∞·x) · x^(−∞·x)` stays apart.
+        let ix = pool.mul(vec![inf, x]);
+        let nix = pool.mul(vec![pool.integer(-1), inf, x]);
+        assert!(MergeSymbolicPowers
+            .apply(pool.mul(vec![pool.pow(x, ix), pool.pow(x, nix)]), &pool)
             .is_none());
     }
 
