@@ -580,7 +580,7 @@ g = rayleigh_bound(
     [x1, y1, z1, x2, y2, z2],
     v_cart,
 )
-print(g.tier, g.upper)         # exact -2.2969...: 3a - 8 sqrt(2a/pi) + 2 sqrt(a/pi)
+print(g.tier, g.upper)         # exact -2.27027...: 3a - 8 sqrt(2a/pi) + 2 sqrt(a/pi)
 ```
 
 **Validated quadrature.** On the whole space the integrand is not truncated:
@@ -691,7 +691,7 @@ energy; the interval is `[Temple, Rayleigh]` unless marked.
 | Helium | `e^{−2(r₁+r₂)}` | `−2.903724…` | `[−7.1667, −2.75]` | exact, `ε₁ = −5/2` derived |
 | Helium | `e^{−27/16 (r₁+r₂)}` | `−2.903724…` | `[−4.1628, −2.84765625]` | exact, `ε₁ = −2.16539` (Bazley) |
 | Helium, Eckart `(109/50, 119/100)` | `e^{−a r₁ − b r₂} + e^{−b r₁ − a r₂}` | `−2.903724…` | `[−3.5819, −2.87566]` | exact (logs, `Li₂`), `ε₁` Bazley |
-| Helium, Cartesian | `e^{−3/5 (r₁² + r₂²)}`, Rayleigh only | `−2.903724…` | `≤ −2.2969` | exact (Boys functions) |
+| Helium, Cartesian | `e^{−3/5 (r₁² + r₂²)}`, Rayleigh only | `−2.903724…` | `≤ −2.27027` | exact (Boys functions) |
 | Helium | `(1 + 3r₁₂/10) e^{−37/20 (r₁+r₂)}` | `−2.903724…` | `[−3.2809, −2.88990]` | exact, `ε₁ = −5/2` derived |
 | Hooke's atom, `ω = 1/2` | `(1 + r₁₂/2) e^{−(r₁²+r₂²)/4}` (exact) | `2` | `[2, 2]` | exact (c.m. + relative) |
 | Calogero–Moser, `N = 3`, `λ = 2` | Jastrow × `e^{−Σx²/2}` (exact) | `15/2` | `[15/2, 15/2]` | exact, `ε₁ = E₀ + ω` supplied |
