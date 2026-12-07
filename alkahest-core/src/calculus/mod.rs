@@ -12,6 +12,7 @@ pub mod multilimit;
 pub mod opaque;
 pub mod puiseux;
 pub mod series;
+pub(crate) mod singular_points;
 pub mod singularity;
 mod tps;
 pub(crate) mod trig_pole;

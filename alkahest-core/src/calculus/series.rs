@@ -993,44 +993,24 @@ fn coefficient_is_indeterminate(expr: ExprId, pool: &ExprPool) -> bool {
         || has_pole_value(expr, pool)
 }
 
-/// True when some subtree is a special function **at one of its poles** —
-/// `ζ(1)`, `ζ′(1)`, `ζ(1, a)`, `Γ(−2)`, `ψ(0)`, `ψ⁽ⁿ⁾(−1)`, `log Γ(0)`,
-/// `Li_s(1)` for `s ≤ 1`, `Y_ν(0)`, `K_ν(0)`, `H_ν(0)`. The specfun constructors refuse these (`E-SPECFN-006`),
+/// True when some subtree is a special function **at one of its poles** or
+/// logarithmic singularities — `ζ(1)`, `ζ′(1)`, `ζ(1, a)`, `Γ(−2)`, `ψ(0)`,
+/// `ψ⁽ⁿ⁾(−1)`, `log Γ(0)`, `Li_s(1)` for `s ≤ 1`, `Y_ν(0)`, `K_ν(0)`, `H_ν(0)`,
+/// `Ei(0)`, `li(1)`, `atanh(1)` (the table is [`super::singular_points`]). The specfun constructors refuse these (`E-SPECFN-006`),
 /// but the Taylor route builds the node directly: substituting the expansion
 /// point `s = 1` into the derivatives of `ζ(s)` gave
 /// `ζ(1) + (s−1)·ζ′(1) + O((s−1)²)`, a Taylor formula about a point that has no
 /// Taylor expansion, presented as the answer. A pole value is not a number, so
 /// a coefficient carrying one is indeterminate and the series refuses.
 fn has_pole_value(expr: ExprId, pool: &ExprPool) -> bool {
-    use crate::orthopoly::rational_literal;
-    let lit = |e: ExprId| rational_literal(pool, e);
-    let nonpos_int = |e: ExprId| lit(e).is_some_and(|q| *q.denom() == 1 && q <= 0);
+    use super::singular_points::{has_table_entry, is_singular_point, ArgValue};
     match pool.get(expr) {
         ExprData::Func { name, args } => {
-            let here = match (name.as_str(), args.as_slice()) {
-                ("zeta" | "zeta_prime", [s]) => lit(*s).is_some_and(|q| q == 1),
-                ("zeta_deriv", [_, s]) => lit(*s).is_some_and(|q| q == 1),
-                ("hurwitz_zeta", [s, a]) => {
-                    lit(*s).is_some_and(|q| q == 1) || (nonpos_int(*a) && lit(*s).is_none())
-                }
-                ("gamma" | "digamma" | "trigamma" | "loggamma", [x]) => nonpos_int(*x),
-                ("polygamma", [_, x]) => nonpos_int(*x),
-                // Y, K, H and spherical y are singular at the origin (a pole,
-                // or a logarithm for order 0); J, I at a negative non-integer
-                // order.
-                ("bessel_y" | "bessel_k" | "hankel1" | "hankel2" | "spherical_yn", [_, x]) => {
-                    lit(*x).is_some_and(|q| q == 0)
-                }
-                ("bessel_j" | "bessel_i", [nu, x]) => {
-                    lit(*x).is_some_and(|q| q == 0)
-                        && lit(*nu).is_some_and(|q| q < 0 && *q.denom() != 1)
-                }
-                ("polylog", [s, z]) => {
-                    lit(*z).is_some_and(|q| q == 1) && lit(*s).is_some_and(|q| q <= 1)
-                }
-                _ => false,
-            };
-            here || args.iter().any(|&a| has_pole_value(a, pool))
+            (has_table_entry(&name) && {
+                let values: Vec<ArgValue> =
+                    args.iter().map(|&a| ArgValue::literal(a, pool)).collect();
+                is_singular_point(&name, &values)
+            }) || args.iter().any(|&a| has_pole_value(a, pool))
         }
         ExprData::Add(xs) | ExprData::Mul(xs) => xs.iter().any(|&x| has_pole_value(x, pool)),
         ExprData::Pow { base, exp } => has_pole_value(base, pool) || has_pole_value(exp, pool),
@@ -1069,8 +1049,10 @@ fn has_non_finite_constant(expr: ExprId, pool: &ExprPool) -> bool {
 /// value, and IEEE arithmetic can turn the singularity into a finite number on
 /// the way up: `2·log(0)⁻¹` is `−0.0`, `(−2·asin(0)⁻¹)⁻¹` is `−0.0`. Both were
 /// accepted as coefficients (`x²/log x` returned a series). This looks at the
-/// singular nodes themselves. Only a negative-power or `log` node costs an
-/// evaluation, and the walk allocates nothing, so an ordinary coefficient
+/// singular nodes themselves — including a head at one of its singular points
+/// ([`super::singular_points`]): `Ei(2·log 1) − Ei(log 1)` is a coefficient
+/// `simplify` folds to `0`. Only a negative-power node, or a head in that
+/// table, costs an evaluation, and the walk allocates nothing, so an ordinary coefficient
 /// (`sin`/`cos` of `0`) costs one traversal — this runs on every raw Taylor
 /// coefficient.
 fn has_singular_node(expr: ExprId, pool: &ExprPool) -> bool {
@@ -1094,6 +1076,9 @@ fn has_singular_node(expr: ExprId, pool: &ExprPool) -> bool {
         }
         ExprData::Func { name, args } => {
             (name == "log" && args.len() == 1 && is_zero_constant(args[0], pool))
+                || super::singular_points::lands_on_singularity(&name, &args, |a| {
+                    super::singular_points::ArgValue::closed(a, pool)
+                })
                 || args.iter().any(|&a| has_singular_node(a, pool))
         }
         ExprData::Add(xs) | ExprData::Mul(xs) => xs.iter().any(|&x| has_singular_node(x, pool)),
@@ -1602,8 +1587,10 @@ fn taylor_coefficients(
         let ev = subs(cur, &mapping, pool);
         // Syntactic and singular-node checks only: a whole-tree numeric
         // evaluation here doubled the cost of every ordinary expansion, and
-        // the forms `simplify` launders are exactly a negative power or `log`
-        // of a closed zero, which these see without evaluating anything else.
+        // the forms `simplify` launders are a negative power or `log` of a
+        // closed zero, or a head at one of its singular points (`Ei(0) −
+        // Ei(0) ↦ 0`), which these see by evaluating only the arguments of
+        // the heads in [`super::singular_points`].
         if has_singular_node(ev, pool) {
             // The derivative is singular *in form* at the point. `simplify`
             // is free to launder that into a number — `(−2·0⁻¹)⁻¹ ↦ 0` by the
