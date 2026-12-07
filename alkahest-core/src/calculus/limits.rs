@@ -4876,4 +4876,28 @@ mod parameter_base_power_tests {
             );
         }
     }
+
+    /// `x · x^(x−1)`, the derivative of `x^x` as the power rule writes it,
+    /// now merges to `x^x` (`simplify::rules::MergeSymbolicPowers`), so
+    /// `lim_{x→0⁺} (x^x − 1)/x` — L'Hôpital's `x^x·(log x + 1)` — is `−∞`
+    /// (`x^x − 1 ~ x·log x`). It used to exhaust the refinement depth
+    /// (`E-LIMIT-004`).
+    #[test]
+    fn x_to_the_x_minus_one_over_x_at_zero() {
+        let pool = ExprPool::new();
+        let x = pool.symbol("x", Domain::Real);
+        let xx = pool.pow(x, x);
+        let e = pool.mul(vec![
+            pool.add(vec![xx, pool.integer(-1)]),
+            pool.pow(x, pool.integer(-1)),
+        ]);
+        let l = limit(e, x, pool.integer(0), LimitDirection::Plus, &pool).unwrap();
+        assert!(is_neg_infinity(l, &pool), "{}", pool.display(l));
+        let merged = simplify(
+            pool.mul(vec![x, pool.pow(x, pool.add(vec![x, pool.integer(-1)]))]),
+            &pool,
+        )
+        .value;
+        assert_eq!(merged, xx, "{}", pool.display(merged));
+    }
 }

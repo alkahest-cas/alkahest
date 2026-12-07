@@ -1,8 +1,8 @@
 use super::idmap::IdMap;
 use super::rules::{
     AddZero, CanonicalOrder, ConstFold, DivSelf, ExpandMul, ExpandPow, FlattenAdd, FlattenMul,
-    MulOne, MulZero, NegateAdd, PowOne, PowZero, PrimitiveFold, RewriteRule, SqrtEvenPower,
-    SqrtInteger, SubSelf,
+    MergeSymbolicPowers, MulOne, MulZero, NegateAdd, PowOne, PowZero, PrimitiveFold, RewriteRule,
+    SqrtEvenPower, SqrtInteger, SubSelf,
 };
 use super::rulesets::PatternRuleSet;
 use crate::deriv::log::{DerivationLog, DerivedExpr, RewriteStep};
@@ -74,6 +74,7 @@ pub fn rules_for_config(config: &SimplifyConfig) -> Vec<Box<dyn RewriteRule>> {
         Box::new(SqrtInteger),
         Box::new(SubSelf),
         Box::new(DivSelf),
+        Box::new(MergeSymbolicPowers),
         Box::new(CanonicalOrder),
         // Last on purpose. `apply_rules` restarts from the first rule after
         // every firing, so a rule's position is how often it is *tried*, not
