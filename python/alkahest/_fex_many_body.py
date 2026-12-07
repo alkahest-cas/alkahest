@@ -677,10 +677,21 @@ def _radical_constant(g: Any, coords: list[Any], pool: Any) -> Fraction | None:
 
     atoms: dict[Any, Any] = {}
 
+    from ._fex_expr import _symbols_in
+
+    # fresh names: never one of g's own symbols
+    taken = {str(sym) for sym in _symbols_in(g)}
+
     def atom(q: Any) -> Any:
         key = _ak.expand(q)
         if key not in atoms:
-            atoms[key] = pool.symbol(f"rho_sqrt_reduce_{len(atoms)}", "positive")
+            k = len(atoms)
+            name = f"__rho_sqrt_reduce_{k}"
+            while name in taken:
+                k += 1000
+                name = f"__rho_sqrt_reduce_{k}"
+            taken.add(name)
+            atoms[key] = pool.symbol(name, "positive")
         return atoms[key]
 
     def f(node: Any, kids: list) -> Any:
