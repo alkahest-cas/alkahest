@@ -223,8 +223,8 @@ fn positive_condition(v: ExprId, pool: &ExprPool) -> Result<Option<SideCondition
 }
 
 fn divergent(v: ExprId, pool: &ExprPool) -> IntegrationError {
-    IntegrationError::NotImplemented(format!(
-        "divergent integral: the convergence condition {} > 0 does not hold",
+    IntegrationError::divergent(format!(
+        "the convergence condition {} > 0 does not hold",
         pool.display(v)
     ))
 }
@@ -564,6 +564,7 @@ fn incomplete_gamma(expr: ExprId, var: ExprId, lo: ExprId, hi: ExprId, pool: &Ex
     if terms.iter().all(|t| t.k == 1 && is_nonneg_int(t.p, pool)) {
         return None;
     }
+    let single = terms.len() == 1;
     let mut conds = Vec::new();
     let mut parts = Vec::new();
     for t in terms {
@@ -579,7 +580,22 @@ fn incomplete_gamma(expr: ExprId, var: ExprId, lo: ExprId, hi: ExprId, pool: &Ex
             match positive_condition(s, pool) {
                 Ok(Some(c)) => conds.push(c),
                 Ok(None) => {}
-                Err(bad) => return Some(Err(divergent(bad, pool))),
+                // One term diverging at 0 proves the integral diverges only
+                // when it is the whole integrand: in a sum the terms'
+                // singularities can cancel (`∫₀^∞ (e^{−x} − e^{−2x})/x dx =
+                // log 2`).  Then this route refuses — without the divergence
+                // claim, and without handing the sum to the FTC path, whose
+                // termwise `Γ(0, …)`/`Ei(0)` endpoint values cancel to a
+                // wrong finite number.
+                Err(bad) if single => return Some(Err(divergent(bad, pool))),
+                Err(bad) => {
+                    return Some(Err(IntegrationError::NotImplemented(format!(
+                        "a term of this sum fails the convergence condition {} > 0 at 0, \
+                         but the terms' singularities may cancel, so nothing is concluded \
+                         about the integral; declining",
+                        pool.display(bad)
+                    ))))
+                }
             }
         }
         let at = |b: ExprId| simp(pool.mul(vec![t.rate, pool.pow(b, kk)]), pool);

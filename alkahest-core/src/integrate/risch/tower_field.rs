@@ -24,6 +24,7 @@
 //! denominators).  The end-to-end integrator that drives it lives in
 //! [`super::tower_integrate`].
 
+use crate::integrate::linear_q;
 use rug::Rational;
 
 use super::alg_field::{RatFn, RationalFunctionField};
@@ -567,7 +568,12 @@ fn solve_with_denominator<F: CoeffField<Elem = TExpr>>(
     }
 
     let (matrix, rhs) = extract_linear_system(&cols, c)?;
-    let sol = gauss_solve(matrix, rhs, basis.len())?;
+    let sol = match linear_q::solve(matrix, rhs, basis.len(), || budget_tripped().then_some(())) {
+        linear_q::QSolve::Solved(sol) => sol,
+        // Neither is a statement about the equation here: the ansatz is a
+        // search, and its callers read `None` as "no solution found".
+        linear_q::QSolve::Inconsistent | linear_q::QSolve::Stopped(()) => return None,
+    };
 
     // Reconstruct v = Σ solⱼₖ (xᵏ tʲ / D).
     let mut v = field.zero();
@@ -667,62 +673,6 @@ fn extract_linear_system(
         }
     }
     Some((matrix, rhs))
-}
-
-/// Solve `M·x = b` over ℚ by Gauss–Jordan elimination, returning a particular
-/// solution (free variables set to 0) or `None` if inconsistent.
-fn gauss_solve(
-    mut m: Vec<Vec<Rational>>,
-    mut b: Vec<Rational>,
-    ncols: usize,
-) -> Option<Vec<Rational>> {
-    let nrows = m.len();
-    let mut pivot_row_of_col: Vec<Option<usize>> = vec![None; ncols];
-    let mut row = 0usize;
-    for col in 0..ncols {
-        if row >= nrows {
-            break;
-        }
-        if budget_tripped() {
-            return None;
-        }
-        let Some(sel) = (row..nrows).find(|&r| m[r][col] != 0) else {
-            continue;
-        };
-        m.swap(row, sel);
-        b.swap(row, sel);
-        let piv = m[row][col].clone();
-        for v in m[row].iter_mut() {
-            *v = v.clone() / piv.clone();
-        }
-        b[row] = b[row].clone() / piv.clone();
-        let pivot_row = m[row].clone();
-        let pivot_b = b[row].clone();
-        for r in 0..nrows {
-            if r != row && m[r][col] != 0 {
-                let factor = m[r][col].clone();
-                for (dst, pv) in m[r].iter_mut().zip(pivot_row.iter()) {
-                    *dst -= factor.clone() * pv.clone();
-                }
-                b[r] -= factor * pivot_b.clone();
-            }
-        }
-        pivot_row_of_col[col] = Some(row);
-        row += 1;
-    }
-    // Consistency: an all-zero row with nonzero rhs ⇒ no solution.
-    for r in 0..nrows {
-        if m[r].iter().all(|v| *v == 0) && b[r] != 0 {
-            return None;
-        }
-    }
-    let mut x = vec![Rational::from(0); ncols];
-    for (col, pr) in pivot_row_of_col.iter().enumerate() {
-        if let Some(r) = pr {
-            x[col] = b[*r].clone();
-        }
-    }
-    Some(x)
 }
 
 // ===========================================================================
@@ -949,7 +899,12 @@ fn solve_coupled_with_denominator<F: CoeffField<Elem = TExpr>>(
     }
 
     let (matrix, rhs) = extract_linear_system_coupled(&cols, g, n)?;
-    let sol = gauss_solve(matrix, rhs, basis.len())?;
+    let sol = match linear_q::solve(matrix, rhs, basis.len(), || budget_tripped().then_some(())) {
+        linear_q::QSolve::Solved(sol) => sol,
+        // Neither is a statement about the equation here: the ansatz is a
+        // search, and its callers read `None` as "no solution found".
+        linear_q::QSolve::Inconsistent | linear_q::QSolve::Stopped(()) => return None,
+    };
 
     // Reconstruct u = Σ solᵢ · elemᵢ (each contributes to one component).
     let mut u = vec![field.zero(); n];

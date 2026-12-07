@@ -13,6 +13,7 @@ mod exp_log_normal;
 mod exp_subst;
 mod feynman;
 pub mod gate;
+mod linear_q;
 pub mod norman;
 mod piecewise;
 mod prenorm;

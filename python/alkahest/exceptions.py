@@ -11,8 +11,8 @@ Canonical code ranges — authoritative source is ``alkahest_core::errors::codes
 
     E-POLY-001 … E-POLY-010    ConversionError (001–007), FactorError (008–010)
     E-DIFF-001 … E-DIFF-004    DiffError  (003-004 = forward-mode variants)
-    E-INT-001  … E-INT-004     IntegrationError  (004 = proven non-elementary —
-                                 a verdict, not a refusal)
+    E-INT-001  … E-INT-005     IntegrationError  (004 = proven non-elementary,
+                                 005 = proven divergent — verdicts, not refusals)
     E-MAT-001  … E-MAT-004     MatrixError  (004 = a determinant whose vanishing
                                  could be proven neither way)
     E-LINALG-001 … E-LINALG-011 LinearAlgebraError (subclass of MatrixError;
