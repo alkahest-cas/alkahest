@@ -58,6 +58,43 @@ use std::sync::OnceLock;
 // tree-walking interpreters below.
 // ---------------------------------------------------------------------------
 
+/// The unary functions the LLVM backend lowers, with the symbol each call
+/// compiles to: an LLVM intrinsic where there is one, else the libm function
+/// the JIT execution engine resolves.
+///
+/// Not feature-gated: it is the backend's lowering table, and
+/// [`Capabilities::LOWER_LLVM`](crate::primitive::Capabilities::LOWER_LLVM)
+/// is read from it whether or not this build includes the backend (see
+/// [`llvm_jit_available`]).
+pub(crate) const LLVM_UNARY: &[(&str, &str)] = &[
+    ("sin", "llvm.sin.f64"),
+    ("cos", "llvm.cos.f64"),
+    ("exp", "llvm.exp.f64"),
+    ("log", "llvm.log.f64"),
+    ("sqrt", "llvm.sqrt.f64"),
+    ("abs", "llvm.fabs.f64"),
+    ("floor", "llvm.floor.f64"),
+    ("ceil", "llvm.ceil.f64"),
+    ("round", "llvm.round.f64"),
+    ("sinh", "sinh"),
+    ("cosh", "cosh"),
+    ("tanh", "tanh"),
+    ("asin", "asin"),
+    ("acos", "acos"),
+    ("atan", "atan"),
+    ("asinh", "asinh"),
+    ("acosh", "acosh"),
+    ("atanh", "atanh"),
+];
+
+/// The [`LLVM_UNARY`] symbol for `name`.
+pub(crate) fn llvm_unary_symbol(name: &str) -> Option<&'static str> {
+    LLVM_UNARY
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|&(_, sym)| sym)
+}
+
 /// Returns a lazily-initialised, process-wide [`PrimitiveRegistry`].
 ///
 /// `eval_interp` and the snapshot interpreter dispatch every `Func { name,
@@ -2681,31 +2718,8 @@ mod llvm_backend {
                 let a = *values
                     .get(&args[0])
                     .ok_or_else(|| JitError::CompilationFailed("missing arg".to_string()))?;
-                let intrinsic_name = match name.as_str() {
-                    "sin" => "llvm.sin.f64",
-                    "cos" => "llvm.cos.f64",
-                    "exp" => "llvm.exp.f64",
-                    "log" => "llvm.log.f64",
-                    "sqrt" => "llvm.sqrt.f64",
-                    "abs" => "llvm.fabs.f64",
-                    "floor" => "llvm.floor.f64",
-                    "ceil" => "llvm.ceil.f64",
-                    "round" => "llvm.round.f64",
-                    // No dedicated LLVM intrinsic; declared as external libm
-                    // calls resolved by the JIT execution engine.
-                    "sinh" => "sinh",
-                    "cosh" => "cosh",
-                    "tanh" => "tanh",
-                    "asin" => "asin",
-                    "acos" => "acos",
-                    "atan" => "atan",
-                    "asinh" => "asinh",
-                    "acosh" => "acosh",
-                    "atanh" => "atanh",
-                    other => {
-                        return Err(JitError::UnsupportedNode(format!("function '{other}'")));
-                    }
-                };
+                let intrinsic_name = llvm_unary_symbol(&name)
+                    .ok_or_else(|| JitError::UnsupportedNode(format!("function '{name}'")))?;
                 let f = get_intrinsic(module, ctx, intrinsic_name, &[f64_type.into()], f64_type);
                 let result = builder
                     .build_call(f, &[a.into()], "fcall")

@@ -1025,59 +1025,18 @@ fn unicode_func_prec(name: &str) -> i32 {
     }
 }
 
+/// The operator name of a plain call: the primitive's
+/// [`latex_head`](crate::primitive::Primitive::latex_head), else
+/// `\operatorname{name}`.
 fn latex_func_name(name: &str) -> String {
-    match name {
-        "sin" => r"\sin".into(),
-        "cos" => r"\cos".into(),
-        "tan" => r"\tan".into(),
-        "sinh" => r"\sinh".into(),
-        "cosh" => r"\cosh".into(),
-        "tanh" => r"\tanh".into(),
-        "asin" => r"\arcsin".into(),
-        "acos" => r"\arccos".into(),
-        "atan" => r"\arctan".into(),
-        "asinh" => r"\operatorname{arsinh}".into(),
-        "acosh" => r"\operatorname{arcosh}".into(),
-        "atanh" => r"\operatorname{artanh}".into(),
-        "log" => r"\ln".into(),
-        "sign" => r"\operatorname{sign}".into(),
-        "round" => r"\operatorname{round}".into(),
-        "erf" => r"\operatorname{erf}".into(),
-        "erfc" => r"\operatorname{erfc}".into(),
-        "gamma" => r"\Gamma".into(),
-        "digamma" => r"\psi".into(),
-        "lambert_w" => r"W".into(),
-        "lambert_wm1" => r"W_{-1}".into(),
-        "bessel_j0" => r"J_0".into(),
-        "bessel_j1" => r"J_1".into(),
-        // Exponential-integral family. `\operatorname` (not `\mathrm`)
-        // because these are function names, and upright either way; the
-        // fallback arm below would produce the same text, but pinning them
-        // here keeps them from drifting if the fallback changes.
-        "Ei" => r"\operatorname{Ei}".into(),
-        "li" => r"\operatorname{li}".into(),
-        "Si" => r"\operatorname{Si}".into(),
-        "Ci" => r"\operatorname{Ci}".into(),
-        "Shi" => r"\operatorname{Shi}".into(),
-        "Chi" => r"\operatorname{Chi}".into(),
-        // 3.10.0.
-        // 3.10.0.  `S`/`C` are the DLMF §7.2(iii) names for the *normalised*
-        // (π/2) Fresnel integrals, `ψ₁` is trigamma, and `Li₂` is the
-        // principal-branch dilogarithm.
-        "fresnels" => r"S".into(),
-        "fresnelc" => r"C".into(),
-        "trigamma" => r"\psi_1".into(),
-        "dilog" => r"\operatorname{Li}_2".into(),
-        // F11: DLMF 5.12 / 8.2 notation.
-        "beta" => r"\mathrm{B}".into(),
-        "uppergamma" => r"\Gamma".into(),
-        "lowergamma" => r"\gamma".into(),
-        // `\operatorname{}` typesets its argument in math mode, where a bare
-        // `_` is a subscript: `\operatorname{my_func}` renders as `my_func`
-        // with a subscripted `f`, and a second underscore is the hard error
-        // "Double subscript" that stops a document compiling.
-        other => format!(r"\operatorname{{{}}}", other.replace('_', r"\_")),
+    if let Some(head) = crate::primitive::builtin().latex_head(name) {
+        return head.into();
     }
+    // `\operatorname{}` typesets its argument in math mode, where a bare
+    // `_` is a subscript: `\operatorname{my_func}` renders as `my_func`
+    // with a subscripted `f`, and a second underscore is the hard error
+    // "Double subscript" that stops a document compiling.
+    format!(r"\operatorname{{{}}}", name.replace('_', r"\_"))
 }
 
 /// Precedence of a rendered predicate, and the precedence its operands have to
@@ -1440,39 +1399,9 @@ fn unicode_func(name: &str, args: &[ExprId], pool: &ExprPool) -> String {
             }
         }
         _ => {
-            let fn_name = match name {
-                "gamma" => "Γ",
-                "digamma" => "ψ",
-                "trigamma" => "ψ₁",
-                "bessel_j0" => "J₀",
-                "bessel_j1" => "J₁",
-                "lambert_w" => "W",
-                "lambert_wm1" => "W₋₁",
-                // Exponential-integral family: the ASCII spelling *is* the
-                // conventional Unicode one (DLMF renders `Ei`, `li`, `Si`,
-                // `Ci`, `Shi`, `Chi` upright), so these are pinned identities
-                // rather than translations. `Chi` in particular must not
-                // become `\u{3a7}` — it is a function, not the Greek letter.
-                "Ei" => "Ei",
-                "li" => "li",
-                "Si" => "Si",
-                "Ci" => "Ci",
-                "Shi" => "Shi",
-                "Chi" => "Chi",
-                // DLMF §7.2(iii) names for the normalised (π/2) Fresnel
-                // integrals, and the principal-branch dilogarithm.
-                "fresnels" => "S",
-                "fresnelc" => "C",
-                "dilog" => "Li₂",
-                "beta" => "B",
-                "uppergamma" => "Γ",
-                "lowergamma" => "γ",
-                "asin" => "arcsin",
-                "acos" => "arccos",
-                "atan" => "arctan",
-                "log" => "ln",
-                other => other,
-            };
+            let fn_name = crate::primitive::builtin()
+                .unicode_head(name)
+                .unwrap_or(name);
             let rendered: Vec<String> = args.iter().map(|&a| unicode_r(a, pool).0).collect();
             format!("{fn_name}({})", rendered.join(", "))
         }

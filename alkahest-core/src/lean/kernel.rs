@@ -2627,6 +2627,38 @@ mod tests {
         assert_eq!(r, Err(super::super::hasderiv::WITHHELD_SPECIAL_FUNCTION));
     }
 
+    /// The withheld reason comes from the registry's family: `bessel_j`,
+    /// `airy_ai`, `lambert_w` are special functions (they were spelled
+    /// `besselj`, `airyai`, `LambertW` in a hand list, so the real primitives
+    /// got `withheld_unsupported_function`); `atanh` is not.
+    #[test]
+    fn withheld_reason_follows_the_registry_family() {
+        use super::super::hasderiv::{WITHHELD_SPECIAL_FUNCTION, WITHHELD_UNSUPPORTED_FUNCTION};
+        for name in [
+            "bessel_j",
+            "airy_ai",
+            "lambert_w",
+            "lambert_wm1",
+            "digamma",
+            "erf",
+        ] {
+            assert_eq!(
+                special_function_reason(name),
+                WITHHELD_SPECIAL_FUNCTION,
+                "{name}"
+            );
+        }
+        for name in ["atanh", "legendre_p", "besselj", "LambertW", "f"] {
+            assert_eq!(
+                special_function_reason(name),
+                WITHHELD_UNSUPPORTED_FUNCTION,
+                "{name}"
+            );
+        }
+        let r = emit(|p, x| (p.func("airy_ai", vec![x]), p.func("airy_ai_prime", vec![x])));
+        assert_eq!(r, Err(WITHHELD_SPECIAL_FUNCTION));
+    }
+
     #[test]
     fn erf_answer_takes_the_kernel_path() {
         // ∫ exp(-x²) = √π/2 · erf x: needs √π · (√π)⁻¹ = 1, nothing assumed.

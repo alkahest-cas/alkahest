@@ -21,8 +21,9 @@
 //! * [`ExpCancel`] — `exp(a)·exp(b) = exp(a+b)` when the exponents share a
 //!   term, so `exp(−x)·exp(x)` reaches `1`.
 //!
-//! [`OddEvenArg`] (`f(−u) = ∓f(u)`, valid on all of ℂ for the listed
-//! functions) is opt-in: it is *not* in the default set, because re-spelling
+//! [`OddEvenArg`] (`f(−u) = ∓f(u)`, valid on all of ℂ for the registry's odd and even
+//! functions, [`Parity`](crate::primitive::Parity)) is opt-in: it is *not* in the
+//! default set, because re-spelling
 //! `sin(−x)` as `−sin(x)` everywhere changes the shape every downstream
 //! pattern matcher sees.  The zero test applies the same symmetry internally,
 //! so `erf(−x) + erf(x)` still reaches `0`.
@@ -510,13 +511,13 @@ impl RewriteRule for SpecialValue {
 /// `f(−u) → −f(u)` for odd `f`, `f(−u) → f(u)` for even `f`.
 pub struct OddEvenArg;
 
+/// `Some(true)` for an odd function, `Some(false)` for an even one: the
+/// registry's [`Parity`](crate::primitive::Parity).
 pub(super) fn parity(name: &str) -> Option<bool> {
-    // Some(true) = odd, Some(false) = even.
-    match name {
-        "sin" | "tan" | "sinh" | "tanh" | "asin" | "atan" | "asinh" | "atanh" | "erf" | "Si"
-        | "Shi" | "fresnels" | "fresnelc" => Some(true),
-        "cos" | "cosh" | "abs" => Some(false),
-        _ => None,
+    match crate::primitive::builtin().parity(name) {
+        crate::primitive::Parity::Odd => Some(true),
+        crate::primitive::Parity::Even => Some(false),
+        crate::primitive::Parity::Neither => None,
     }
 }
 
@@ -1239,10 +1240,7 @@ fn is_real(e: ExprId, pool: &ExprPool, depth: u32) -> bool {
         K::All(a) => a.iter().all(|&x| is_real(x, pool, depth - 1)),
         K::IntPow(b) => is_real(b, pool, depth - 1),
         K::Func(name, a) => {
-            matches!(
-                name.as_str(),
-                "sin" | "cos" | "exp" | "sinh" | "cosh" | "tanh" | "atan" | "erf"
-            ) && is_real(a, pool, depth - 1)
+            crate::primitive::builtin().real_on_reals(&name) && is_real(a, pool, depth - 1)
         }
     }
 }
@@ -1546,5 +1544,31 @@ mod tests {
             pool.func("erf", vec![x]),
         ]);
         assert_eq!(s(e, &pool), pool.integer(0_i32));
+    }
+
+    /// Parity is the registry's: `sign`, `erfi`, `bessel_j1`, `re`, `im`,
+    /// `conjugate` are odd and `bessel_j0`, `diracdelta` even — none was in
+    /// this rule's list (`sign` was only in `many_body::symmetry`'s copy).
+    #[test]
+    fn parity_comes_from_the_registry() {
+        let pool = ExprPool::new();
+        let x = pool.symbol("x", Domain::Real);
+        let negx = pool.mul(vec![pool.integer(-1_i32), x]);
+        for name in ["sign", "erfi", "bessel_j1", "re", "im", "conjugate"] {
+            let e = pool.add(vec![pool.func(name, vec![negx]), pool.func(name, vec![x])]);
+            assert_eq!(s(e, &pool), pool.integer(0_i32), "{name} is odd");
+        }
+        for name in ["bessel_j0", "diracdelta", "cos", "abs"] {
+            let (after, _) = OddEvenArg
+                .apply(pool.func(name, vec![negx]), &pool)
+                .expect(name);
+            assert_eq!(after, pool.func(name, vec![x]), "{name} is even");
+        }
+        // Neither: left alone.
+        for name in ["lambert_w", "erfc", "floor"] {
+            assert!(OddEvenArg
+                .apply(pool.func(name, vec![negx]), &pool)
+                .is_none());
+        }
     }
 }

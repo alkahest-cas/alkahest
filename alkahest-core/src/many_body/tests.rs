@@ -771,3 +771,23 @@ fn evaluator_slater_jastrow_matches_finite_differences() {
     // Wrong batch length is refused.
     assert_eq!(ev.evaluate(&x0[..5]).unwrap_err().code(), "E-MB-104");
 }
+
+/// The structural tier reads the registry's parity: an even function of an
+/// antisymmetric argument is symmetric (it was special-cased to `abs`), an odd
+/// one keeps the sign (`bessel_j1`, `Si` were missing from its own list).
+#[test]
+fn structural_exchange_uses_registry_parity() {
+    let pool = ExprPool::new();
+    let ps = particles_1d(&pool, 2);
+    let d = sub(&pool, ps[0][0], ps[1][0]);
+    for name in ["cos", "cosh", "bessel_j0", "abs"] {
+        let rep = check_exchange(pool.func(name, vec![d]), &ps, None, &pool).unwrap();
+        assert_eq!(rep.swaps[0].sign, SwapSign::Plus, "{name}");
+        assert_eq!(rep.swaps[0].method, "structural", "{name}");
+    }
+    for name in ["sin", "bessel_j1", "Si", "erfi"] {
+        let rep = check_exchange(pool.func(name, vec![d]), &ps, None, &pool).unwrap();
+        assert_eq!(rep.swaps[0].sign, SwapSign::Minus, "{name}");
+        assert_eq!(rep.swaps[0].method, "structural", "{name}");
+    }
+}
