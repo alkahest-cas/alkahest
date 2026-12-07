@@ -6,7 +6,7 @@
 //! form) — the canonicalize pass in `crate::canon` rewrites them into
 //! [`AlkahestOp::Horner`].
 
-use alkahest_core::kernel::{ExprData, ExprId, ExprPool};
+use alkahest_core::kernel::{integer_to_f64, rational_to_f64, ExprData, ExprId, ExprPool};
 use alkahest_core::poly::UniPoly;
 use std::collections::HashMap;
 
@@ -130,6 +130,16 @@ impl<'a> DialectEmitter<'a> {
         }
         // Try each input as the polynomial variable; pick the first that succeeds.
         for &var in &self.input_set.clone() {
+            // Only a polynomial already written as a sum of monomials is
+            // lifted. A product or power of sums (`(x−1)^5·((x+5)^5)^5`) would
+            // have to be *expanded* first, and the expanded coefficients
+            // cancel catastrophically where the factored form is exact: that
+            // product is 0 at x = 1 and its expanded Horner form gave −64.
+            // Reordering the terms of an already-expanded sum only rounds
+            // differently.
+            if !is_expanded_polynomial(expr, var, pool) {
+                continue;
+            }
             if let Ok(poly) = UniPoly::from_symbolic(expr, var, pool) {
                 // Only lift non-trivial polys (degree ≥ 2) — otherwise plain
                 // arith ops are already optimal.
@@ -179,12 +189,13 @@ impl<'a> DialectEmitter<'a> {
         }
 
         let node = pool.with(expr, |d| match d {
-            ExprData::Integer(n) => Node::Const(n.0.to_f64()),
+            // Correctly rounded: `Integer::to_f64` truncates past 2^53.
+            ExprData::Integer(n) => Node::Const(integer_to_f64(&n.0)),
             ExprData::Float(f) => Node::Const(f.inner.to_f64()),
-            ExprData::Rational(r) => {
-                let (n, d) = r.0.clone().into_numer_denom();
-                Node::Const(n.to_f64() / d.to_f64())
-            }
+            // Correctly rounded, and finite when numerator and denominator
+            // both overflow `f64` (`n.to_f64() / d.to_f64()` truncated twice
+            // and gave `inf/inf = NaN` there).
+            ExprData::Rational(r) => Node::Const(rational_to_f64(&r.0)),
             ExprData::Add(args) => Node::Add(args.clone()),
             ExprData::Mul(args) => Node::Mul(args.clone()),
             ExprData::Pow { base, exp } => Node::Pow {
@@ -195,7 +206,11 @@ impl<'a> DialectEmitter<'a> {
                 name: name.clone(),
                 args: args.clone(),
             },
-            ExprData::Symbol { .. } => Node::Unknown, // a free symbol not in inputs
+            // A named real constant (`pi`, `EulerGamma`, …) is its value, as in
+            // every evaluator; any other symbol here is not an input.
+            ExprData::Symbol { name, .. } => {
+                alkahest_core::eval::constant_value_f64(name).map_or(Node::Unknown, Node::Const)
+            }
             _ => Node::Unknown,
         });
 
@@ -267,6 +282,44 @@ impl<'a> DialectEmitter<'a> {
     }
 }
 
+/// `expr` is a sum of monomials `c·var^k` (or one such monomial) with literal
+/// coefficients: nothing in it multiplies or raises a sum.
+pub(crate) fn is_expanded_polynomial(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
+    fn is_literal(e: ExprId, pool: &ExprPool) -> bool {
+        pool.with(e, |d| {
+            matches!(d, ExprData::Integer(_) | ExprData::Rational(_))
+        })
+    }
+    fn is_var_power(e: ExprId, var: ExprId, pool: &ExprPool) -> bool {
+        e == var
+            || pool.with(e, |d| match d {
+                ExprData::Pow { base, exp } => {
+                    *base == var
+                        && pool.with(*exp, |x| matches!(x, ExprData::Integer(n) if n.0 >= 0))
+                }
+                _ => false,
+            })
+    }
+    fn is_monomial(e: ExprId, var: ExprId, pool: &ExprPool) -> bool {
+        if is_literal(e, pool) || is_var_power(e, var, pool) {
+            return true;
+        }
+        pool.with(e, |d| match d {
+            ExprData::Mul(fs) => {
+                fs.iter().filter(|&&f| is_var_power(f, var, pool)).count() <= 1
+                    && fs
+                        .iter()
+                        .all(|&f| is_literal(f, pool) || is_var_power(f, var, pool))
+            }
+            _ => false,
+        })
+    }
+    pool.with(expr, |d| match d {
+        ExprData::Add(ts) => ts.iter().all(|&t| is_monomial(t, var, pool)),
+        _ => false,
+    }) || is_monomial(expr, var, pool)
+}
+
 fn format_coeffs_attr(coeffs: &[i64]) -> String {
     // MLIR dense<[a, b, c]> : tensor<Nxf64>
     let n = coeffs.len();
@@ -285,6 +338,21 @@ mod tests {
 
     fn p() -> ExprPool {
         ExprPool::new()
+    }
+
+    /// A named constant is its value, as in the evaluators and in
+    /// `lower`; it used to be emitted as an unresolved symbol. (`2/5` was
+    /// already `0.4` — two exact parts divide correctly — and stays so.)
+    #[test]
+    fn named_constants_and_rationals_are_values() {
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        let g = pool.symbol("EulerGamma", Domain::Real);
+        let e = pool.add(vec![pool.mul(vec![g, x]), pool.rational(2, 5)]);
+        let out = emit_dialect(e, &[x], &EmitOptions::default(), &pool);
+        assert!(out.contains("0.5772156649015329"), "{out}");
+        assert!(!out.contains("unresolved"), "{out}");
+        assert!(out.contains("value = 0.4 "), "{out}");
     }
 
     #[test]
@@ -322,6 +390,30 @@ mod tests {
             "expected alkahest.horner in:\n{out}"
         );
         assert!(out.contains("dense<["), "coeffs attr missing:\n{out}");
+    }
+
+    /// A product of sums is not expanded into a Horner polynomial: the
+    /// expanded coefficients of `(x−1)^5·((x+5)^5)^5` cancel to −64 at x = 1,
+    /// where the factored form is exactly 0.
+    #[test]
+    fn a_product_of_sums_is_not_expanded() {
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        let xm1 = pool.pow(pool.add(vec![x, pool.integer(-1)]), pool.integer(5));
+        let xp5 = pool.pow(
+            pool.pow(pool.add(vec![x, pool.integer(5)]), pool.integer(5)),
+            pool.integer(5),
+        );
+        let e = pool.mul(vec![xm1, xp5]);
+        let out = emit_dialect(e, &[x], &EmitOptions::default(), &pool);
+        assert!(!out.contains("alkahest.horner"), "{out}");
+        let back = crate::parse_dialect(&out, &[x], &pool).unwrap();
+        let mut env = HashMap::new();
+        env.insert(x, 1.0);
+        assert_eq!(
+            alkahest_core::jit::eval_interp(back, &env, &pool),
+            Some(0.0)
+        );
     }
 
     #[test]
