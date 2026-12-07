@@ -110,3 +110,10 @@ pde::mol::
 # share the compiled orbital / Jastrow functions read-only. The module's tests
 # live in `many_body::tests`, so the entry names the whole module.
 many_body::
+
+# ── Thread hand-off of ambient state ───────────────────────────────────────
+# `ThreadContext` copies the caller's budget frame and ambient assumptions onto
+# a worker and charges the worker's steps and armed trip back through shared
+# atomics and a mutex when the capture is dropped on the caller's thread. Its
+# tests run that hand-off across `thread::scope` workers.
+thread_context::

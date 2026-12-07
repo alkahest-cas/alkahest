@@ -68,6 +68,7 @@ pub mod simplify;
 #[cfg(feature = "groebner")]
 pub mod solver;
 pub mod special;
+pub mod thread_context;
 // V2-13 — Differential algebra / Rosenfeld–Gröbner
 #[cfg(feature = "groebner")]
 pub mod diffalg;

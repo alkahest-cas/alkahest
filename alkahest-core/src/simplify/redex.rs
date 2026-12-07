@@ -174,9 +174,12 @@ fn one_pass(
         // lives in a lower level that has already been joined, so relaxed
         // ordering suffices: the join between levels supplies the fence.
         let logs: Vec<DerivationLog> = if level.len() >= PAR_LEVEL_THRESHOLD {
+            // Rayon workers are other threads: carry the budget frame and the
+            // ambient assumptions onto them.
+            let ctx = crate::thread_context::ThreadContext::capture();
             level
                 .par_iter()
-                .map(|&id| reduce_node(id, pool, rules, &table))
+                .map(|&id| ctx.run(|| reduce_node(id, pool, rules, &table)))
                 .collect()
         } else {
             level

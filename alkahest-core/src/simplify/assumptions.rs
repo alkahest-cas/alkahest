@@ -184,29 +184,99 @@ impl Sign {
 }
 
 struct AmbientFrame {
+    /// Identifies the frame to the [`AssumptionScope`] that pushed it.
+    id: u64,
     /// Address of the pool `predicates` were interned in. Compared, never read.
     pool: usize,
-    predicates: Vec<ExprId>,
+    /// Shared, so handing the frame to a worker thread copies a pointer.
+    predicates: std::sync::Arc<[ExprId]>,
 }
 
 thread_local! {
     static AMBIENT: RefCell<Vec<AmbientFrame>> = const { RefCell::new(Vec::new()) };
+    static NEXT_FRAME_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn next_frame_id() -> u64 {
+    NEXT_FRAME_ID.with(|n| {
+        let id = n.get();
+        n.set(id + 1);
+        id
+    })
 }
 
 /// RAII handle for one ambient assumption frame.
 ///
 /// Not `Send`: the frame lives on a thread-local stack and must be dropped on
 /// the thread that pushed it, the same contract [`crate::budget::BudgetGuard`]
-/// carries.
+/// carries. Dropping it removes the frame it pushed, even when scopes are
+/// dropped out of order.
 pub struct AssumptionScope {
+    id: u64,
     _not_send: PhantomData<*const ()>,
 }
 
 impl Drop for AssumptionScope {
     fn drop(&mut self) {
         AMBIENT.with(|s| {
-            s.borrow_mut().pop();
+            let mut s = s.borrow_mut();
+            if let Some(i) = s.iter().rposition(|f| f.id == self.id) {
+                s.remove(i);
+            }
         });
+    }
+}
+
+/// Every ambient frame of the current thread, for a thread it hands work to
+/// (see [`crate::thread_context`]).
+#[derive(Clone, Default)]
+pub(crate) struct AmbientSnapshot {
+    frames: Vec<(usize, std::sync::Arc<[ExprId]>)>,
+}
+
+/// The ambient stack an [`AmbientSnapshot::enter`] replaced; put back on drop.
+pub(crate) struct AmbientScope {
+    saved: Vec<AmbientFrame>,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl AmbientSnapshot {
+    pub(crate) fn capture() -> Self {
+        AmbientSnapshot {
+            frames: AMBIENT.with(|s| {
+                s.borrow()
+                    .iter()
+                    .map(|f| (f.pool, f.predicates.clone()))
+                    .collect()
+            }),
+        }
+    }
+
+    /// Make the captured frames the current thread's *whole* ambient stack —
+    /// an empty capture included — until the returned scope is dropped. A
+    /// worker may be running another call's job underneath (rayon work
+    /// stealing), and that call's assumptions must not show through.
+    pub(crate) fn enter(&self) -> AmbientScope {
+        let frames: Vec<AmbientFrame> = self
+            .frames
+            .iter()
+            .map(|(pool, predicates)| AmbientFrame {
+                id: next_frame_id(),
+                pool: *pool,
+                predicates: predicates.clone(),
+            })
+            .collect();
+        AmbientScope {
+            saved: AMBIENT.with(|s| std::mem::replace(&mut *s.borrow_mut(), frames)),
+            _not_send: PhantomData,
+        }
+    }
+}
+
+impl Drop for AmbientScope {
+    fn drop(&mut self) {
+        let saved = std::mem::take(&mut self.saved);
+        AMBIENT.with(|s| *s.borrow_mut() = saved);
     }
 }
 
@@ -216,13 +286,16 @@ impl Drop for AssumptionScope {
 /// `pool` must be the pool `assumptions`' predicates were interned in; queries
 /// made against a different pool ignore this frame.
 pub fn enter_assumptions(assumptions: &AssumptionContext, pool: &ExprPool) -> AssumptionScope {
+    let id = next_frame_id();
     AMBIENT.with(|s| {
         s.borrow_mut().push(AmbientFrame {
+            id,
             pool: pool as *const ExprPool as usize,
-            predicates: assumptions.predicates().to_vec(),
+            predicates: assumptions.predicates().into(),
         })
     });
     AssumptionScope {
+        id,
         _not_send: PhantomData,
     }
 }
@@ -247,7 +320,7 @@ pub fn ambient_equalities(pool: &ExprPool) -> Vec<(ExprId, ExprId)> {
     let mut out: Vec<(ExprId, ExprId)> = Vec::new();
     AMBIENT.with(|s| {
         for frame in s.borrow().iter().filter(|f| f.pool == addr) {
-            for &p in &frame.predicates {
+            for &p in frame.predicates.iter() {
                 collect_equalities(p, pool, &mut out);
             }
         }
@@ -516,7 +589,7 @@ fn numeric_bounds(subject: ExprId, pool: &ExprPool, depth: u32) -> (Option<Bound
     let mut stated: Vec<(PredicateKind, rug::Rational)> = Vec::new();
     AMBIENT.with(|s| {
         for frame in s.borrow().iter().filter(|f| f.pool == addr) {
-            for &p in &frame.predicates {
+            for &p in frame.predicates.iter() {
                 collect_literal_comparisons(p, subject, pool, &mut stated);
             }
         }
@@ -663,7 +736,7 @@ fn stated_sign(expr: ExprId, pool: &ExprPool) -> Option<Sign> {
     AMBIENT
         .with(|s| {
             for frame in s.borrow().iter().rev().filter(|f| f.pool == addr) {
-                for &p in &frame.predicates {
+                for &p in frame.predicates.iter() {
                     if let Some(sign) = sign_from_predicate(p, expr, pool) {
                         return Some(sign);
                     }

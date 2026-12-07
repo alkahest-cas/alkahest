@@ -17254,10 +17254,11 @@ const INTERRUPT_POLL: std::time::Duration = std::time::Duration::from_millis(25)
 ///   the `ExprPool` cannot outlive the call and no work is left running behind
 ///   the caller's back.
 /// * The work runs on another thread, and the budget stack pushed by
-///   `ak.context(budget=...)` is thread-local, so the worker **re-enters what
-///   is left of the caller's budget** (`budget::remaining`) before it starts.
-///   This used to be missing: a `verified_sign` on a 2-D Black–Scholes box ran
-///   for 115 s under `Budget(wall_ms=...)` because the worker never saw it.
+///   `ak.context(budget=...)` is thread-local, so the worker **enters the
+///   caller's budget frame and ambient assumptions**
+///   (`alkahest_core::thread_context::ThreadContext`) before it starts. This
+///   used to be missing: a `verified_sign` on a 2-D Black–Scholes box ran for
+///   115 s under `Budget(wall_ms=...)` because the worker never saw it.
 ///   Cancellation is a process-wide atomic and crosses on its own.
 ///
 /// A budget stop inside the worker makes the searches return a wider-but-sound
@@ -17289,13 +17290,15 @@ where
     // Preserve a cancellation the caller had already requested: clearing one we
     // did not set would silently resurrect somebody else's abandoned search.
     let preset = alkahest_core::budget::is_cancelled();
-    let inherited = alkahest_core::budget::remaining();
+    // The caller's budget frame and ambient assumptions, for the worker; the
+    // steps it spends are charged back when `ctx` is dropped, here.
+    let ctx = alkahest_core::thread_context::ThreadContext::capture();
+    let ctx = &ctx;
     let mut interrupt: Option<PyErr> = None;
     let value = py.detach(|| {
         std::thread::scope(|scope| {
             let handle = scope.spawn(move || {
-                let _guard =
-                    inherited.map(|(b, mb)| alkahest_core::budget::enter_with_memory(b, mb));
+                let _ctx = ctx.enter();
                 alkahest_core::budget::clear_trip();
                 let v = f();
                 (v, alkahest_core::budget::take_trip())
