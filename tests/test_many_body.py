@@ -328,3 +328,120 @@ def test_absolute_and_radial_pair_distances_are_exchange_symmetric(S):
     assert P.is_zero(d)["proved"]
     lap = P.laplacian(akx.pair_sum(rij(S.i, S.j), S.i, S.j, S.N))
     assert P.is_zero(lap - 4 * akx.pair_sum(rij(S.i, S.j) ** -1, S.i, S.j, S.N))["proved"]
+
+
+# ---------------------------------------------------------------------------
+# a symbolic dimension D, and the coincidence / boundary conditions
+# ---------------------------------------------------------------------------
+
+
+def _dsys(S):
+    D = S.p.symbol("D")
+    c = S.p.symbol("c")
+
+    def co(k):
+        return akx.particle(S.x, k, c)
+
+    def n2(k):
+        return akx.Sum(co(k) ** 2, c, 1, D)
+
+    def r2(a, b):
+        return akx.Sum((co(a) - co(b)) ** 2, c, 1, D)
+
+    def dot(m, a, b):
+        return akx.Sum((co(m) - co(a)) * (co(m) - co(b)), c, 1, D)
+
+    return D, n2, r2, dot
+
+
+def test_coupled_oscillators_every_n_and_every_d(S):
+    D, n2, r2, _dot = _dsys(S)
+    Om = S.p.symbol("Omega")
+    a = (Om - S.om) / S.N
+    k = (Om**2 - S.om**2) / S.N
+    psi = ak.exp(
+        -S.om / 2 * akx.Sum(n2(S.i), S.i, 1, S.N)
+        - a / 2 * akx.pair_sum(r2(S.i, S.j), S.i, S.j, S.N)
+    )
+    V = S.om**2 / 2 * akx.Sum(n2(S.i), S.i, 1, S.N) + k / 2 * akx.pair_sum(
+        r2(S.i, S.j), S.i, S.j, S.N
+    )
+    E = D * (S.om / 2 + (S.N - 1) * Om / 2)
+    r = akx.verify_many_body(psi, V, E, S.x, S.N, dim=D, concrete=(2,))
+    assert r["status"] == "exactly_verified", r
+    assert r["degree_in_d"] == 1
+    assert r["dims"] == [3, 4]
+    assert all(v["status"] == "exactly_verified" for v in r["per_dim"])
+    # a wrong D-dependence is refuted at a concrete dimension
+    bad = akx.verify_many_body(psi, V, E + S.om * (D - 3), S.x, S.N, dim=D, concrete=(2,))
+    assert bad["status"] == "refuted"
+
+
+def test_calogero_type_model_in_d_dimensions(S):
+    # psi = prod r_ij^lam exp(-om sum |x|^2 / 2) in D dimensions is an eigenstate
+    # of V = om^2/2 sum |x|^2 + lam(lam + D - 2) sum 1/r_ij^2 + (lam^2/2) T,
+    # T = sum over ordered distinct (m, j, k) of (x_m-x_j).(x_m-x_k)/(r_mj^2 r_mk^2),
+    # E = om D N/2 + lam om N(N-1)/2 (T = 0 in D = 1: the Calogero model).
+    D, n2, r2, dot = _dsys(S)
+    lam = S.p.integer(2)
+    i, j, k = S.i, S.j, S.p.symbol("k")
+    psi = akx.pair_product(r2(i, j) ** (lam / 2), i, j, S.N) * ak.exp(
+        -S.om / 2 * akx.Sum(n2(i), i, 1, S.N)
+    )
+
+    def f(m, a, b):
+        return dot(m, a, b) * r2(m, a) ** -1 * r2(m, b) ** -1
+
+    tri = f(i, j, k) + f(j, i, k) + f(k, i, j)
+    T = 2 * akx.Sum(akx.Sum(akx.Sum(tri, k, j + 1, S.N), j, i + 1, S.N), i, 1, S.N)
+    V = (
+        S.om**2 / 2 * akx.Sum(n2(i), i, 1, S.N)
+        + lam * (lam + D - 2) * akx.pair_sum(r2(i, j) ** -1, i, j, S.N)
+        + lam**2 / 2 * T
+    )
+    E = S.om * D * S.N / 2 + lam * S.om * S.N * (S.N - 1) / 2
+    r = akx.verify_many_body(psi, V, E, S.x, S.N, dim=D, concrete=(2,))
+    assert r["status"] == "exactly_verified", r
+    assert r["body_points"] == 3
+
+
+def test_symbolic_dimension_refuses_non_invariant_input(S):
+    D, n2, _r2, _dot = _dsys(S)
+    c = S.p.symbol("c")
+    quartic = ak.exp(-akx.Sum(akx.Sum(akx.particle(S.x, S.i, c) ** 4, c, 1, D), S.i, 1, S.N))
+    with pytest.raises(akx.PairSumError) as ei:
+        akx.verify_many_body(quartic, 0, 0, S.x, S.N, dim=D)
+    assert ei.value.code == "E-MB-003"
+    loose = ak.exp(-akx.Sum(akx.particle(S.x, S.i, S.p.integer(1)) ** 2, S.i, 1, S.N))
+    with pytest.raises(akx.PairSumError) as ei:
+        akx.verify_many_body(loose, 0, 0, S.x, S.N, dim=D)
+    assert ei.value.code == "E-MB-003"
+    nonpoly = ak.exp(-akx.Sum(n2(S.i), S.i, 1, S.N))
+    with pytest.raises(akx.PairSumError) as ei:
+        akx.verify_many_body(nonpoly, 0, ak.exp(D), S.x, S.N, dim=D)
+    assert ei.value.code == "E-MB-003"
+
+
+def test_conditions_are_explicit_items(S):
+    psi, V, E0 = calogero(S, lam=S.p.integer(2))
+    r = akx.verify_many_body(psi, V, E0, S.x, S.N, concrete=(2,))
+    kinds = {(c["kind"], c["status"]) for c in r["conditions"]}
+    assert ("coincidence", "proved") in kinds  # lambda = 2 > 1
+    assert ("boundary", "assumed") in kinds  # decay needs omega > 0
+    psi1, V1, E1 = calogero(S, lam=S.p.integer(1))
+    r1 = akx.verify_many_body(psi1, V1, E1, S.x, S.N, concrete=(2,))
+    assert ("coincidence", "sectors_only") in {(c["kind"], c["status"]) for c in r1["conditions"]}
+    psis, Vs, Es, _L = sutherland(S)
+    rs = akx.verify_many_body(psis, Vs, Es, S.x, S.N, concrete=(2,))
+    cs = {(c["kind"], c["status"]) for c in rs["conditions"]}
+    assert ("boundary", "proved") in cs  # periodic ring
+    assert ("coincidence", "assumed") in cs  # symbolic lambda
+
+
+def test_periodicity_is_not_assumed(S):
+    # sin-Jastrow with a confining x^2 potential: not periodic, so not proved
+    psis, Vs, Es, _L = sutherland(S)
+    Vc = Vs + akx.Sum(S.X(S.i) ** 2, S.i, 1, S.N)
+    r = akx.verify_many_body(psis, Vc, Es, S.x, S.N, concrete=(2,))
+    assert r["status"] != "exactly_verified"
+    assert ("boundary", "proved") not in {(c["kind"], c["status"]) for c in r["conditions"]}
