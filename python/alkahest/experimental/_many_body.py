@@ -28,6 +28,7 @@ dimension.  Refusals raise :class:`PairSumError` (``E-MB-001 … E-MB-049``).
 
 from __future__ import annotations
 
+import alkahest as _ak
 from alkahest import alkahest as _native
 from alkahest.experimental._pde import IndexedBase, _as_expr, _pool_of
 
@@ -186,7 +187,7 @@ def many_body_is_zero(expr, x, n, dim: int = 1):
     return _native._mb_zero_test(e, x, n, int(dim))
 
 
-def verify_many_body(psi, potential, energy, x, n, dim: int = 1, kinetic=None, concrete=(2, 3, 4)):
+def verify_many_body(psi, potential, energy, x, n, dim=1, kinetic=None, concrete=(2, 3, 4)):
     """Verify ``Hψ = Eψ`` for **every** particle number ``N``, where
     ``H = −c Σ_m Δ_m + V`` (``c = kinetic``, default ``1/2``).
 
@@ -197,11 +198,34 @@ def verify_many_body(psi, potential, energy, x, n, dim: int = 1, kinetic=None, c
     proves the residual non-zero, ``"unverified"`` otherwise; ``residual`` is
     ``Hψ/ψ − E`` in canonical body-sum form (``0`` when proved); ``concrete``
     lists the exact checks at each ``N`` in ``concrete``; ``domain`` states
-    where the claim holds.
+    where the claim holds; ``conditions`` lists the behaviour at coincident
+    points and the boundary condition (periodic ring, decay at infinity) as
+    explicit items with a status (``proved``, ``sectors_only``,
+    ``assumed``, ``not_analysed``, ``unknown``, ``not_applicable``) instead
+    of assuming them.
+
+    ``dim`` may be a **symbol** ``D``: then coordinates are written
+    ``Indexed(x, i, c)`` inside component sums ``Sum(q, c, 1, D)`` with ``q``
+    a homogeneous quadratic in the components (``|x_i|²``, ``x_i·x_j``,
+    ``|x_i − x_j|²``), and the claim is proved for every ``N`` **and every
+    ``D``** from exact symbolic-``N`` proofs at ``degree_in_d + 1`` concrete
+    dimensions ``D ≥ body_points`` (see ``argument`` in the result:
+    ``dims``, ``per_dim``, ``body_points``, ``degree_in_d``).
     """
     pool = _base(x)._pool
     kin = None if kinetic is None else _as_expr(kinetic, pool)
-    return _native._mb_verify(
+    if isinstance(dim, _ak.Expr):
+        return _native._mb_verify_symbolic_dim(
+            _as_expr(psi, pool),
+            _as_expr(potential, pool),
+            _as_expr(energy, pool),
+            _base(x),
+            _as_expr(n, pool),
+            dim,
+            kin,
+            [int(v) for v in concrete],
+        )
+    out = _native._mb_verify(
         _as_expr(psi, pool),
         _as_expr(potential, pool),
         _as_expr(energy, pool),
@@ -211,6 +235,10 @@ def verify_many_body(psi, potential, energy, x, n, dim: int = 1, kinetic=None, c
         kin,
         [int(v) for v in concrete],
     )
+    out["conditions"] = _native._mb_conditions(
+        _as_expr(psi, pool), _as_expr(potential, pool), _base(x), _as_expr(n, pool), int(dim)
+    )
+    return out
 
 
 def verify_many_body_concrete(

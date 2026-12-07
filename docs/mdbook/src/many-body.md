@@ -181,6 +181,76 @@ E3 = 3 * (om / 2 + (N - 1) * Om / 2)
 print(P.verify(psi3, V3, E3, concrete=(2,))["status"])     # → exactly_verified
 ```
 
+**Every dimension `D` at once.** Pass a symbol as `dim=`. Coordinates are
+then `Indexed(x, i, c)` inside component sums `Sum(q, c, 1, D)` whose summand
+`q` is a homogeneous quadratic in the components, so that `ψ` and `V` see the
+particles only through `|x_i|²`, `x_i·x_j` and `|x_i − x_j|²` (anything else
+is refused with `E-MB-003`). The result is proved for every `N` **and every
+`D`** from exact symbolic-`N` proofs at a few concrete dimensions:
+
+1. by the chain rule in the Gram invariants, `Hψ/ψ − E` is a polynomial in
+   `D` of degree at most `p = max(1 + deg_D c, deg_D V, deg_D E)` (only
+   `Δ_m|x_m|² = Δ_m|x_m − x_j|² = 2D` brings in `D`; `V`, `E` and the kinetic
+   coefficient must be polynomials in `D`, which is checked);
+2. the body-form proof shows every group summand — a function of at most
+   `k = max(2b_ψ − 1, b_V)` particles, `b` the body orders — is zero;
+3. in `D ≥ k` those particles' Gram matrix takes every positive-definite
+   value, so a group that vanishes there vanishes on the whole invariant
+   domain;
+4. proofs at the `p + 1` dimensions `D = k, …, k + p` make each group's
+   polynomial in `D` vanish identically.
+
+```python
+D, c = p.symbol("D"), p.symbol("c")
+co = lambda a: akx.particle(x, a, c)
+n2D = lambda a: akx.Sum(co(a) ** 2, c, 1, D)
+r2D = lambda a, b: akx.Sum((co(a) - co(b)) ** 2, c, 1, D)
+psiD = ak.exp(-om / 2 * akx.Sum(n2D(i), i, 1, N)
+              - (Om - om) / (2 * N) * akx.pair_sum(r2D(i, j), i, j, N))
+VD = om ** 2 / 2 * akx.Sum(n2D(i), i, 1, N) + (Om ** 2 - om ** 2) / (2 * N) * akx.pair_sum(
+    r2D(i, j), i, j, N
+)
+rD = akx.verify_many_body(psiD, VD, D * (om / 2 + (N - 1) * Om / 2), x, N, dim=D, concrete=(2,))
+print(rD["status"], rD["dims"])                # → exactly_verified [3, 4]
+```
+
+The test suite also proves the `D`-dimensional Calogero-type model
+`ψ = ∏ r_ij^λ e^{−ωΣ|x|²/2}` with
+`V = ω²/2 Σ|x|² + λ(λ + D − 2) Σ r_ij⁻² + (λ²/2) Σ_{m≠j≠k} (x_m−x_j)·(x_m−x_k)/(r_mj² r_mk²)`,
+`E = ωDN/2 + λωN(N−1)/2` (the three-body term vanishes in `D = 1`, giving
+Calogero–Moser), for every `N` and `D`.
+
+**Conditions at coincidences and at the boundary.** The result's
+`conditions` (for a concrete `dim`) lists them as items instead of assuming
+them:
+
+* `coincidence` (one dimension): for each Jastrow factor `|g(x_i − x_j)|^λ`
+  with `g = 0` at coincidence, the order `m` to which `g` vanishes (first
+  derivative proved non-zero) and the exponent `mλ`. `proved` only for a
+  rational `mλ > 1` when this is the only pair factor and the other factors
+  of `ψ` are exponentials of polynomials (`ψ` is `C¹` there and `ψ''`
+  integrable, so `Hψ = Eψ` holds as a distributional identity on all of
+  `R^N`); `assumed` with the condition stated for a symbolic `λ` or other
+  factors; `sectors_only` for `0 < mλ ≤ 1`, a negative exponent, or a base
+  without `|·|` under a non-integer power (not real across the
+  coincidence); `not_analysed` when `m` is not determined, and in `D ≥ 2`.
+* `boundary`: for trigonometric `ψ`/`V`, a period `π/κ` read off the
+  arguments; `proved` only when no coordinate occurs outside a particle sum
+  or product in `ψ` and `V` and every innermost summand (for `|g|^λ`: `g²`)
+  is invariant under `x_i → x_i + π/κ` (Calogero–Sutherland: period `L`; an
+  extra `exp(Σx_i)` is not periodic and is not proved). Otherwise decay:
+  `proved` only when `log ψ` is a one-body Gaussian `−a Σ|x_m|²` with a
+  positive rational `a` plus logarithms of Jastrow products with polynomial
+  bases and non-negative rational exponents; any other coordinate-dependent
+  term (a pair Gaussian, `Σ x_i x_j`, …) or a symbolic `a` makes it
+  `assumed` (the condition — a negative-definite quadratic form for every
+  `N` — is stated).
+
+In symbolic-`D` mode, `V`, `E` and the kinetic coefficient must be
+polynomials in `D` **structurally** (only `+`, `·`, non-negative integer
+powers and particle sums above `D`): `|D − 5|` or `√((D − 5)²)` are refused,
+since a degree read off from derivatives would let them through.
+
 ## Domain and soundness
 
 * `ψ` enters only through `U = log ψ`. For a **real** `u`, the functions
@@ -194,8 +264,9 @@ print(P.verify(psi3, V3, E3, concrete=(2,))["status"])     # → exactly_verifie
   `domain`. Non-smooth heads (`floor`, `sign`, `Piecewise`, …) are refused
   (`E-MB-003`), since their derivatives would hold only off a set that is not
   reported. Behaviour at the
-  coincidence hyperplanes (boundary conditions, self-adjointness for small
-  `λ`) is not checked.
+  coincidence hyperplanes and the boundary condition are reported as
+  explicit `conditions` (above); self-adjointness questions beyond them
+  (for example which extension for `1/2 < λ < 1`) are not decided.
 * The concrete check `verify_many_body_concrete(ψ, V, E, x, N, n)` is
   independent of the body-form algebra. It expands every sum and product at
   `N = n`, forms `Hψ/ψ − E` explicitly in the `n·D` coordinates and

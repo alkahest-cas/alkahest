@@ -77,6 +77,8 @@ pub mod integral;
 pub mod jet;
 pub mod linearize;
 pub mod many_body;
+pub mod many_body_conditions;
+pub mod many_body_dim;
 pub mod mol;
 pub mod nonlinear;
 pub(crate) mod numeric;
