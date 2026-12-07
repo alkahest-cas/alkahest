@@ -846,6 +846,15 @@ enum Rel {
     RootPow(u32, u32, R),
     /// `√a = (a ^ (1/(2k))) ^ k` for `0 ≤ a`.
     SqrtRoot(u32, R),
+    /// `√(a·b) = √a·√b` for `0 ≤ a`.
+    SqrtMul(R, R),
+    /// `√(a⁻¹) = (√a)⁻¹`.
+    SqrtInv(R),
+    /// `√(a²) = a` for `0 ≤ a`.
+    SqrtSq(R),
+    /// `f a = f b`, where `a = b` is certified by cofactors over the relations
+    /// after it in the witness (kept in [`Solver::congr_cofs`]).
+    Congr(KFn, R, R),
 }
 
 impl Rel {
@@ -924,18 +933,34 @@ impl Rel {
                 },
                 AE::Pow(app(KFn::Root(2 * k), a), *k),
             ),
+            Rel::SqrtMul(a, b) => (
+                AE::App(KFn::Sqrt, rc(AE::Mul(a.clone(), b.clone()))),
+                AE::Mul(app(KFn::Sqrt, a), app(KFn::Sqrt, b)),
+            ),
+            Rel::SqrtInv(a) => (
+                AE::App(KFn::Sqrt, rc(AE::Inv(a.clone()))),
+                AE::Inv(app(KFn::Sqrt, a)),
+            ),
+            Rel::SqrtSq(a) => (AE::App(KFn::Sqrt, sq(a.clone())), (**a).clone()),
+            Rel::Congr(f, a, b) => (AE::App(*f, a.clone()), AE::App(*f, b.clone())),
         }
     }
     fn conds(&self) -> Vec<Cond> {
         match self {
             Rel::Inv(u) => vec![Cond::Ne(u.clone())],
-            Rel::Sqrt(u) | Rel::Root(_, u) | Rel::RootPow(_, _, u) | Rel::SqrtRoot(_, u) => {
+            Rel::Sqrt(u)
+            | Rel::Root(_, u)
+            | Rel::RootPow(_, _, u)
+            | Rel::SqrtRoot(_, u)
+            | Rel::SqrtMul(u, _)
+            | Rel::SqrtSq(u) => {
                 vec![Cond::Nonneg(u.clone())]
             }
             _ => vec![],
         }
     }
-    fn data(&self, out: &mut String) {
+    /// Constructor syntax; `congr_cofs` is the cofactor list of a [`Rel::Congr`].
+    fn data(&self, out: &mut String, congr_cofs: &str) {
         let (name, args): (&str, Vec<&R>) = match self {
             Rel::Inv(u) => ("inv", vec![u]),
             Rel::Sqrt(u) => ("sqrt", vec![u]),
@@ -951,6 +976,17 @@ impl Rel {
             Rel::ExpNeg(a) => ("expNeg", vec![a]),
             Rel::LogExp(a) => ("logExp", vec![a]),
             Rel::Erfc(a) => ("erfc", vec![a]),
+            Rel::SqrtMul(a, b) => ("sqrtMul", vec![a, b]),
+            Rel::SqrtInv(a) => ("sqrtInv", vec![a]),
+            Rel::SqrtSq(a) => ("sqrtSq", vec![a]),
+            Rel::Congr(f, a, b) => {
+                let _ = write!(out, "(.congr {} ", f.data());
+                a.data(out);
+                out.push(' ');
+                b.data(out);
+                let _ = write!(out, " {congr_cofs})");
+                return;
+            }
             Rel::Root(q, a) => {
                 let _ = write!(out, "(.root (nat_lit {q}) ");
                 a.data(out);
@@ -1418,9 +1454,51 @@ fn is_reserved(name: &str) -> bool {
 // Relations and cofactors
 // ===========================================================================
 
+/// How hard the solver tries. Each mode runs only when the one before it
+/// failed to reduce the identity, so a certificate that the plain search finds
+/// is byte-for-byte what it was before the later modes existed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    /// Relations between atoms only.
+    Plain,
+    /// Also congruences `f a = f b` for function arguments that reduce
+    /// modulo the relations (`sin (π/2 · (√(2/π) x)²) = sin (x²)`).
+    Congr,
+    /// Also canonical square roots of constant factors (`√(π/4) = √π / 2`,
+    /// `√(2/π) = √2 · (√π)⁻¹`), using only unconditional relations.
+    Canon,
+}
+
 struct Solver {
     tbl: Table,
     rels: Vec<(Rel, Kind, Poly)>,
+    mode: Mode,
+    /// For a congruence at index `k` of `rels`: cofactors (indexed like
+    /// `rels`) with `norm a - norm b = Σ cᵢ·gᵢ`.
+    congr_cofs: HashMap<usize, Vec<Poly>>,
+    /// Function atoms whose argument has already been reduced.
+    congr_done: std::collections::HashSet<u32>,
+}
+
+/// `n = k² · r`, with `r` free of the squares of primes below 1000; `None`
+/// when `n` is not a small positive integer.
+fn square_split(n: &Integer) -> Option<(Integer, Integer)> {
+    if *n <= 0 || n.significant_bits() > 64 {
+        return None;
+    }
+    let mut r = n.clone();
+    let mut k = Integer::from(1);
+    for p in 2u32..1000 {
+        let p2 = Integer::from(p) * p;
+        if p2 > r {
+            break;
+        }
+        while r.is_divisible(&p2) {
+            r /= &p2;
+            k *= p;
+        }
+    }
+    Some((k, r))
 }
 
 impl Solver {
@@ -1480,9 +1558,225 @@ impl Solver {
         Ok(())
     }
 
-    /// Relations for every atom, until no new atoms appear.
+    /// Relations for every atom, until no new atoms (or congruences) appear.
     fn build(&mut self) -> Result<(), IntegrationCertWithheld> {
         let mut done = 0usize;
+        loop {
+            self.build_from(&mut done)?;
+            if self.mode == Mode::Plain || !self.congruences()? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The relation that rewrites the square root of the monomial `p`
+    /// towards a canonical product of square roots, if it is unconditional:
+    /// a constant factor splits off (`√(c·m) = √c·√m`), a rational `c` becomes
+    /// `k/d · √r` with `r` an integer, `√(u⁻¹) = (√u)⁻¹`, `√(u²ᵏ) = uᵏ`.
+    fn sqrt_canon(&mut self, p: &Poly) -> Result<(), IntegrationCertWithheld> {
+        if p.len() != 1 {
+            return Ok(());
+        }
+        let (m, c) =
+            p.0.iter()
+                .next()
+                .map(|(m, c)| (m.clone(), c.clone()))
+                .unwrap();
+        if c <= 0 {
+            return Ok(());
+        }
+        let mono = |m: &[(u32, u32)]| {
+            let mut q = Poly::zero();
+            q.add_term(m.to_vec(), Rational::from(1));
+            q
+        };
+        let rel = if m.is_empty() {
+            let n = Integer::from(c.numer() * c.denom());
+            let Some((k, r)) = square_split(&n) else {
+                return Ok(());
+            };
+            let sq = Rational::from((k, c.denom().clone()));
+            if r == 1 {
+                Rel::SqrtSq(rat_ae(&sq))
+            } else if sq == 1 {
+                return Ok(());
+            } else {
+                Rel::SqrtMul(rat_ae(&Rational::from(&sq * &sq)), rc(of_nat(&r)))
+            }
+        } else if c != 1 {
+            Rel::SqrtMul(rat_ae(&c), self.tbl.poly_expr(&mono(&m)))
+        } else if m.len() >= 2 {
+            // split off the first factor whose sign is known
+            let mut pick = None;
+            for (j, &(a, e)) in m.iter().enumerate() {
+                let f = self.tbl.poly_expr(&mono(&[(a, e)]));
+                if implied(&[], &Cond::Nonneg(f.clone())) {
+                    pick = Some((j, f));
+                    break;
+                }
+            }
+            let Some((j, f)) = pick else {
+                return Ok(());
+            };
+            let mut rest = m.clone();
+            rest.remove(j);
+            Rel::SqrtMul(f, self.tbl.poly_expr(&mono(&rest)))
+        } else {
+            let (a, e) = m[0];
+            if e == 1 {
+                if self.tbl.atoms[a as usize].head != Head::Inv {
+                    return Ok(());
+                }
+                let inner = self.tbl.atoms[a as usize].poly.clone();
+                Rel::SqrtInv(self.tbl.poly_expr(&inner))
+            } else if e % 2 == 0 {
+                Rel::SqrtSq(self.tbl.poly_expr(&mono(&[(a, e / 2)])))
+            } else {
+                Rel::SqrtMul(
+                    self.tbl.poly_expr(&mono(&[(a, e - 1)])),
+                    self.tbl.atom_expr(a),
+                )
+            }
+        };
+        if rel.conds().iter().all(|c| implied(&[], c)) {
+            self.push(rel)?;
+        }
+        Ok(())
+    }
+
+    /// Congruences for function atoms whose argument reduces (exactly, without
+    /// clearing denominators) modulo the relations; `true` if any was added.
+    fn congruences(&mut self) -> Result<bool, IntegrationCertWithheld> {
+        let mut added = false;
+        let mut i = 0usize;
+        while i < self.tbl.atoms.len() {
+            let a = i as u32;
+            i += 1;
+            let Head::Fn(f) = self.tbl.atoms[a as usize].head.clone() else {
+                continue;
+            };
+            if !self.congr_done.insert(a) {
+                continue;
+            }
+            let poly = self.tbl.atoms[a as usize].poly.clone();
+            let (rem, cof) = self.reduce_exact(poly.clone())?;
+            if rem == poly {
+                continue;
+            }
+            let b_arg = self.tbl.poly_expr(&rem);
+            let b = self.tbl.atom(Head::Fn(f), rem, b_arg.clone());
+            if b == a {
+                continue;
+            }
+            let a_arg = self.tbl.atoms[a as usize].arg.clone();
+            let n = self.rels.len();
+            self.push(Rel::Congr(f, a_arg, b_arg))?;
+            if self.rels.len() > n {
+                self.congr_cofs.insert(n, cof);
+                added = true;
+            }
+            if self.congr_cofs.len() > 256 {
+                return Err(WITHHELD_TOO_LARGE);
+            }
+        }
+        Ok(added)
+    }
+
+    /// `p = rem + Σ cᵢ·gᵢ` by exact reductions only (powers first, then
+    /// substitutions, then `u·u⁻¹ = 1`); `rem` is what is left.
+    fn reduce_exact(&self, p: Poly) -> Result<(Poly, Vec<Poly>), IntegrationCertWithheld> {
+        let mut cof = vec![Poly::zero(); self.rels.len()];
+        let mut cur = p;
+        for _round in 0..MAX_ROUNDS {
+            let mut progressed = false;
+            for (i, r) in self.rels.iter().enumerate() {
+                if let Kind::Power { v, d, tail } = &r.1 {
+                    if cur.deg_in(*v) >= *d {
+                        let (rem, q) = reduce_power(&cur, *v, *d, tail)?;
+                        cof[i] = cof[i].add(&q);
+                        cur = rem;
+                        progressed = true;
+                    }
+                }
+            }
+            for (i, r) in self.rels.iter().enumerate() {
+                if let Kind::Subst { v, e } = &r.1 {
+                    if cur.has_var(*v) {
+                        let (pe, delta) = substitute(&cur, *v, e)?;
+                        cof[i] = cof[i].add(&delta);
+                        cur = pe;
+                        progressed = true;
+                    }
+                }
+            }
+            if self.cancel_inverses(&mut cur, &mut cof, &Poly::one())? {
+                progressed = true;
+            }
+            if !progressed {
+                return Ok((cur, cof));
+            }
+        }
+        Err(WITHHELD_TOO_LARGE)
+    }
+
+    /// One pass of `a · a⁻¹ → 1` over every inverse relation `u · w = 1` with
+    /// `u` a single atom; `true` if anything cancelled.
+    fn cancel_inverses(
+        &self,
+        cur: &mut Poly,
+        cof: &mut [Poly],
+        mult: &Poly,
+    ) -> Result<bool, IntegrationCertWithheld> {
+        let mut progressed = false;
+        for (ri, r) in self.rels.iter().enumerate() {
+            let Kind::Inverse { w, u } = &r.1 else {
+                continue;
+            };
+            let w = *w;
+            let Some(a) = single_var(u) else { continue };
+            if *u != Poly::var(a) || !cur.has_var(w) || !cur.has_var(a) {
+                continue;
+            }
+            if !cur.0.keys().any(|m| exp_of(m, a) > 0 && exp_of(m, w) > 0) {
+                continue;
+            }
+            let aw = Poly::var(a).mul(&Poly::var(w))?;
+            let mut next = Poly::zero();
+            let mut q = Poly::zero();
+            for (m, c) in &cur.0 {
+                let t = exp_of(m, a).min(exp_of(m, w));
+                if t == 0 {
+                    next.add_term(m.clone(), c.clone());
+                    continue;
+                }
+                let mut m2: Mono = Vec::new();
+                for &(v, e) in m {
+                    let e2 = if v == a || v == w { e - t } else { e };
+                    if e2 > 0 {
+                        m2.push((v, e2));
+                    }
+                }
+                next.add_term(m2.clone(), c.clone());
+                let mut s_geo = Poly::zero();
+                let mut tp = Poly::one();
+                for _ in 0..t {
+                    s_geo = s_geo.add(&tp);
+                    tp = tp.mul(&aw)?;
+                }
+                let mut mono = Poly::zero();
+                mono.add_term(m2, c.clone());
+                q = q.add(&mono.mul(&s_geo)?);
+            }
+            cof[ri] = cof[ri].add(&mult.mul(&q)?);
+            *cur = next;
+            progressed = true;
+        }
+        Ok(progressed)
+    }
+
+    /// The atom loop of [`Self::build`], resuming at atom `done`.
+    fn build_from(&mut self, done_at: &mut usize) -> Result<(), IntegrationCertWithheld> {
+        let mut done = *done_at;
         let mut families_at = usize::MAX;
         loop {
             while done < self.tbl.atoms.len() {
@@ -1502,7 +1796,12 @@ impl Solver {
                         };
                         self.push(Rel::Inv(u))?;
                     }
-                    Head::Fn(KFn::Sqrt) => self.push(Rel::Sqrt(arg.clone()))?,
+                    Head::Fn(KFn::Sqrt) => {
+                        self.push(Rel::Sqrt(arg.clone()))?;
+                        if self.mode == Mode::Canon {
+                            self.sqrt_canon(&poly)?;
+                        }
+                    }
                     Head::Fn(KFn::Tan) => self.push(Rel::Tan(arg.clone()))?,
                     Head::Fn(KFn::Tanh) => self.push(Rel::Tanh(arg.clone()))?,
                     Head::Fn(KFn::Erfc) => self.push(Rel::Erfc(arg.clone()))?,
@@ -1520,6 +1819,7 @@ impl Solver {
                 }
             }
             if families_at == self.tbl.atoms.len() {
+                *done_at = done;
                 return Ok(());
             }
             self.families()?;
@@ -1681,43 +1981,7 @@ impl Solver {
             if progressed {
                 continue;
             }
-            for (ri, w, u) in &inv_rels {
-                let Some(a) = single_var(u) else { continue };
-                if *u != Poly::var(a) || !cur.has_var(*w) || !cur.has_var(a) {
-                    continue;
-                }
-                if !cur.0.keys().any(|m| exp_of(m, a) > 0 && exp_of(m, *w) > 0) {
-                    continue;
-                }
-                let aw = Poly::var(a).mul(&Poly::var(*w))?;
-                let mut next = Poly::zero();
-                let mut q = Poly::zero();
-                for (m, c) in &cur.0 {
-                    let t = exp_of(m, a).min(exp_of(m, *w));
-                    if t == 0 {
-                        next.add_term(m.clone(), c.clone());
-                        continue;
-                    }
-                    let mut m2: Mono = Vec::new();
-                    for &(v, e) in m {
-                        let e2 = if v == a || v == *w { e - t } else { e };
-                        if e2 > 0 {
-                            m2.push((v, e2));
-                        }
-                    }
-                    next.add_term(m2.clone(), c.clone());
-                    let mut s_geo = Poly::zero();
-                    let mut tp = Poly::one();
-                    for _ in 0..t {
-                        s_geo = s_geo.add(&tp);
-                        tp = tp.mul(&aw)?;
-                    }
-                    let mut mono = Poly::zero();
-                    mono.add_term(m2, c.clone());
-                    q = q.add(&mono.mul(&s_geo)?);
-                }
-                cof[*ri] = cof[*ri].add(&mult.mul(&q)?);
-                cur = next;
+            if self.cancel_inverses(&mut cur, &mut cof, &mult)? {
                 progressed = true;
             }
             if progressed {
@@ -1908,12 +2172,14 @@ pub(crate) fn kernel_header() -> &'static str {
 /// each with its cofactor.
 struct Proof {
     tbl: Table,
-    used: Vec<(Rel, Poly)>,
+    /// Relation, outer cofactor, and for a congruence its cofactors over the
+    /// relations after it (empty otherwise).
+    used: Vec<(Rel, Poly, Vec<Poly>)>,
 }
 
 impl Proof {
     fn conds(&self) -> Vec<Cond> {
-        self.used.iter().flat_map(|(r, _)| r.conds()).collect()
+        self.used.iter().flat_map(|(r, _, _)| r.conds()).collect()
     }
 
     /// `⟨atoms, relations, cofactors⟩` (a `Witness`).
@@ -1934,12 +2200,20 @@ impl Proof {
         atoms.push(']');
         let mut rels = String::from("[");
         let mut cofs = String::from("[");
-        for (i, (r, c)) in self.used.iter().enumerate() {
+        for (i, (r, c, sub)) in self.used.iter().enumerate() {
             if i > 0 {
                 rels.push_str(",\n      ");
                 cofs.push_str(",\n      ");
             }
-            r.data(&mut rels);
+            let mut sc = String::from("[");
+            for (j, d) in sub.iter().enumerate() {
+                if j > 0 {
+                    sc.push_str(", ");
+                }
+                cof_data(d, &mut sc);
+            }
+            sc.push(']');
+            r.data(&mut rels, &sc);
             cof_data(c, &mut cofs);
         }
         rels.push(']');
@@ -1949,30 +2223,133 @@ impl Proof {
 }
 
 /// Find relations and cofactors with `lhs - rhs = Σ cᵢ·(Lᵢ - Rᵢ)` in the
-/// kernel's normal form, and re-check the identity exactly.
+/// kernel's normal form, and re-check the identity exactly. The plain search
+/// runs first; congruences and constant square roots are tried only when it
+/// cannot reduce the identity.
 fn prove_identity(lhs: &R, rhs: &R) -> Result<Proof, IntegrationCertWithheld> {
+    match prove_identity_in(lhs, rhs, Mode::Plain) {
+        Err(e) if e == WITHHELD_IDENTITY => {}
+        r => return r,
+    }
+    for mode in [Mode::Congr, Mode::Canon] {
+        if let Ok(p) = prove_identity_in(lhs, rhs, mode) {
+            return Ok(p);
+        }
+    }
+    Err(WITHHELD_IDENTITY)
+}
+
+fn prove_identity_in(lhs: &R, rhs: &R, mode: Mode) -> Result<Proof, IntegrationCertWithheld> {
     let mut sv = Solver {
         tbl: Table::default(),
         rels: Vec::new(),
+        mode,
+        congr_cofs: HashMap::new(),
+        congr_done: Default::default(),
     };
     let lp = sv.tbl.norm(lhs)?;
     let rp = sv.tbl.norm(rhs)?;
     let resid = lp.sub(&rp);
-    let mut used: Vec<(Rel, Poly)> = Vec::new();
-    if !resid.is_zero() {
-        sv.build()?;
-        let cof = sv.certify_zero(resid.clone())?;
-        let mut combo = Poly::zero();
-        for ((r, _, g), c) in sv.rels.iter().zip(cof) {
-            if c.is_zero() {
-                continue;
+    if resid.is_zero() {
+        return Ok(Proof {
+            tbl: sv.tbl,
+            used: Vec::new(),
+        });
+    }
+    sv.build()?;
+    let cof = sv.certify_zero(resid.clone())?;
+    let n = sv.rels.len();
+    let sub_of = |k: usize| sv.congr_cofs.get(&k);
+    // Relations needed: those with a nonzero cofactor, and everything a needed
+    // congruence's own certificate uses.
+    let mut need = vec![false; n];
+    let mut stack: Vec<usize> = (0..n).filter(|&i| !cof[i].is_zero()).collect();
+    while let Some(i) = stack.pop() {
+        if std::mem::replace(&mut need[i], true) {
+            continue;
+        }
+        if let Some(sub) = sub_of(i) {
+            stack.extend((0..sub.len()).filter(|&j| !sub[j].is_zero()));
+        }
+    }
+    // Order: congruences first, each before every congruence it uses (the
+    // checker certifies each from the relations after it), then the rest.
+    let mut order: Vec<usize> = Vec::new();
+    let mut state = vec![0u8; n]; // 0 new, 1 on the stack, 2 placed
+    fn visit(
+        k: usize,
+        subs: &HashMap<usize, Vec<Poly>>,
+        state: &mut [u8],
+        post: &mut Vec<usize>,
+    ) -> Result<(), IntegrationCertWithheld> {
+        match state[k] {
+            2 => return Ok(()),
+            1 => return Err(WITHHELD_IDENTITY),
+            _ => {}
+        }
+        state[k] = 1;
+        if let Some(sub) = subs.get(&k) {
+            for (j, d) in sub.iter().enumerate() {
+                if !d.is_zero() && subs.contains_key(&j) {
+                    visit(j, subs, state, post)?;
+                }
             }
-            combo = combo.add(&c.mul(g)?);
-            used.push((r.clone(), c));
         }
-        if combo != resid {
-            return Err(WITHHELD_IDENTITY);
+        state[k] = 2;
+        post.push(k);
+        Ok(())
+    }
+    let mut post = Vec::new();
+    for (k, &needed) in need.iter().enumerate() {
+        if needed && sub_of(k).is_some() {
+            visit(k, &sv.congr_cofs, &mut state, &mut post)?;
         }
+    }
+    post.reverse();
+    order.extend(post);
+    order.extend((0..n).filter(|&i| need[i] && sub_of(i).is_none()));
+    let mut pos = vec![usize::MAX; n];
+    for (p, &i) in order.iter().enumerate() {
+        pos[i] = p;
+    }
+    // Re-check: the outer combination, and each congruence against the
+    // relations after it.
+    let mut combo = Poly::zero();
+    for &i in &order {
+        combo = combo.add(&cof[i].mul(&sv.rels[i].2)?);
+    }
+    if combo != resid {
+        return Err(WITHHELD_IDENTITY);
+    }
+    let mut used: Vec<(Rel, Poly, Vec<Poly>)> = Vec::new();
+    for (p, &i) in order.iter().enumerate() {
+        let mut aligned: Vec<Poly> = Vec::new();
+        if let Some(sub) = sub_of(i) {
+            let Rel::Congr(_, a, b) = &sv.rels[i].0 else {
+                return Err(WITHHELD_IDENTITY);
+            };
+            let mut s = Poly::zero();
+            for (j, d) in sub.iter().enumerate() {
+                if d.is_zero() {
+                    continue;
+                }
+                if pos[j] <= p || pos[j] == usize::MAX {
+                    return Err(WITHHELD_IDENTITY);
+                }
+                s = s.add(&d.mul(&sv.rels[j].2)?);
+                let k = pos[j] - p - 1;
+                if aligned.len() <= k {
+                    aligned.resize(k + 1, Poly::zero());
+                }
+                aligned[k] = d.clone();
+            }
+            let (a, b) = (a.clone(), b.clone());
+            let diff = sv.tbl.norm(&a)?.sub(&sv.tbl.norm(&b)?);
+            if diff != s {
+                return Err(WITHHELD_IDENTITY);
+            }
+        }
+        used.push((sv.rels[i].0.clone(), cof[i].clone(), aligned));
     }
     Ok(Proof { tbl: sv.tbl, used })
 }
@@ -2657,6 +3034,118 @@ mod tests {
         }
         let r = emit(|p, x| (p.func("airy_ai", vec![x]), p.func("airy_ai_prime", vec![x])));
         assert_eq!(r, Err(WITHHELD_SPECIAL_FUNCTION));
+    }
+
+    /// `sqrt(2/π)` as `integrate` spells it.
+    fn sqrt_2_over_pi(p: &ExprPool) -> ExprId {
+        let pi = p.symbol("pi", Domain::Real);
+        p.func(
+            "sqrt",
+            vec![p.mul(vec![p.integer(2), p.pow(pi, p.integer(-1))])],
+        )
+    }
+
+    fn dump(name: &str, src: &str) {
+        if let Ok(dir) = std::env::var("ALKAHEST_KERNEL_TEST_DUMP") {
+            let _ = std::fs::write(format!("{dir}/{name}.lean"), src);
+        }
+    }
+
+    #[test]
+    fn fresnel_with_a_constant_inside_the_argument() {
+        // ∫ sin(x²) = (√(2/π))⁻¹ · S(√(2/π)·x): the derivative has
+        // sin(π/2 · (√(2/π) x)²), which is sin(x²) only modulo √(2/π)² = 2/π and
+        // π·π⁻¹ = 1 — a congruence inside the argument.
+        for (fname, gname) in [("fresnels", "sin"), ("fresnelc", "cos")] {
+            let src = emit(|p, x| {
+                let s = sqrt_2_over_pi(p);
+                let big = p.mul(vec![
+                    p.pow(s, p.integer(-1)),
+                    p.func(fname, vec![p.mul(vec![x, s])]),
+                ]);
+                (big, p.func(gname, vec![p.pow(x, p.integer(2))]))
+            })
+            .unwrap_or_else(|e| panic!("{fname}: {e}"));
+            dump(&format!("congr_{fname}"), &src);
+            assert!(src.contains("(.congr "), "{src}");
+            assert!(src.contains("(H := [])"), "{src}");
+        }
+        // A wrong constant is still refused.
+        let r = emit(|p, x| {
+            let s = sqrt_2_over_pi(p);
+            let big = p.mul(vec![
+                p.integer(2),
+                p.pow(s, p.integer(-1)),
+                p.func("fresnels", vec![p.mul(vec![x, s])]),
+            ]);
+            (big, p.func("sin", vec![p.pow(x, p.integer(2))]))
+        });
+        assert!(r.is_err(), "{r:?}");
+        let r = emit(|p, x| {
+            // S(√(2/π)·x) differentiates to sin(x²)·√(2/π), not sin(2x²)
+            let s = sqrt_2_over_pi(p);
+            let big = p.mul(vec![
+                p.pow(s, p.integer(-1)),
+                p.func("fresnels", vec![p.mul(vec![x, s])]),
+            ]);
+            (
+                big,
+                p.func(
+                    "sin",
+                    vec![p.mul(vec![p.integer(2), p.pow(x, p.integer(2))])],
+                ),
+            )
+        });
+        assert!(r.is_err(), "{r:?}");
+    }
+
+    #[test]
+    fn gaussian_with_constant_square_roots() {
+        // ∫ e^{-4x²} = ½·erf(2x)·√(π/4): needs √(π·¼) = ½·√π.
+        let gauss = |p: &ExprPool, x: ExprId, c: ExprId| {
+            p.func("exp", vec![p.mul(vec![c, p.pow(x, p.integer(2))])])
+        };
+        let src = emit(|p, x| {
+            let pi = p.symbol("pi", Domain::Real);
+            let big = p.mul(vec![
+                p.rational(1, 2),
+                p.func("erf", vec![p.mul(vec![x, p.integer(2)])]),
+                p.func("sqrt", vec![p.mul(vec![pi, p.rational(1, 4)])]),
+            ]);
+            (big, gauss(p, x, p.integer(-4)))
+        })
+        .expect("erf(2x) cert");
+        dump("canon_erf2x", &src);
+        assert!(src.contains("(.sqrtMul "), "{src}");
+        assert!(src.contains("(H := [])"), "{src}");
+        // ∫ e^{-x²/2} = ½·erf(x·√½)·√(2π): a congruence (√½² = ½ inside exp)
+        // and canonical roots (√½ = ½·√2, √(2π) = √2·√π).
+        let src = emit(|p, x| {
+            let pi = p.symbol("pi", Domain::Real);
+            let big = p.mul(vec![
+                p.rational(1, 2),
+                p.func(
+                    "erf",
+                    vec![p.mul(vec![x, p.func("sqrt", vec![p.rational(1, 2)])])],
+                ),
+                p.func("sqrt", vec![p.mul(vec![p.integer(2), pi])]),
+            ]);
+            (big, gauss(p, x, p.rational(-1, 2)))
+        })
+        .expect("erf(x/√2) cert");
+        dump("canon_erf_half", &src);
+        assert!(src.contains("(.congr "), "{src}");
+        // the wrong constant (√π/4 instead of √(π/4)) is refused
+        let r = emit(|p, x| {
+            let pi = p.symbol("pi", Domain::Real);
+            let big = p.mul(vec![
+                p.rational(1, 2),
+                p.func("erf", vec![p.mul(vec![x, p.integer(2)])]),
+                p.mul(vec![p.func("sqrt", vec![pi]), p.rational(1, 4)]),
+            ]);
+            (big, gauss(p, x, p.integer(-4)))
+        });
+        assert!(r.is_err(), "{r:?}");
     }
 
     #[test]

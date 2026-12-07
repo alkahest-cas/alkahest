@@ -8,6 +8,7 @@ certificate's cofactor witness says the claimed identity is a combination of
 the generators.
 -/
 import Alkahest.Kernel.Expr
+import Alkahest.Kernel.Poly
 import Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic
 import Mathlib.Analysis.SpecialFunctions.Trigonometric.DerivHyp
 import Mathlib.Analysis.SpecialFunctions.Log.Basic
@@ -15,6 +16,9 @@ import Mathlib.Analysis.SpecialFunctions.Sqrt
 import Mathlib.Analysis.SpecialFunctions.Pow.Real
 
 namespace Alkahest.Kernel
+
+/-- A cofactor: terms `(monomial, numerator, denominator)`. -/
+abbrev Cof := List (Mono × Int × Nat)
 
 /-- Known identities between atoms. -/
 inductive Rel where
@@ -66,6 +70,16 @@ inductive Rel where
   | rootPow (q k : Nat) (a : AExpr)
   /-- `√a = (a ^ (1/(2k))) ^ k` for `0 ≤ a` (both sides `1` when `k = 0`). -/
   | sqrtRoot (k : Nat) (a : AExpr)
+  /-- `√(a⁻¹) = (√a)⁻¹`. -/
+  | sqrtInv (a : AExpr)
+  /-- `√(a ^ 2) = a` for `0 ≤ a`. -/
+  | sqrtSq (a : AExpr)
+  /-- Congruence `f a = f b`, for a function argument that normalises differently on the two
+  sides (`sin (π/2 · (√(2/π) x)²)` against `sin (x²)`). It is *not* context-free: `a = b` is
+  itself certified, by the cofactors `cs` (one per relation after this one in the witness, as
+  in `combo`; a missing cofactor is `0`), so it holds only where those later relations do
+  (`Rel.sound`'s hypothesis `hc`, discharged by `combo_sound`). -/
+  | congr (f : Fn) (a b : AExpr) (cs : List Cof)
   deriving DecidableEq, Repr
 
 namespace Rel
@@ -96,6 +110,9 @@ def lhs : Rel → AExpr
   | .root q a => .pow (.app (.root q) a) q
   | .rootPow q k a => if k = 0 then .one else .app (.root q) a
   | .sqrtRoot k a => if k = 0 then .one else .app .sqrt a
+  | .sqrtInv a => .app .sqrt (.inv a)
+  | .sqrtSq a => .app .sqrt (.pow a 2)
+  | .congr f a _ _ => .app f a
 
 /-- Right-hand side. -/
 def rhs : Rel → AExpr
@@ -125,6 +142,9 @@ def rhs : Rel → AExpr
   | .root q a => if q = 0 then .one else a
   | .rootPow q k a => .pow (.app (.root (q * k)) a) k
   | .sqrtRoot k a => .pow (.app (.root (2 * k)) a) k
+  | .sqrtInv a => .inv (.app .sqrt a)
+  | .sqrtSq a => a
+  | .congr f _ b _ => .app f b
 
 /-- Side conditions. -/
 def conds : Rel → List Cond
@@ -136,9 +156,13 @@ def conds : Rel → List Cond
   | .root _ a => [.nonneg a]
   | .rootPow _ _ a => [.nonneg a]
   | .sqrtRoot _ a => [.nonneg a]
+  | .sqrtSq a => [.nonneg a]
   | _ => []
 
-theorem sound (ρ : List ℝ) (r : Rel) (h : ∀ c ∈ r.conds, c.holds ρ) :
+/-- Every relation holds under its side conditions; a congruence also needs its arguments'
+equality `hc`, which the checker certifies from the relations after it (`combo_sound`). -/
+theorem sound (ρ : List ℝ) (r : Rel) (h : ∀ c ∈ r.conds, c.holds ρ)
+    (hc : ∀ f a b cs, r = .congr f a b cs → a.eval ρ = b.eval ρ) :
     r.lhs.eval ρ = r.rhs.eval ρ := by
   cases r with
   | inv u =>
@@ -203,6 +227,11 @@ theorem sound (ρ : List ℝ) (r : Rel) (h : ∀ c ∈ r.conds, c.holds ρ) :
       have hk' : (k : ℝ) ≠ 0 := by exact_mod_cast hk.ne'
       push_cast
       field_simp
+  | sqrtInv a => simp [lhs, rhs, AExpr.eval, Fn.eval, Real.sqrt_inv]
+  | sqrtSq a =>
+    have ha : 0 ≤ a.eval ρ := h (.nonneg a) (by simp [conds])
+    simp [lhs, rhs, AExpr.eval, Fn.eval, Real.sqrt_sq ha]
+  | congr f a b cs => simp [lhs, rhs, AExpr.eval, hc f a b cs rfl]
 
 end Rel
 

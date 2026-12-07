@@ -89,6 +89,11 @@ INTEGRANDS = [
     "x^2*exp(-x^2)",
     "sin(x)/x",
     "sin(2*x)/x",
+    # constants inside a special function's argument (congruence, constant square roots)
+    "sin(x^2)",
+    "cos(x^2)",
+    "exp(-4*x^2)",
+    "exp(-x^2/2)",
 ]
 
 # Below this many certificates the emitter is considered broken.
