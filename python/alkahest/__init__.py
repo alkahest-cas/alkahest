@@ -3606,6 +3606,7 @@ __all__ = [
     "assoc_laguerre_l",
     "assoc_legendre_p",
     "atan",
+    "atan2",
     "atanh",
     # P1 search plumbing item 5 — batch/streaming fan-out
     "batch_map",
@@ -3711,6 +3712,7 @@ __all__ = [
     "fresnelc",
     "fresnels",
     "functions_to_symbols",
+    "gamma",
     "gamma_contract",
     "gamma_trace",
     # F25

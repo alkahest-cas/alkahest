@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import functools as _functools
 import re
+from typing import TYPE_CHECKING, Any
 
 from .alkahest import Expr as _Expr
 from .alkahest import PoolError as _PoolError
 from .exceptions import ParseError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # Deepest grammatical nesting the parser accepts: parentheses, prefix signs,
 # right-associated powers and function arguments each add one level.  Equal
@@ -86,141 +90,13 @@ def _negate_literal(pool, operand):
 
 
 # ---------------------------------------------------------------------------
-# Known math functions (one or two arguments)
+# Known math functions
 # ---------------------------------------------------------------------------
-
-_FUNC_NAMES = frozenset(
-    {
-        "sin",
-        "cos",
-        "tan",
-        "sinh",
-        "cosh",
-        "tanh",
-        "asin",
-        "acos",
-        "atan",
-        "asinh",
-        "acosh",
-        "atanh",
-        "atan2",
-        "exp",
-        "log",
-        "sqrt",
-        "abs",
-        "sign",
-        "floor",
-        "ceil",
-        "round",
-        "erf",
-        "erfc",
-        "erfi",
-        "gamma",
-        "lambert_w",
-        "lambert_wm1",
-        "digamma",
-        "bessel_j0",
-        "bessel_j1",
-        "EllipticK",
-        "EllipticE",
-        "EllipticF",
-        "EllipticPi",
-        "JacobiSN",
-        "JacobiCN",
-        "JacobiDN",
-        "JacobiAmplitude",
-        "WeierstrassP",
-        "WeierstrassPPrime",
-        # The non-elementary output basis (3.10.0).  Without these the
-        # integrator can emit an antiderivative that neither parser can read
-        # back, so ``parse(str(integrate(f)))`` is not a round trip.  Mirrors
-        # ``KNOWN_FUNCS`` in ``alkahest-core/src/parse.rs``.
-        "Ei",
-        "li",
-        "Si",
-        "Ci",
-        "Shi",
-        "Chi",
-        "fresnels",
-        "fresnelc",
-        "dilog",
-        "trigamma",
-        # Orthogonal polynomials (G11a).  Read back as the unevaluated node,
-        # like the Rust parser; mirrors ``KNOWN_FUNCS`` there.
-        "legendre_p",
-        "assoc_legendre_p",
-        "hermite_h",
-        "hermite_he",
-        "laguerre_l",
-        "assoc_laguerre_l",
-        "chebyshev_t",
-        "chebyshev_u",
-        "gegenbauer_c",
-        "jacobi_p",
-        # Bessel, Airy, zeta, polylog (G11b), read back as the node.
-        "bessel_j",
-        "bessel_y",
-        "bessel_i",
-        "bessel_k",
-        "spherical_jn",
-        "spherical_yn",
-        "airy_ai",
-        "airy_bi",
-        "airy_ai_prime",
-        "airy_bi_prime",
-        "zeta",
-        "hurwitz_zeta",
-        "polylog",
-        # Polygamma and hypergeometric pFq (G11c), read back as the node.
-        "polygamma",
-        "hyper",
-        # F24: zeta'(s) and the Hankel pair, read back as the node.
-        "zeta_prime",
-        "zeta_deriv",
-        "hankel1",
-        "hankel2",
-        # Beta and incomplete gamma (F11), read back as the node.
-        "beta",
-        "uppergamma",
-        "lowergamma",
-        # F25: the log-gamma function.
-        "loggamma",
-        # Reciprocal trig / hyperbolic functions (desugared to base(x) ** -1).
-        "sec",
-        "csc",
-        "cot",
-        "sech",
-        "csch",
-        "coth",
-        # Desugared to ``u ** Fraction(1, 3)``; see ``_apply_func``.
-        "cbrt",
-        # SymPy spellings with a Python constructor but no node of their own,
-        # desugared to their definitions (mirrors ``desugar_call`` in
-        # ``alkahest-core/src/parse.rs``): factorial/binomial through gamma,
-        # harmonic through digamma (or zeta/hurwitz_zeta for an order m >= 2),
-        # the inverse reciprocal functions through atan/acos/asin/atanh/acosh/
-        # asinh of 1/u, and the aliases Abs and ln.  (``erfi`` is a primitive
-        # of its own, listed with erf above.)
-        "factorial",
-        "binomial",
-        "harmonic",
-        "acot",
-        "asec",
-        "acsc",
-        "acoth",
-        "asech",
-        "acsch",
-        "Abs",
-        "ln",
-        # Complex parts and extrema (nodes of their own).
-        "re",
-        "im",
-        "arg",
-        "conjugate",
-        "min",
-        "max",
-    }
-)
+#
+# Every registered primitive (and each alias, ``ln`` for ``log``) is known to
+# the parser through the native registry — see ``_function_table``.  The
+# tables below are only what the registry cannot say: which Python constructor
+# builds each node, and the spellings the parser desugars to definitions.
 
 # Reciprocal trig / hyperbolic functions map to the elementary primitive they
 # are the reciprocal of; a call ``f(x)`` is desugared to ``base(x) ** -1`` so no
@@ -811,117 +687,116 @@ def _apply_undefined(name: str, args: list, offset: int, pool, symbols):
     return _ak.subs(args[0], {args[1]: args[2]})
 
 
+# Node names whose Python constructor is spelled differently.  Any other
+# registered primitive is built by the ``alkahest`` attribute of its own name.
+# The spelling read is the *node* name, not the constructor's — ``Si(x)`` is
+# what ``str(expr)`` prints, and a round trip is the whole point.
+_CONSTRUCTOR_OF_NODE: dict[str, str] = {
+    "EllipticK": "elliptic_k",
+    "EllipticE": "elliptic_e",  # 1 arg (complete) or 2 args (incomplete)
+    "EllipticF": "elliptic_f",
+    "EllipticPi": "elliptic_pi",
+    "JacobiSN": "jacobi_sn",
+    "JacobiCN": "jacobi_cn",
+    "JacobiDN": "jacobi_dn",
+    "JacobiAmplitude": "jacobi_am",
+    "WeierstrassP": "weierstrass_wp",
+    "WeierstrassPPrime": "weierstrass_wp_prime",
+    "Ei": "exp_integral_ei",
+    "li": "log_integral",
+    "Si": "sin_integral",
+    "Ci": "cos_integral",
+    "Shi": "sinh_integral",
+    "Chi": "cosh_integral",
+    "diracdelta": "dirac_delta",
+}
+
+# Constructors that expand by default (orthogonal polynomials, half-integer
+# Bessel orders): the parser builds the node, never the expansion, so that
+# ``parse(str(e))`` reproduces ``e``.
+_UNEXPANDED: frozenset[str] = frozenset(
+    {
+        "legendre_p",
+        "assoc_legendre_p",
+        "hermite_h",
+        "hermite_he",
+        "laguerre_l",
+        "assoc_laguerre_l",
+        "chebyshev_t",
+        "chebyshev_u",
+        "gegenbauer_c",
+        "jacobi_p",
+        "bessel_j",
+        "bessel_y",
+        "bessel_i",
+        "bessel_k",
+        "spherical_jn",
+        "spherical_yn",
+        "hankel1",
+        "hankel2",
+    }
+)
+
+# SymPy spellings with a Python constructor but no node of their own, built
+# from their definitions (``factorial(n) = gamma(n + 1)``, exact for an integer
+# literal; mirrors ``desugar_call`` in ``alkahest-core/src/parse.rs``), with
+# their argument counts.
+_DESUGARED: dict[str, tuple[int, int]] = {
+    "factorial": (1, 1),
+    "binomial": (2, 2),
+    "harmonic": (1, 2),
+}
+
+_UNBOUNDED = 1 << 30
+
+
+@_functools.cache
+def _function_table() -> dict[str, tuple[Callable[..., Any], int, int]]:
+    """``name -> (constructor, min_args, max_args)`` for every name the parser
+    builds through a constructor: each registered primitive and alias (from
+    the native registry) and the ``_DESUGARED`` spellings.  Built once."""
+    import alkahest as _ak
+    from alkahest import alkahest as _native
+
+    def constructor(attr: str, name: str):
+        fn = getattr(_ak, attr, None)
+        if fn is None:
+            fn = getattr(_native, attr, None)
+        if fn is None:
+            # A primitive registered natively with no Python constructor is
+            # a build inconsistency, not bad input; say so instead of an
+            # ``AttributeError`` from inside the parser on every call.
+            raise ParseError(
+                f"the parser cannot build {name!r}: it is a registered primitive, "
+                f"but alkahest has no constructor {attr!r} for it",
+                remediation=(
+                    "export a constructor for it, or map its node name to one in "
+                    "alkahest._parse._CONSTRUCTOR_OF_NODE "
+                    "(tests/test_primitive_registry_drift.py checks this)"
+                ),
+                code="E-PARSE-003",
+            )
+        return fn
+
+    table: dict[str, tuple[Callable[..., Any], int, int]] = {}
+    for row in _native._primitive_table():
+        name = row["name"]
+        fn = constructor(_CONSTRUCTOR_OF_NODE.get(name, name), name)
+        if name in _UNEXPANDED:
+            fn = _functools.partial(fn, expand=False)
+        hi = _UNBOUNDED if row["max_args"] is None else row["max_args"]
+        for spelling in (name, *row["aliases"]):
+            table[spelling] = (fn, row["min_args"], hi)
+    for name, (lo, hi) in _DESUGARED.items():
+        table[name] = (constructor(name, name), lo, hi)
+    return table
+
+
 def _apply_func(name: str, args: list, offset: int, pool=None):
     # Local import to avoid circular dependency at module load time.
     import alkahest as _ak
 
-    _funcs = {
-        "sin": _ak.sin,
-        "cos": _ak.cos,
-        "tan": _ak.tan,
-        "sinh": _ak.sinh,
-        "cosh": _ak.cosh,
-        "tanh": _ak.tanh,
-        "asin": _ak.asin,
-        "acos": _ak.acos,
-        "atan": _ak.atan,
-        "asinh": _ak.asinh,
-        "acosh": _ak.acosh,
-        "atanh": _ak.atanh,
-        "atan2": _ak.atan2,
-        "exp": _ak.exp,
-        "log": _ak.log,
-        "sqrt": _ak.sqrt,
-        "abs": _ak.abs,
-        "sign": _ak.sign,
-        "floor": _ak.floor,
-        "ceil": _ak.ceil,
-        "round": _ak.round,
-        "erf": _ak.erf,
-        "erfc": _ak.erfc,
-        "erfi": _ak.erfi,
-        "gamma": _ak.gamma,
-        "lambert_w": _ak.lambert_w,
-        "lambert_wm1": _ak.lambert_wm1,
-        "digamma": _ak.digamma,
-        "bessel_j0": _ak.bessel_j0,
-        "bessel_j1": _ak.bessel_j1,
-        # Elliptic special functions (parameter convention m = k^2).
-        "EllipticK": _ak.elliptic_k,
-        "EllipticE": _ak.elliptic_e,  # 1 arg (complete) or 2 args (incomplete)
-        "EllipticF": _ak.elliptic_f,
-        "EllipticPi": _ak.elliptic_pi,
-        "JacobiSN": _ak.jacobi_sn,
-        "JacobiCN": _ak.jacobi_cn,
-        "JacobiDN": _ak.jacobi_dn,
-        "JacobiAmplitude": _ak.jacobi_am,
-        "WeierstrassP": _ak.weierstrass_wp,
-        "WeierstrassPPrime": _ak.weierstrass_wp_prime,
-        # The non-elementary output basis (3.10.0).  The integrator emits
-        # these, so the parser has to be able to read them back; mirrors
-        # ``KNOWN_FUNCS`` in ``alkahest-core/src/parse.rs``.  The spelling is
-        # the *node* name, not the Python constructor's name — ``Si(x)`` is
-        # what ``str(expr)`` prints, and a round trip is the whole point.
-        "Ei": _ak.exp_integral_ei,
-        "li": _ak.log_integral,
-        "Si": _ak.sin_integral,
-        "Ci": _ak.cos_integral,
-        "Shi": _ak.sinh_integral,
-        "Chi": _ak.cosh_integral,
-        "fresnels": _ak.fresnels,
-        "fresnelc": _ak.fresnelc,
-        "dilog": _ak.dilog,
-        "trigamma": _ak.trigamma,
-        # Orthogonal polynomials (G11a): the node, never the expansion, so
-        # that ``parse(str(e))`` reproduces ``e``.
-        "legendre_p": _functools.partial(_ak.legendre_p, expand=False),
-        "assoc_legendre_p": _functools.partial(_ak.assoc_legendre_p, expand=False),
-        "hermite_h": _functools.partial(_ak.hermite_h, expand=False),
-        "hermite_he": _functools.partial(_ak.hermite_he, expand=False),
-        "laguerre_l": _functools.partial(_ak.laguerre_l, expand=False),
-        "assoc_laguerre_l": _functools.partial(_ak.assoc_laguerre_l, expand=False),
-        "chebyshev_t": _functools.partial(_ak.chebyshev_t, expand=False),
-        "chebyshev_u": _functools.partial(_ak.chebyshev_u, expand=False),
-        "gegenbauer_c": _functools.partial(_ak.gegenbauer_c, expand=False),
-        "jacobi_p": _functools.partial(_ak.jacobi_p, expand=False),
-        # Bessel, Airy, zeta, polylog (G11b): the node, not the half-integer
-        # expansion, so that ``parse(str(e))`` reproduces ``e``.
-        "bessel_j": _functools.partial(_ak.bessel_j, expand=False),
-        "bessel_y": _functools.partial(_ak.bessel_y, expand=False),
-        "bessel_i": _functools.partial(_ak.bessel_i, expand=False),
-        "bessel_k": _functools.partial(_ak.bessel_k, expand=False),
-        "spherical_jn": _functools.partial(_ak.spherical_jn, expand=False),
-        "spherical_yn": _functools.partial(_ak.spherical_yn, expand=False),
-        "airy_ai": _ak.airy_ai,
-        "airy_bi": _ak.airy_bi,
-        "airy_ai_prime": _ak.airy_ai_prime,
-        "airy_bi_prime": _ak.airy_bi_prime,
-        "zeta": _ak.zeta,
-        "hurwitz_zeta": _ak.hurwitz_zeta,
-        "polylog": _ak.polylog,
-        "polygamma": _ak.polygamma,
-        "zeta_prime": _ak.zeta_prime,
-        "zeta_deriv": _ak.zeta_deriv,
-        "loggamma": _ak.loggamma,
-        "hankel1": _functools.partial(_ak.hankel1, expand=False),
-        "hankel2": _functools.partial(_ak.hankel2, expand=False),
-        "beta": _ak.beta,
-        "uppergamma": _ak.uppergamma,
-        "lowergamma": _ak.lowergamma,
-        # Not nodes: built from their definitions by the Python constructors
-        # (``factorial(n) = gamma(n + 1)``, exact for an integer literal).
-        "factorial": _ak.factorial,
-        "binomial": _ak.binomial,
-        "harmonic": _ak.harmonic,
-        "Abs": _ak.abs,
-        "ln": _ak.log,
-        "re": _ak.re,
-        "im": _ak.im,
-        "arg": _ak.arg,
-        "conjugate": _ak.conjugate,
-        "min": _ak.min,
-        "max": _ak.max,
-    }
+    _funcs = _function_table()
     # ``hyper(p, q, a1..ap, b1..bq, z)`` — the printed form of
     # ``alkahest.hyper([a…], [b…], z)``; the two leading integers split the
     # parameter list.  Mirrors ``crate::specfun::hyper::parts``.
@@ -969,7 +844,7 @@ def _apply_func(name: str, args: list, offset: int, pool=None):
                 f"{name} takes exactly 1 argument, got {len(args)}",
                 span=(offset, offset + len(name)),
             )
-        return _funcs[base](*args) ** -1
+        return _funcs[base][0](*args) ** -1
     base = _INVERSE_RECIPROCAL_BASE.get(name)
     if base is not None:
         if len(args) != 1:
@@ -987,8 +862,8 @@ def _apply_func(name: str, args: list, offset: int, pool=None):
         }[base]
         return inverse(args[0] ** -1)
 
-    fn = _funcs.get(name)
-    if fn is None:
+    entry = _funcs.get(name)
+    if entry is None:
         raise ParseError(
             f"unknown function {name!r}",
             span=(offset, offset + len(name)),
@@ -1002,53 +877,15 @@ def _apply_func(name: str, args: list, offset: int, pool=None):
     # A wrong argument count (``sin()``, ``sin(x, x)``, ``EllipticPi(x)``) is
     # a parse error, as it is in the Rust parser — not a ``TypeError`` from
     # the constructor, which is not an ``AlkahestError`` at all.
-    lo, hi = _ARITY.get(name, (1, 1))
+    fn, lo, hi = entry
     if not lo <= len(args) <= hi:
-        want = f"at least {lo}" if hi >= 1 << 30 else str(lo) if lo == hi else f"{lo} or {hi}"
+        want = f"at least {lo}" if hi >= _UNBOUNDED else str(lo) if lo == hi else f"{lo} or {hi}"
         noun = "argument" if lo == hi == 1 else "arguments"
         raise ParseError(
             f"{name} takes {want} {noun}, got {len(args)}",
             span=(offset, offset + len(name)),
         )
     return fn(*args)
-
-
-# Argument counts of the parser's functions that are not unary.  Mirrors
-# ``known_func_arity`` in ``alkahest-core/src/kernel/func_arity.rs``.
-_ARITY: dict[str, tuple[int, int]] = {
-    "atan2": (2, 2),
-    "EllipticE": (1, 2),
-    "EllipticF": (2, 2),
-    "EllipticPi": (3, 3),
-    "legendre_p": (2, 2),
-    "hermite_h": (2, 2),
-    "hermite_he": (2, 2),
-    "laguerre_l": (2, 2),
-    "chebyshev_t": (2, 2),
-    "chebyshev_u": (2, 2),
-    "assoc_legendre_p": (3, 3),
-    "assoc_laguerre_l": (3, 3),
-    "gegenbauer_c": (3, 3),
-    "jacobi_p": (4, 4),
-    "bessel_j": (2, 2),
-    "bessel_y": (2, 2),
-    "bessel_i": (2, 2),
-    "bessel_k": (2, 2),
-    "spherical_jn": (2, 2),
-    "spherical_yn": (2, 2),
-    "hurwitz_zeta": (2, 2),
-    "polylog": (2, 2),
-    "polygamma": (2, 2),
-    "hankel1": (2, 2),
-    "hankel2": (2, 2),
-    "beta": (2, 2),
-    "uppergamma": (2, 2),
-    "lowergamma": (2, 2),
-    "binomial": (2, 2),
-    "harmonic": (1, 2),
-    "min": (2, 1 << 30),
-    "max": (2, 1 << 30),
-}
 
 
 # ---------------------------------------------------------------------------
