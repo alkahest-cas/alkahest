@@ -21,6 +21,10 @@ use std::fmt;
 pub use complex_f64::{eval_complex_f64, ComplexF64};
 pub(crate) use id_map::IdMap;
 pub(crate) use root_sum::eval_root_sum_f64;
+/// The `f64` value of a named real constant (`pi`, `EulerGamma`, `Catalan`,
+/// `Glaisher`, `GoldenRatio`, `StieltjesGamma{n}`) — the one table every
+/// evaluator and backend resolves an unbound constant through.
+pub use symbols::constant_value_f64;
 
 /// Input bindings and representation selected for an evaluation.
 ///
