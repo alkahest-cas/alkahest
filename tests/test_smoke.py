@@ -445,12 +445,18 @@ def test_lean_definite_log_positive_bounds_certificate():
     assert "intervalIntegrable_log" in cert
 
 
-def test_lean_definite_log_withholds_zero_endpoint():
-    """∫_0^1 log x is singular at 0 — withhold rather than claim FTC."""
+def test_lean_definite_log_certifies_integrable_zero_endpoint():
+    """∫_0^1 log x is singular at 0 but integrable: `defint_open_sound` (F
+    continuous at 0, log x ≤ 0 on (0, 1)). ∫_0^1 1/x is not, and withholds."""
     p = pool()
     x = p.symbol("x")
     r = integrate(log(x), x, p.integer(0), p.integer(1))
-    assert r.certificate is None
+    assert r.certificate is not None
+    assert "defint_open_sound" in r.certificate
+    try:
+        r = integrate(p.integer(1) / x, x, p.integer(0), p.integer(1))
+    except Exception:  # integrate may itself refuse the divergent integral
+        return
     with pytest.raises(alkahest.CertificateUnavailableError):
         to_lean(r)
 
