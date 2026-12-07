@@ -109,11 +109,11 @@ proptest! {
             if !va.is_finite() || !vb.is_finite() {
                 continue;
             }
-            // The emitter may evaluate a polynomial in Horner form, so the two
-            // sides agree to rounding, not bit for bit. `sin`/`cos` of a huge
-            // argument turns a rounding difference of that argument into an
-            // O(1)-relative one in the value: `sin` of a degree-60 polynomial
-            // around 1e12 differs by ~1e-4 when the argument moves one ulp.
+            // The emitter may evaluate an expanded polynomial in Horner form,
+            // so the two sides agree to rounding, not bit for bit. `sin`/`cos`
+            // of a huge argument turns a rounding difference of that argument
+            // into an O(1)-relative one in the value: one ulp of 1e12 moves
+            // `sin` by ~1e-4.
             // That is the conditioning of the expression, not a round-trip
             // defect; such points prove nothing either way.
             let ill_conditioned = trig_args.iter().any(|&a| {
@@ -131,30 +131,30 @@ proptest! {
     }
 }
 
-/// The conditioning guard is what the property needs, not slack: the round
-/// trip of `sin((x+3)^5·(x+4)^5·(x+5)^5)` evaluates its argument (≈ 1.1e11 at
-/// `x = 1.5`) as an expanded Horner polynomial, a few ulps away from the
-/// factored product. The arguments agree to rounding; the `sin` values do
-/// not — at `x = 0.25` they were −0.70005858 and −0.70005875 (relative
-/// difference 2.4e-7, against the property's 1e-9), which is the intermittent
-/// failure CI saw (relative error ~5e-5 on another random tree).
+/// The conditioning guard is what the property needs, not slack. The emitter
+/// lifts an already-expanded polynomial into Horner form, which agrees with
+/// the sum as written to rounding, not bit for bit. Here the argument
+/// `Σ_{k≤60} x^k` is about 1e10 at `x = 1.5`: the two arguments agree to
+/// 1e-12 relative, and `sin` of them can still differ far beyond the
+/// property's 1e-9 — that is the conditioning of `sin` at 1e10, which the
+/// guard excludes. (Products and powers of sums are no longer expanded at all:
+/// `(x−1)^5·((x+5)^5)^5` expanded gave −64 at x = 1 instead of 0; see
+/// `emit::tests::a_product_of_sums_is_not_expanded`.)
 #[test]
 fn a_huge_trig_argument_is_only_rounding_apart() {
     let pool = ExprPool::new();
     let x = pool.symbol("x", Domain::Real);
     let y = pool.symbol("y", Domain::Real);
-    let f = |c: i32| pool.pow(pool.add(vec![x, pool.integer(c)]), pool.integer(5));
-    let arg = pool.mul(vec![f(3), f(4), f(5)]);
-    let back = |e: ExprId| {
-        let text = emit_dialect(e, &[x, y], &EmitOptions::default(), &pool);
-        parse_dialect(&text, &[x, y], &pool).expect("round trip")
-    };
+    let arg = pool.add((0..=60).map(|k| pool.pow(x, pool.integer(k))).collect());
+    let text = emit_dialect(arg, &[x, y], &EmitOptions::default(), &pool);
+    assert!(text.contains("alkahest.horner"), "{text}");
+    let back = parse_dialect(&text, &[x, y], &pool).expect("round trip");
     let mut env = HashMap::new();
     env.insert(x, 1.5);
     env.insert(y, 0.0);
     let (a0, a1) = (
         eval_interp(arg, &env, &pool).unwrap(),
-        eval_interp(back(arg), &env, &pool).unwrap(),
+        eval_interp(back, &env, &pool).unwrap(),
     );
     assert!(a0.abs() > TRIG_ARG_MAX);
     assert!((a0 - a1).abs() <= 1e-12 * a0.abs(), "{a0} vs {a1}");
