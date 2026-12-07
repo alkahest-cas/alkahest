@@ -1138,7 +1138,7 @@ fn has_cancelled_singularity(expr: ExprId, pool: &ExprPool) -> bool {
     fn is_log_type(name: &str) -> bool {
         matches!(
             name,
-            "log" | "ln" | "Ei" | "Ci" | "Chi" | "li" | "atanh" | "acoth"
+            "log" | "ln" | "Ei" | "Ci" | "Chi" | "li" | "atanh" | "acoth" | "lambert_wm1"
         )
     }
     fn is_closed_zero(e: ExprId, pool: &ExprPool) -> bool {
@@ -3218,6 +3218,13 @@ fn try_log_singular_regrouping(
         let Some(&(_, w0)) = group.first() else {
             continue;
         };
+        // A parameter that may be 0 can make every argument identically 0
+        // (`Ei(2·y·x) − Ei(y·x)` at `y = 0` is undefined everywhere), so
+        // the identity is used only when every other symbol in `w₀` is
+        // declared positive or nonzero.
+        if has_possibly_zero_parameter(w0, var, pool) {
+            return Ok(None);
+        }
         let coeff_sum = simplify(pool.add(group.iter().map(|&(c, _)| c).collect()), pool).value;
         if !matches!(pool.get(coeff_sum), ExprData::Integer(n) if n.0 == 0) {
             return Ok(None);
@@ -3284,6 +3291,39 @@ fn try_log_singular_regrouping(
     Ok(is_usable_limit_value(v, pool).then_some(v))
 }
 
+/// `true` when `w` mentions a symbol other than `var` that is not declared
+/// `Positive` or `NonZero` (named constants such as `pi` excepted).
+fn has_possibly_zero_parameter(w: ExprId, var: ExprId, pool: &ExprPool) -> bool {
+    use crate::kernel::Domain;
+    let mut stack = vec![w];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n) || n == var {
+            continue;
+        }
+        let bad = pool.with(n, |d| match d {
+            ExprData::Symbol { name, domain, .. } => {
+                !matches!(domain, Domain::Positive | Domain::NonZero)
+                    && crate::eval::symbols::constant_value_f64(name).is_none()
+            }
+            ExprData::Add(xs) | ExprData::Mul(xs) | ExprData::Func { args: xs, .. } => {
+                stack.extend_from_slice(xs);
+                false
+            }
+            ExprData::Pow { base, exp } => {
+                stack.push(*base);
+                stack.push(*exp);
+                false
+            }
+            _ => false,
+        });
+        if bad {
+            return true;
+        }
+    }
+    false
+}
+
 /// `true` when `w` is a polynomial with literal coefficients in `var`, and
 /// `var` is declared real — so `w` is real wherever `var` is.
 fn real_polynomial_in(w: ExprId, var: ExprId, pool: &ExprPool) -> bool {
@@ -3318,7 +3358,16 @@ fn log_singular_argument_sign(
         }
         idx += 1;
     }
-    let c = constant_f64(*exp.coeffs.get(idx)?, pool)?;
+    let lead = *exp.coeffs.get(idx)?;
+    let c = match constant_f64(lead, pool) {
+        Some(c) => c,
+        // A symbolic leading coefficient (`w·x` with `w > 0`): its declared sign.
+        None => match coefficient_sign(simplify(lead, pool).value, pool)? {
+            Sign::Positive => 1.0,
+            Sign::Negative => -1.0,
+            Sign::Zero => return None,
+        },
+    };
     if c == 0.0 {
         return None;
     }
@@ -4172,6 +4221,129 @@ mod tests {
         assert!(has_unusable_node(f("Ci", p.integer(-2)), &p));
         assert!(!has_unusable_node(f("li", p.integer(0)), &p));
         assert!(!has_unusable_node(f("Ei", p.integer(-1)), &p));
+    }
+
+    /// Review of #652: a free parameter in the argument hid the singular point
+    /// (`2·w·0` has no numeric value), so the cancelled form still folded to
+    /// `0`. Each of these must now be its true value or a refusal.
+    #[test]
+    fn a_parameter_does_not_hide_a_singular_point() {
+        let p = ExprPool::new();
+        let x = p.symbol("x", Domain::Real);
+        let w = p.symbol("w", Domain::Positive);
+        let y = p.symbol("y", Domain::Real);
+        let k = p.symbol("k", Domain::Real);
+        let f = |n: &str, a: ExprId| p.func(n.to_string(), vec![a]);
+        let m = |a: ExprId, b: ExprId| p.mul(vec![a, b]);
+        let two = |e: ExprId| p.mul(vec![p.integer(2), e]);
+        let diff = |a: ExprId, b: ExprId| p.add(vec![a, p.mul(vec![p.integer(-1), b])]);
+        let (wx, yx) = (m(w, x), m(y, x));
+        let ylog = m(y, f("log", x));
+        let z0 = p.integer(0);
+        let cases: Vec<(&str, ExprId, ExprId, LimitDirection)> = vec![
+            (
+                "Ei(2wx)-Ei(wx)",
+                diff(f("Ei", two(wx)), f("Ei", wx)),
+                z0,
+                LimitDirection::Plus,
+            ),
+            (
+                "Ei(2yx)-Ei(yx)",
+                diff(f("Ei", two(yx)), f("Ei", yx)),
+                z0,
+                LimitDirection::Plus,
+            ),
+            (
+                "Ci(2wx)-Ci(wx)",
+                diff(f("Ci", two(wx)), f("Ci", wx)),
+                z0,
+                LimitDirection::Plus,
+            ),
+            (
+                "gamma(2yx)-gamma(yx)",
+                diff(f("gamma", two(yx)), f("gamma", yx)),
+                z0,
+                LimitDirection::Plus,
+            ),
+            (
+                "digamma(2yx)-digamma(yx)",
+                diff(f("digamma", two(yx)), f("digamma", yx)),
+                z0,
+                LimitDirection::Plus,
+            ),
+            (
+                "Ei(2x+yx)-Ei(x+yx)",
+                diff(
+                    f("Ei", p.add(vec![two(x), yx])),
+                    f("Ei", p.add(vec![x, yx])),
+                ),
+                z0,
+                LimitDirection::Plus,
+            ),
+            (
+                "k(Ei(2y log x)-Ei(y log x)) @1",
+                m(k, diff(f("Ei", two(ylog)), f("Ei", ylog))),
+                p.integer(1),
+                LimitDirection::Bidirectional,
+            ),
+        ];
+        for (label, e, at, dir) in cases {
+            if let Ok(v) = limit(e, x, at, dir, &p) {
+                assert_ne!(v, p.integer(0), "{label}: returned 0");
+                if label.starts_with("Ei(2wx)") || label.starts_with("Ci(2wx)") {
+                    let got = constant_f64(v, &p);
+                    assert!(
+                        got.is_some_and(|g| (g - std::f64::consts::LN_2).abs() < 1e-12),
+                        "{label}: {}",
+                        p.display(v)
+                    );
+                }
+            }
+        }
+        // The positive-parameter rows are answered, not just not-wrong.
+        for e in [
+            diff(f("Ei", two(wx)), f("Ei", wx)),
+            diff(f("Ci", two(wx)), f("Ci", wx)),
+        ] {
+            assert!(limit(e, x, z0, LimitDirection::Plus, &p).is_ok());
+        }
+        // Table rows added in review: ζ(s, a) at a = 0 for s = 2, W₋₁ at 0,
+        // and trigonometric poles.
+        let pi = p.symbol("pi", Domain::Real);
+        let half_pi = p.mul(vec![p.rational(1, 2), pi]);
+        for (label, e, at, dir) in [
+            (
+                "hurwitz_zeta(2,x)-hurwitz_zeta(2,2x)",
+                diff(
+                    p.func("hurwitz_zeta".to_string(), vec![p.integer(2), x]),
+                    p.func("hurwitz_zeta".to_string(), vec![p.integer(2), two(x)]),
+                ),
+                z0,
+                LimitDirection::Plus,
+            ),
+            (
+                "lambert_wm1(x)-lambert_wm1(2x)",
+                diff(f("lambert_wm1", x), f("lambert_wm1", two(x))),
+                z0,
+                LimitDirection::Minus,
+            ),
+            (
+                "tan(x)-tan(2x-pi/2)",
+                diff(
+                    f("tan", x),
+                    f(
+                        "tan",
+                        p.add(vec![two(x), p.mul(vec![p.integer(-1), half_pi])]),
+                    ),
+                ),
+                half_pi,
+                LimitDirection::Minus,
+            ),
+        ] {
+            if let Ok(v) = limit(e, x, at, dir, &p) {
+                assert_ne!(v, p.integer(0), "{label}: returned 0");
+            }
+        }
     }
 
     /// Audit C4: an undefined constant makes the expression undefined at every

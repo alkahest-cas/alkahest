@@ -52,7 +52,8 @@ def _limit(src, point, direction):
     x = p.symbol("x")
     k = p.symbol("k")
     e = ak.parse(src, p, {"x": x, "k": k})
-    args = (e, x, p.integer(point)) + ((direction,) if direction else ())
+    pt = point if not isinstance(point, int) else p.integer(point)
+    args = (e, x, pt) + ((direction,) if direction else ())
     return p, ak.limit(*args).value
 
 
@@ -116,3 +117,79 @@ def test_symbolic_coefficient_is_k_log_2():
     k = p.symbol("k")
     got = ak.eval_expr(v, {k: 3.0})
     assert abs(got - 3 * float(mp.log(2))) < 1e-12, str(v)
+
+
+# Review of the first version: a free parameter in the argument hid the
+# singular point (the substituted `2·w·0` has no numeric value), and every row
+# below came back as 0. `w` is declared positive, `y` is any real; the value is
+# checked with w = 0.7, y = 1.3 (and k = 3). A refusal is allowed.
+W, Y, K = 0.7, 1.3, 3.0
+PARAMETRIC = [
+    ("Ei(2*w*x) - Ei(w*x)", 0, "+", lambda x: mp.ei(2 * W * x) - mp.ei(W * x)),
+    ("Ei(2*y*x) - Ei(y*x)", 0, "+", lambda x: mp.ei(2 * Y * x) - mp.ei(Y * x)),
+    ("Ci(2*w*x) - Ci(w*x)", 0, "+", lambda x: mp.ci(2 * W * x) - mp.ci(W * x)),
+    ("gamma(2*y*x) - gamma(y*x)", 0, "+", lambda x: mp.gamma(2 * Y * x) - mp.gamma(Y * x)),
+    ("digamma(2*y*x) - digamma(y*x)", 0, "+", lambda x: mp.digamma(2 * Y * x) - mp.digamma(Y * x)),
+    ("Ei(2*x + y*x) - Ei(x + y*x)", 0, "+", lambda x: mp.ei(2 * x + Y * x) - mp.ei(x + Y * x)),
+    (
+        "k*(Ei(2*y*log(x)) - Ei(y*log(x)))",
+        1,
+        None,
+        lambda x: K * (mp.ei(2 * Y * mp.log(x)) - mp.ei(Y * mp.log(x))),
+    ),
+    (
+        "hurwitz_zeta(2, x) - hurwitz_zeta(2, 2*x)",
+        0,
+        "+",
+        lambda x: mp.zeta(2, x) - mp.zeta(2, 2 * x),
+    ),
+]
+
+
+@pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize(("src", "point", "direction", "f"), PARAMETRIC)
+def test_a_parameter_does_not_hide_a_singular_point(src, point, direction, f):
+    want = _reference(f, point, direction)
+    p = ak.ExprPool()
+    x, k = p.symbol("x"), p.symbol("k")
+    w, y = p.symbol("w", "positive"), p.symbol("y")
+    e = ak.parse(src, p, {"x": x, "k": k, "w": w, "y": y})
+    args = (e, x, p.integer(point)) + ((direction,) if direction else ())
+    try:
+        v = ak.limit(*args).value
+    except ak.AlkahestError:
+        return
+    if v == p.pos_infinity() or str(v) in ("-∞", "(-1 * ∞)"):
+        got = mp.inf if v == p.pos_infinity() else -mp.inf
+        assert got == want, f"{src}: {v} vs {want}"
+        return
+    got = ak.eval_expr(v, {w: W, y: Y, k: K})
+    assert mp.isfinite(want), f"{src}: {v} vs {want}"
+    assert abs(got - want) < 1e-10, f"{src}: {v} vs {want}"
+
+
+@pytest.mark.timeout(TIMEOUT)
+def test_tan_poles_do_not_cancel():
+    p = ak.ExprPool()
+    x = p.symbol("x")
+    e = ak.parse("tan(x) - tan(2*x - pi/2)", p, {"x": x})
+    half_pi = ak.parse("pi/2", p, {})
+    try:
+        v = ak.limit(e, x, half_pi, "-").value
+    except ak.AlkahestError:
+        return
+    assert v == p.pos_infinity(), str(v)
+
+
+@pytest.mark.timeout(TIMEOUT)
+def test_lambert_wm1_difference_at_zero():
+    # W₋₁(x) − W₋₁(2x) → −log 2 as x → 0⁻, but only like 1/log|x| — too
+    # slowly for the numeric reference above, so the exact value is checked.
+    p = ak.ExprPool()
+    x = p.symbol("x")
+    e = ak.parse("lambert_wm1(x) - lambert_wm1(2*x)", p, {"x": x})
+    try:
+        v = ak.limit(e, x, p.integer(0), "-").value
+    except ak.AlkahestError:
+        return
+    assert abs(ak.eval_expr(v, {}) + float(mp.log(2))) < 1e-12, str(v)
