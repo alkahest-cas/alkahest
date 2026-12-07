@@ -31,7 +31,7 @@
 //!
 //! | Tier | When | Rigour |
 //! |---|---|---|
-//! | `Exact` | the integrals have closed forms (see below) | exact rationals, or a closed form over `Q(√π, ln 2, π², e^κ)` enclosed in Arb |
+//! | `Exact` | the integrals have closed forms (see below) | exact rationals, or a closed form over `Q(√π, ln q, Li₂(z), π², e^κ, F_k(T))` enclosed in Arb |
 //! | `ValidatedQuadrature` | Cartesian `n ≤ 3`, or radial | Taylor-model quadrature with proved error bounds |
 //! | `MonteCarlo` | any Cartesian dimension, only on request | **statistical**: a confidence interval, never a bound |
 //!
@@ -42,6 +42,9 @@
 //!   function such that `V ψ²` and `(Hψ)²` are polynomials times Gaussians —
 //!   which covers polynomial potentials and Calogero–Moser `1/(x_i−x_j)²`
 //!   terms against Jastrow factors. Moments by Isserlis' recursion.
+//!   Coulomb terms `q/√Q(x)` with `Q` a squared distance in `R³` are
+//!   integrated by Boys functions `F_k(T)` when the Gaussian of the distance
+//!   is isotropic (`⟨H⟩` only; `⟨H²⟩` with Coulomb terms refuses).
 //! * **Cartesian, Dirichlet box:** polynomial `ψ` vanishing on the boundary.
 //! * **Radial** (`ψ(r)` in `d` dimensions): `ψ = Σ P_k(r) e^{−a_k r − c_k r²}`
 //!   with, per product pair, either a Slater (`c = 0`) or a Gaussian
@@ -49,8 +52,8 @@
 //!   harmonic, …).
 //! * **Hylleraas** (two particles in 3-D, `L = 0`): `ψ(r₁, r₂, r₁₂) =
 //!   Σ P_k e^{−a_k r₁ − b_k r₂}` with `V` a Laurent polynomial in
-//!   `r₁, r₂, r₁₂`. `⟨H⟩` is exact for any exponents; `⟨H²⟩` is exact when
-//!   every product pair has equal exponents in `r₁` and `r₂`.
+//!   `r₁, r₂, r₁₂`. `⟨H⟩` and `⟨H²⟩` are exact for any exponents (unequal
+//!   exponents bring logarithms and dilogarithms of rationals).
 //!
 //! The validated-quadrature tier on the whole space integrates the trial
 //! `ψ·χ_L` with the polynomial cutoff `χ_L(x) = Π_i (1 − (x_i/L)^{2p})²`.
@@ -1155,7 +1158,9 @@ fn point(f: &rug::Float, prec: u32) -> ArbBall {
 /// * radial `V = k r² + c + (terms ≥ 0)`, `k > 0`: `ε₁ = c + (2 + d/2) ω`;
 /// * radial in 3-D, `V = −Z/r + c + (terms ≥ 0)`, `Z > 0`: `ε₁ = c − m Z²/8`;
 /// * Hylleraas `V = −Z₁/r₁ − Z₂/r₂ + (terms ≥ 0)`, `Z_i > 0`: the second
-///   level of the two independent hydrogenic particles.
+///   level of the two independent hydrogenic particles; for `Z₁ = Z₂`, a
+///   `+c/r₁₂` term with `c > 0` and an exchange-symmetric trial, Bazley's
+///   intermediate problem instead (see `e1.rs`), which is much sharper.
 ///
 /// "Terms ≥ 0" are monomials with positive coefficients in the radial
 /// variables, which are non-negative on the domain (e.g. `+1/r₁₂`).

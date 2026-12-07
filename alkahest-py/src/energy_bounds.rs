@@ -508,9 +508,12 @@ energy_fn!(
 
 /// A rigorous lower bound on the first excited level by the comparison
 /// principle, or ``None``: returns ``{"lower": float, "exact": "p/q" | None,
-/// "source": str}``.
+/// "source": str}``. Pass the trial as ``psi=`` to allow bounds that hold in
+/// its symmetry sector only (Bazley's intermediate problem for an
+/// exchange-symmetric helium-like trial in Hylleraas coordinates).
 #[pyfunction]
-#[pyo3(name = "derive_e1_lower", signature = (potential, vars, *, coords = "cartesian", dim = 3, mass = None))]
+#[pyo3(name = "derive_e1_lower", signature = (potential, vars, *, coords = "cartesian", dim = 3, mass = None, psi = None))]
+#[allow(clippy::too_many_arguments)]
 fn py_derive_e1_lower<'py>(
     py: Python<'py>,
     potential: Bound<'py, PyAny>,
@@ -518,12 +521,14 @@ fn py_derive_e1_lower<'py>(
     coords: &str,
     dim: u32,
     mass: Option<Bound<'py, PyAny>>,
+    psi: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let one = 1i64.into_pyobject(py)?.into_any();
     let mass = mass.unwrap_or(one);
+    let psi = psi.unwrap_or_else(|| potential.clone());
     let b = build(
-        py, &potential, &vars, &potential, coords, dim, &mass, None, "auto", 256, 8, 1e-7, 4000,
-        None, 4, 200000, 20000, 1, None, 50, 0.95,
+        py, &psi, &vars, &potential, coords, dim, &mass, None, "auto", 256, 8, 1e-7, 4000, None, 4,
+        200000, 20000, 1, None, 50, 0.95,
     )?;
     let pool_ref = b.pool.borrow(py);
     match core_derive_e1(&pool_ref.inner, &b.problem, 256) {
