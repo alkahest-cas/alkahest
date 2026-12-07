@@ -308,6 +308,17 @@ pub fn pair_product(
     product(inner, i, lo, hi, pool)
 }
 
+/// Most terms one range of [`expand_finite`] may produce.
+const MAX_RANGE_TERMS: i128 = 100_000;
+
+/// Most terms one [`expand_finite`] call may produce over all its ranges.
+///
+/// The per-range cap alone does not bound the work: two nested ranges of
+/// `100 000` terms whose inner body uses both indices (`Indexed(x, i·j)`) make
+/// a different inner sum for each outer term, which the memo cannot share —
+/// ten billion substitutions, each within the per-range cap.
+const MAX_EXPANSION_TERMS: i128 = 1_000_000;
+
 /// `expr` with every `Sum` and `Product` whose bounds evaluate to integers
 /// expanded into explicit sums and products — outer first, so dependent
 /// bounds (`Sum(…, j, i + 1, 4)` inside a sum over `i`) expand too.  Sums and
@@ -316,79 +327,158 @@ pub fn pair_product(
 ///
 /// # Errors
 ///
-/// `E-MB-009` for a range longer than `100 000` terms.
+/// `E-MB-009` for a range longer than `100 000` terms, or for an expansion
+/// producing more than `1 000 000` terms over all its ranges.
 pub fn expand_finite(expr: ExprId, pool: &ExprPool) -> R<ExprId> {
     Ok(simplify(expand_finite_raw(expr, pool)?, pool).value)
 }
 
-fn expand_finite_raw(expr: ExprId, pool: &ExprPool) -> R<ExprId> {
-    let mut memo = HashMap::new();
-    expand_rec(expr, pool, &mut memo)
+/// How a node is rebuilt from its expanded children, once they are done.
+enum Rebuild {
+    /// A finite range: the children are its terms.
+    Range { is_sum: bool },
+    /// A range with symbolic bounds: the one child is its body.
+    Symbolic {
+        is_sum: bool,
+        k: ExprId,
+        lo: ExprId,
+        hi: ExprId,
+    },
+    /// Any other node: the children are its operands.
+    Node,
 }
 
-fn expand_rec(expr: ExprId, pool: &ExprPool, memo: &mut HashMap<ExprId, ExprId>) -> R<ExprId> {
-    if let Some(&d) = memo.get(&expr) {
-        return Ok(d);
+/// The largest literal range directly or indirectly inside `body` whose own
+/// body mentions `k` — the terms one substitution of `k` will make it
+/// produce afresh (the memo cannot share them). `0` when there is none.
+fn dependent_inner_terms(body: ExprId, k: ExprId, pool: &ExprPool) -> i128 {
+    let mut most = 0;
+    let mut stack = vec![body];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        if let Some((b, _, lo, hi)) = sum_parts(n, pool).or_else(|| product_parts(n, pool)) {
+            if let (Some(a), Some(z)) = (int_literal(lo, pool), int_literal(hi, pool)) {
+                if crate::kernel::subs::mentions_var(b, k, pool) {
+                    most = most.max((i128::from(z) - i128::from(a) + 1).max(0));
+                }
+            }
+        }
+        pool.with(n, |d| match d {
+            ExprData::Add(xs) | ExprData::Mul(xs) => stack.extend_from_slice(xs),
+            ExprData::Func { args, .. } => stack.extend_from_slice(args),
+            ExprData::Pow { base, exp } => {
+                stack.push(*base);
+                stack.push(*exp);
+            }
+            _ => {}
+        });
     }
-    let head = sum_parts(expr, pool)
-        .map(|p| (p, true))
-        .or_else(|| product_parts(expr, pool).map(|p| (p, false)));
-    let out = if let Some(((body, k, lo, hi), is_sum)) = head {
-        let lo_v = int_literal(simplify(lo, pool).value, pool);
-        let hi_v = int_literal(simplify(hi, pool).value, pool);
-        match (lo_v, hi_v) {
-            (Some(a), Some(b)) => {
-                let count = (i128::from(b) - i128::from(a) + 1).max(0);
-                if count > 100_000 {
-                    return Err(PairSumError::ConcreteN(format!(
-                        "{count} terms is more than the cap of 100000"
-                    )));
+    most
+}
+
+/// [`expand_finite`] before simplification.
+///
+/// An explicit work stack, not recursion: a deep expression (a long chain of
+/// nested function calls) would otherwise overflow the native stack, which in
+/// the Python binding terminates the interpreter instead of raising.
+fn expand_finite_raw(expr: ExprId, pool: &ExprPool) -> R<ExprId> {
+    enum Step {
+        Enter(ExprId),
+        Exit(ExprId, Rebuild, Vec<ExprId>),
+    }
+    let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
+    let mut produced: i128 = 0;
+    let mut stack = vec![Step::Enter(expr)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Enter(e) => {
+                if memo.contains_key(&e) {
+                    continue;
                 }
-                let mut fs = Vec::new();
-                for v in a..=b {
-                    let mut m = HashMap::new();
-                    m.insert(k, pool.integer(v));
-                    let t = crate::kernel::subs::subs(body, &m, pool);
-                    fs.push(expand_rec(t, pool, memo)?);
-                }
-                match (fs.len(), is_sum) {
-                    (0, true) => pool.integer(0),
-                    (0, false) => pool.integer(1),
-                    (1, _) => fs[0],
-                    (_, true) => pool.add(fs),
-                    (_, false) => pool.mul(fs),
-                }
+                let head = sum_parts(e, pool)
+                    .map(|p| (p, true))
+                    .or_else(|| product_parts(e, pool).map(|p| (p, false)));
+                let (rebuild, kids) = if let Some(((body, k, lo, hi), is_sum)) = head {
+                    let lo_v = int_literal(simplify(lo, pool).value, pool);
+                    let hi_v = int_literal(simplify(hi, pool).value, pool);
+                    match (lo_v, hi_v) {
+                        (Some(a), Some(b)) => {
+                            let count = (i128::from(b) - i128::from(a) + 1).max(0);
+                            if count > MAX_RANGE_TERMS {
+                                return Err(PairSumError::ConcreteN(format!(
+                                    "{count} terms is more than the cap of {MAX_RANGE_TERMS}"
+                                )));
+                            }
+                            // An inner range whose body uses this index is a
+                            // different sum for every term here; charge its
+                            // terms now, so a nest too large in total is
+                            // refused before it is expanded rather than after
+                            // a million substitutions.
+                            let inner = dependent_inner_terms(body, k, pool);
+                            produced += count;
+                            if produced.saturating_add(count.saturating_mul(inner))
+                                > MAX_EXPANSION_TERMS
+                            {
+                                return Err(PairSumError::ConcreteN(format!(
+                                    "expanding {} needs more than {MAX_EXPANSION_TERMS} terms \
+                                     over all its sums and products",
+                                    pool.display(expr)
+                                )));
+                            }
+                            let terms = (a..=b)
+                                .map(|v| {
+                                    let mut m = HashMap::new();
+                                    m.insert(k, pool.integer(v));
+                                    crate::kernel::subs::subs(body, &m, pool)
+                                })
+                                .collect();
+                            (Rebuild::Range { is_sum }, terms)
+                        }
+                        _ => (Rebuild::Symbolic { is_sum, k, lo, hi }, vec![body]),
+                    }
+                } else {
+                    let kids: Vec<ExprId> = match pool.get(e) {
+                        ExprData::Add(xs) | ExprData::Mul(xs) => xs,
+                        ExprData::Func { args, .. } => args,
+                        ExprData::Pow { base, exp } => vec![base, exp],
+                        _ => vec![],
+                    };
+                    (Rebuild::Node, kids)
+                };
+                let pending: Vec<ExprId> = kids.iter().rev().copied().collect();
+                stack.push(Step::Exit(e, rebuild, kids));
+                stack.extend(pending.into_iter().map(Step::Enter));
             }
-            _ => {
-                let b = expand_rec(body, pool, memo)?;
-                pool.func(if is_sum { SUM } else { PRODUCT }, vec![b, k, lo, hi])
+            Step::Exit(e, rebuild, kids) => {
+                let new: Vec<ExprId> = kids.iter().map(|k| memo[k]).collect();
+                let out = match rebuild {
+                    Rebuild::Range { is_sum } => match (new.len(), is_sum) {
+                        (0, true) => pool.integer(0),
+                        (0, false) => pool.integer(1),
+                        (1, _) => new[0],
+                        (_, true) => pool.add(new),
+                        (_, false) => pool.mul(new),
+                    },
+                    Rebuild::Symbolic { is_sum, k, lo, hi } => {
+                        pool.func(if is_sum { SUM } else { PRODUCT }, vec![new[0], k, lo, hi])
+                    }
+                    Rebuild::Node if new == kids => e,
+                    Rebuild::Node => match pool.get(e) {
+                        ExprData::Add(_) => pool.add(new),
+                        ExprData::Mul(_) => pool.mul(new),
+                        ExprData::Func { name, .. } => pool.func(name, new),
+                        ExprData::Pow { .. } => pool.pow(new[0], new[1]),
+                        _ => e,
+                    },
+                };
+                memo.insert(e, out);
             }
         }
-    } else {
-        let kids: Vec<ExprId> = match pool.get(expr) {
-            ExprData::Add(xs) | ExprData::Mul(xs) => xs,
-            ExprData::Func { args, .. } => args,
-            ExprData::Pow { base, exp } => vec![base, exp],
-            _ => vec![],
-        };
-        let mut new = Vec::with_capacity(kids.len());
-        for &c in &kids {
-            new.push(expand_rec(c, pool, memo)?);
-        }
-        if new == kids {
-            expr
-        } else {
-            match pool.get(expr) {
-                ExprData::Add(_) => pool.add(new),
-                ExprData::Mul(_) => pool.mul(new),
-                ExprData::Func { name, .. } => pool.func(name, new),
-                ExprData::Pow { .. } => pool.pow(new[0], new[1]),
-                _ => expr,
-            }
-        }
-    };
-    memo.insert(expr, out);
-    Ok(out)
+    }
+    Ok(memo[&expr])
 }
 
 // ---------------------------------------------------------------------------
@@ -901,58 +991,70 @@ fn coordinate_nodes(ctx: &Ctx, e: ExprId) -> R<Vec<(ExprId, ExprId, usize)>> {
 
 /// The free particle labels of `e`: indices of coordinates of base `x` not
 /// bound by an enclosing `Sum` / `Product` inside `e`.
+///
+/// Computed bottom-up, once per distinct node: a node's free labels are its
+/// children's, minus the index a binder binds. A walk that carried the bound
+/// labels down instead revisited every shared subexpression once per path to
+/// it — `e₀ = x`, `eₙ₊₁ = sin eₙ + cos eₙ` has `2ⁿ` paths to `x`, a billion
+/// at depth 30 for an input of ninety nodes.
 fn free_labels(ctx: &Ctx, e: ExprId) -> R<Vec<ExprId>> {
-    let mut out = BTreeSet::new();
-    free_labels_rec(ctx, e, &mut Vec::new(), &mut out)?;
-    Ok(out.into_iter().collect())
-}
-
-fn free_labels_rec(
-    ctx: &Ctx,
-    e: ExprId,
-    bound: &mut Vec<ExprId>,
-    out: &mut BTreeSet<ExprId>,
-) -> R<()> {
     let pool = ctx.pool;
-    if let Some((body, k, lo, hi)) = sum_parts(e, pool).or_else(|| product_parts(e, pool)) {
-        free_labels_rec(ctx, lo, bound, out)?;
-        free_labels_rec(ctx, hi, bound, out)?;
-        bound.push(k);
-        let r = free_labels_rec(ctx, body, bound, out);
-        bound.pop();
-        return r;
-    }
-    if let Some((base, idx)) = indexed_parts(e, pool).or_else(|| {
-        pool.with(e, |d| match d {
-            ExprData::Func { name, args } if name == INDEXED && args.len() == 3 => {
-                Some((args[0], args[1]))
-            }
-            _ => None,
-        })
-    }) {
-        if base == ctx.sys.x {
-            if !is_symbol(idx, pool) {
-                return Err(PairSumError::Unsupported(format!(
-                    "{}: particle labels must be symbols for symbolic N",
-                    pool.display(e)
-                )));
-            }
-            if !bound.contains(&idx) {
-                out.insert(idx);
-            }
-            return Ok(());
+    let mut memo: HashMap<ExprId, BTreeSet<ExprId>> = HashMap::new();
+    let mut stack: Vec<(ExprId, bool)> = vec![(e, false)];
+    while let Some((n, children_done)) = stack.pop() {
+        if memo.contains_key(&n) {
+            continue;
         }
+        if let Some((base, idx)) = indexed_parts(n, pool).or_else(|| {
+            pool.with(n, |d| match d {
+                ExprData::Func { name, args } if name == INDEXED && args.len() == 3 => {
+                    Some((args[0], args[1]))
+                }
+                _ => None,
+            })
+        }) {
+            if base == ctx.sys.x {
+                if !is_symbol(idx, pool) {
+                    return Err(PairSumError::Unsupported(format!(
+                        "{}: particle labels must be symbols for symbolic N",
+                        pool.display(n)
+                    )));
+                }
+                memo.insert(n, BTreeSet::from([idx]));
+                continue;
+            }
+        }
+        let binder = sum_parts(n, pool).or_else(|| product_parts(n, pool));
+        let kids: Vec<ExprId> = match binder {
+            Some((body, _, lo, hi)) => vec![lo, hi, body],
+            None => match pool.get(n) {
+                ExprData::Add(xs) | ExprData::Mul(xs) => xs,
+                ExprData::Func { args, .. } => args,
+                ExprData::Pow { base, exp } => vec![base, exp],
+                _ => vec![],
+            },
+        };
+        if !children_done {
+            stack.push((n, true));
+            stack.extend(kids.iter().rev().map(|&k| (k, false)));
+            continue;
+        }
+        let mut free = BTreeSet::new();
+        match binder {
+            Some((body, k, lo, hi)) => {
+                free.extend(memo[&lo].iter().copied());
+                free.extend(memo[&hi].iter().copied());
+                free.extend(memo[&body].iter().copied().filter(|&l| l != k));
+            }
+            None => {
+                for k in &kids {
+                    free.extend(memo[k].iter().copied());
+                }
+            }
+        }
+        memo.insert(n, free);
     }
-    let kids: Vec<ExprId> = match pool.get(e) {
-        ExprData::Add(xs) | ExprData::Mul(xs) => xs,
-        ExprData::Func { args, .. } => args,
-        ExprData::Pow { base, exp } => vec![base, exp],
-        _ => vec![],
-    };
-    for k in kids {
-        free_labels_rec(ctx, k, bound, out)?;
-    }
-    Ok(())
+    Ok(memo.remove(&e).unwrap_or_default().into_iter().collect())
 }
 
 /// A binder-free expression as a 0-slot term.

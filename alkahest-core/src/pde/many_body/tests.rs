@@ -684,3 +684,87 @@ fn review_regressions() {
     let sm = super::super::sum::sum(s.one(), k, s.one(), x11, p).unwrap();
     assert_eq!(crate::diff::diff(sm, x12, p).unwrap().value, p.integer(0));
 }
+
+/// Nested ranges whose inner body uses both indices make a new inner sum for
+/// every outer term; each range is within the per-range cap, but the whole
+/// expansion is not. Refused up front (`E-MB-009`) instead of four million
+/// substitutions; a small dependent nest still expands, unchanged.
+#[test]
+fn nested_expansion_has_a_total_work_cap() {
+    let s = setup();
+    let p = &s.pool;
+    let ij = p.mul(vec![s.i, s.j]);
+    let body = particle(s.x, ij, None, p).unwrap();
+    let nest = |hi: i64| {
+        let inner = super::super::sum::sum(body, s.j, p.integer(1), p.integer(hi), p).unwrap();
+        super::super::sum::sum(inner, s.i, p.integer(1), p.integer(hi), p).unwrap()
+    };
+    let t = std::time::Instant::now();
+    let err = expand_finite(nest(2000), p).unwrap_err();
+    assert_eq!(err.code(), "E-MB-009", "{err}");
+    assert!(
+        t.elapsed().as_secs() < 5,
+        "refused only after {:?}",
+        t.elapsed()
+    );
+
+    // 3 × 3: x₁ + 2x₂ + 2x₃ + x₄ + 2x₆ + x₉ (as a sum of nine particles).
+    let small = expand_finite(nest(3), p).unwrap();
+    let mut want = Vec::new();
+    for a in 1..=3 {
+        for b in 1..=3 {
+            want.push(particle(s.x, p.integer(a * b), None, p).unwrap());
+        }
+    }
+    assert_eq!(small, simplify(p.add(want), p).value);
+}
+
+/// A deep expression does not overflow the native stack: the expansion walks
+/// an explicit work list. 100 000 nested `sin` calls around a finite sum (the
+/// recursive walk needed one native frame per level, far beyond a test
+/// thread's 2 MiB stack).
+#[test]
+fn deep_expressions_expand_without_recursion() {
+    let s = setup();
+    let p = &s.pool;
+    let leaf = super::super::sum::sum(s.xi(s.i), s.i, p.integer(1), p.integer(2), p).unwrap();
+    let mut e = leaf;
+    for _ in 0..100_000 {
+        e = p.func("sin", vec![e]);
+    }
+    let out = expand_finite_raw(e, p).unwrap();
+    let mut want = p.add(vec![
+        particle(s.x, p.integer(1), None, p).unwrap(),
+        particle(s.x, p.integer(2), None, p).unwrap(),
+    ]);
+    for _ in 0..100_000 {
+        want = p.func("sin", vec![want]);
+    }
+    assert_eq!(out, want);
+}
+
+/// Free-label discovery visits each distinct node once: `eₙ₊₁ = sin eₙ + cos eₙ`
+/// at depth 40 has 2⁴⁰ paths to its leaf. The labels are those a walk of
+/// every path finds: the free `i`, not the bound `j`.
+#[test]
+fn free_labels_of_a_shared_dag_are_found_once_per_node() {
+    let s = setup();
+    let p = &s.pool;
+    let ctx = Ctx::new(s.sys(1), p);
+    let bound = super::super::sum::sum(s.xi(s.j), s.j, p.integer(1), s.n, p).unwrap();
+    let mut e = p.add(vec![s.xi(s.i), bound]);
+    for _ in 0..40 {
+        e = p.add(vec![p.func("sin", vec![e]), p.func("cos", vec![e])]);
+    }
+    let t = std::time::Instant::now();
+    assert_eq!(free_labels(&ctx, e).unwrap(), vec![s.i]);
+    assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+    // A label free in a bound of the binder stays free.
+    let lo_dep = super::super::sum::sum(s.xi(s.j), s.j, s.i, s.n, p).unwrap();
+    let mut want = vec![s.i];
+    want.sort();
+    assert_eq!(
+        free_labels(&ctx, p.add(vec![lo_dep, s.xi(s.i)])).unwrap(),
+        want
+    );
+}
