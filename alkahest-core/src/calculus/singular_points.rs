@@ -47,10 +47,28 @@ impl ArgValue {
         })
     }
 
-    /// The argument as a literal, or else as the value of a closed constant.
+    /// The argument as a literal, or else as the value of a closed constant,
+    /// or else as the literal it simplifies to.
+    ///
+    /// The last step is what sees through a free parameter: the substituted
+    /// argument `2·w·0` (from `Ei(2·w·x)` at `x = 0`) has no numeric value —
+    /// the interpreter cannot value `w` — but it *is* `0`, and `simplify`
+    /// says so. Without it `Ei(2·w·0) − Ei(w·0)` passed as a value and folded
+    /// to `0` (true `log 2`).
     pub(crate) fn closed(e: ExprId, pool: &ExprPool) -> Self {
-        match Self::literal(e, pool) {
+        let direct = match Self::literal(e, pool) {
             ArgValue::Unknown => match crate::jit::eval_interp(e, &HashMap::new(), pool) {
+                Some(v) if v.is_finite() => ArgValue::Approx(v),
+                _ => ArgValue::Unknown,
+            },
+            known => known,
+        };
+        if !matches!(direct, ArgValue::Unknown) {
+            return direct;
+        }
+        let s = crate::simplify::simplify(e, pool).value;
+        match Self::literal(s, pool) {
+            ArgValue::Unknown => match crate::jit::eval_interp(s, &HashMap::new(), pool) {
                 Some(v) if v.is_finite() => ArgValue::Approx(v),
                 _ => ArgValue::Unknown,
             },
@@ -99,8 +117,25 @@ impl ArgValue {
         }
     }
 
-    fn is_unknown(&self) -> bool {
-        matches!(self, ArgValue::Unknown)
+    /// `true` when the value is `π/2 + kπ` (`odd = true`) or `kπ`
+    /// (`odd = false`) for an integer `k`, within slack.
+    fn is_pi_multiple(&self, odd: bool) -> bool {
+        let v = match self {
+            ArgValue::Exact(q) => q.to_f64(),
+            ArgValue::Approx(v) => *v,
+            ArgValue::Unknown => return false,
+        };
+        let t = v / std::f64::consts::PI - if odd { 0.5 } else { 0.0 };
+        (t - t.round()).abs() <= SLACK * (1.0 + t.abs())
+    }
+
+    /// `true` when the value is provably `> t`.
+    fn greater_than(&self, t: i64) -> bool {
+        match self {
+            ArgValue::Exact(q) => *q > t,
+            ArgValue::Approx(v) => *v > t as f64 + SLACK * (1.0 + (t as f64).abs()),
+            ArgValue::Unknown => false,
+        }
     }
 }
 
@@ -134,6 +169,11 @@ pub(crate) fn has_table_entry(name: &str) -> bool {
             | "spherical_yn"
             | "bessel_j"
             | "bessel_i"
+            | "lambert_wm1"
+            | "tan"
+            | "sec"
+            | "cot"
+            | "csc"
     )
 }
 
@@ -163,7 +203,9 @@ pub(crate) fn lands_on_singularity(
 /// | `atanh`, `acoth` | `±1` |
 /// | `gamma`, `digamma`, `trigamma`, `loggamma`, `polygamma(n, ·)` | `0, −1, −2, …` |
 /// | `zeta`, `zeta_prime`, `zeta_deriv(n, ·)` | `1` |
-/// | `hurwitz_zeta(s, a)` | `s = 1`, or `a ∈ {0, −1, …}` for an undecided `s` |
+/// | `hurwitz_zeta(s, a)` | `s = 1`, or `a ∈ {0, −1, …}` unless `s ≤ 0` |
+/// | `lambert_wm1` | `0` |
+/// | `tan`, `sec` / `cot`, `csc` | `π/2 + kπ` / `kπ` |
 /// | `polylog(s, z)` | `z = 1` with `s ≤ 1` |
 /// | `bessel_y`, `bessel_k`, `hankel1/2`, `spherical_yn` | `x = 0` |
 /// | `bessel_j`, `bessel_i` | `x = 0` with a negative non-integer order |
@@ -176,7 +218,14 @@ pub(crate) fn is_singular_point(name: &str, args: &[ArgValue]) -> bool {
         ("polygamma", [_, x]) => x.is_nonpositive_integer(),
         ("zeta" | "zeta_prime", [s]) => s.is(1),
         ("zeta_deriv", [_, s]) => s.is(1),
-        ("hurwitz_zeta", [s, a]) => s.is(1) || (a.is_nonpositive_integer() && s.is_unknown()),
+        // ζ(s, a) = Σₙ (n + a)^(−s): at a = 0, −1, … one term is 0^(−s), a
+        // pole unless s ≤ 0 (then ζ(−m, a) is a Bernoulli polynomial).
+        ("hurwitz_zeta", [s, a]) => s.is(1) || (a.is_nonpositive_integer() && !s.at_most(0)),
+        // W₋₁(x) → −∞ as x → 0⁻.
+        ("lambert_wm1", [x]) => x.is(0),
+        // Trigonometric poles.
+        ("tan" | "sec", [x]) => x.is_pi_multiple(true),
+        ("cot" | "csc", [x]) => x.is_pi_multiple(false),
         ("polylog", [s, z]) => z.is(1) && s.at_most(1),
         ("bessel_y" | "bessel_k" | "hankel1" | "hankel2" | "spherical_yn", [_, x]) => x.is(0),
         ("bessel_j" | "bessel_i", [nu, x]) => x.is(0) && nu.is_negative_non_integer(),
@@ -186,10 +235,15 @@ pub(crate) fn is_singular_point(name: &str, args: &[ArgValue]) -> bool {
 
 /// `true` when `name(args…)` has no *real* value: `Ci`, `Chi` and `li` are
 /// complex on the negative reals (`Ci(−x) = Ci(x) + iπ`), which is why their
-/// kernels refuse there. A substitution landing there has not found a real
+/// kernels refuse there, and `Li_s(z)` is complex for real `z > 1`. A substitution landing there has not found a real
 /// limit, whatever the node later cancels against.
 pub(crate) fn is_off_real_domain(name: &str, args: &[ArgValue]) -> bool {
-    matches!((name, args), ("Ci" | "Chi" | "li", [w]) if w.is_negative())
+    match (name, args) {
+        ("Ci" | "Chi" | "li", [w]) => w.is_negative(),
+        // Li_s(z) has its branch cut on z > 1.
+        ("polylog", [_, z]) => z.greater_than(1),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -215,7 +269,31 @@ mod tests {
         assert!(!is_singular_point("Ei", &[ArgValue::Unknown]));
         assert!(is_off_real_domain("Ci", &[q(-1)]));
         assert!(!is_off_real_domain("Ei", &[q(-1)]));
-        for head in ["Ei", "li", "polylog", "zeta", "bessel_j", "acoth"] {
+        assert!(is_singular_point("hurwitz_zeta", &[q(2), q(0)]));
+        assert!(!is_singular_point("hurwitz_zeta", &[q(-2), q(0)]));
+        assert!(is_singular_point(
+            "hurwitz_zeta",
+            &[ArgValue::Unknown, q(-1)]
+        ));
+        assert!(is_singular_point("lambert_wm1", &[q(0)]));
+        assert!(is_singular_point(
+            "tan",
+            &[ArgValue::Approx(std::f64::consts::FRAC_PI_2)]
+        ));
+        assert!(is_singular_point("cot", &[q(0)]));
+        assert!(!is_singular_point("tan", &[q(0)]));
+        assert!(is_off_real_domain("polylog", &[q(2), q(3)]));
+        assert!(!is_off_real_domain("polylog", &[q(2), q(1)]));
+        for head in [
+            "Ei",
+            "li",
+            "polylog",
+            "zeta",
+            "bessel_j",
+            "acoth",
+            "tan",
+            "lambert_wm1",
+        ] {
             assert!(has_table_entry(head), "{head}");
         }
     }
