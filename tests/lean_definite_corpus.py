@@ -18,8 +18,11 @@ Usage::
 (the default) emits reflective ``Alkahest.Kernel`` certificates
 (``defint_sound``) and falls back to the tactic interval-FTC emitter.
 
-Integrals with an interior singularity or an infinite endpoint are listed in
-``REFUSED`` and must not be certified by the kernel. The script fails when too
+Integrable endpoint singularities (``∫₀¹ log x``) are certified by
+``defint_open_sound`` and improper integrals over ``(a, ∞)`` by
+``defint_top_sound``. Interior singularities, non-integrable endpoint
+singularities and divergent improper integrals are listed in ``REFUSED`` and
+must not be certified by the kernel. The script fails when too
 few integrals are certified, or when the kernel certifies a refused one.
 """
 
@@ -89,19 +92,37 @@ INTEGRALS = [
     ("exp(x)/x", "1", "2"),
     ("x^(1/3)", "1", "8"),
     ("x^(2/3)", "1/8", "1"),
+    # hyperbolic functions and far trigonometric intervals inside conditions
+    ("1/cosh(x)", "-1", "1"),
+    ("1/sin(x)", "7", "8"),
+    ("1/(1+sinh(x)^2)", "0", "1"),
+    # integrable endpoint singularities (`defint_open_sound`)
+    ("log(x)", "0", "1"),
+    ("x*log(x)", "0", "1"),
+    ("sqrt(x)", "0", "4"),
+    ("1/sqrt(x)", "0", "1"),
+    ("log(1-x)", "0", "1"),
+    # improper integrals (`defint_top_sound`)
+    ("exp(-x)", "0", "oo"),
+    ("1/x^2", "1", "oo"),
+    ("1/(1+x^2)", "0", "oo"),
+    ("exp(-2*x)", "1", "oo"),
     # symbolic endpoints (no side condition on x)
     ("cos(x)", "0", "y"),
     ("x^2", "a", "b"),
     ("exp(x)", "-y", "y"),
 ]
 
-# An interior singularity or an infinite endpoint: never a kernel certificate.
+# An interior singularity, a non-integrable endpoint singularity or a divergent
+# improper integral: never a kernel certificate.
 REFUSED = [
     ("1/x", "-1", "1"),
     ("1/x^2", "-1", "1"),
-    ("log(x)", "0", "1"),
-    ("exp(-x)", "0", "oo"),
     ("1/(x^2-1)", "0", "2"),
+    ("1/x", "0", "1"),
+    ("1/x^2", "0", "1"),
+    ("1/x", "1", "oo"),
+    ("exp(x)", "0", "oo"),
 ]
 
 # Below this many certificates the emitter is considered broken.

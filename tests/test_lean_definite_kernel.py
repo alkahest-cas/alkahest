@@ -2,7 +2,9 @@
 
 ``integrate(f, x, a, b).certificate`` is, by default, ``∫ x in a..b, f = F b - F a``
 proved by ``defint_sound _ (by decide +kernel)``: the checker proves every side
-condition on the whole of ``[a, b]`` with rational interval enclosures. These
+condition on the whole of ``[a, b]`` with rational interval enclosures. An
+integrable endpoint singularity uses ``defint_open_sound`` and an integral over
+``(a, ∞)`` uses ``defint_top_sound``. These
 tests check the Python surface; the Lean CI job compiles the certificates
 (``tests/lean_definite_corpus.py``).
 """
@@ -64,17 +66,45 @@ def test_interval_conditions_carry_a_subdivision():
 
 
 @pytest.mark.parametrize(
-    ("f", "a", "b", "reason"),
+    ("f", "a", "b", "theorem", "statement"),
     [
-        ("1/x^2", "1", "oo", "withheld_improper_integral"),
-        ("sqrt(x)", "0", "4", "withheld_interval_singularity"),
+        # integrable endpoint singularities: F continuous at the endpoints, f of one sign
+        ("sqrt(x)", "0", "4", "defint_open_sound", "∫ x in"),
+        ("log(x)", "0", "1", "defint_open_sound", "∫ x in"),
+        ("1/sqrt(x)", "0", "1", "defint_open_sound", "∫ x in"),
+        # improper integrals over (a, ∞): the limit of F at +∞ by the kernel's rules
+        ("1/x^2", "1", "oo", "defint_top_sound", "Set.Ioi"),
+        ("exp(-x)", "0", "oo", "defint_top_sound", "Set.Ioi"),
+        ("1/(1+x^2)", "0", "oo", "defint_top_sound", "Set.Ioi"),
     ],
 )
-def test_improper_and_singular_integrals_are_refused_by_the_kernel(f, a, b, reason):
+def test_singular_endpoints_and_improper_integrals_take_the_kernel_path(
+    f, a, b, theorem, statement
+):
     r = _definite(f, a, b)
     st = r.certificate_status
-    assert st["path"] != "kernel"
-    assert st["kernel_detail"] == reason
+    assert st["path"] == "kernel", st
+    src = r.certificate
+    assert theorem in src
+    assert statement in src
+    for token in ("sorry", "admit", "native_decide"):
+        assert token not in src
+
+
+@pytest.mark.parametrize(
+    ("f", "a", "b"),
+    [
+        ("1/x", "-1", "1"),  # interior pole
+        ("1/x", "0", "1"),  # not integrable at 0
+        ("1/x", "1", "oo"),  # divergent
+    ],
+)
+def test_divergent_and_singular_integrals_are_refused_by_the_kernel(f, a, b):
+    try:
+        r = _definite(f, a, b)
+    except Exception:  # integrate itself may refuse
+        return
+    assert r.certificate_status["path"] not in ("kernel", "kernel_native")
 
 
 def test_tactic_mode_still_uses_the_interval_ftc_emitter():
