@@ -195,32 +195,15 @@ pub(crate) fn is_named_constant(expr: ExprId, pool: &ExprPool) -> bool {
     is_real_constant(expr, pool) || pool.is_imaginary_unit(expr)
 }
 
-/// Visit every [`ExprData::Symbol`] node reachable from `expr`.
-pub(crate) fn walk_symbols(expr: ExprId, pool: &ExprPool, f: &mut impl FnMut(ExprId, &ExprPool)) {
-    match pool.get(expr) {
-        ExprData::Symbol { .. } => f(expr, pool),
-        ExprData::Add(args) | ExprData::Mul(args) | ExprData::Func { args, .. } => {
-            for a in args {
-                walk_symbols(a, pool, f);
-            }
-        }
-        ExprData::Pow { base, exp } => {
-            walk_symbols(base, pool, f);
-            walk_symbols(exp, pool, f);
-        }
-        _ => {}
-    }
-}
-
 /// Append the symbols of `expr` that are genuine free parameters — everything
 /// [`is_named_constant`] rejects is left out.  Existing entries of `out` are
 /// preserved and not duplicated, so several expressions can be accumulated.
 pub(crate) fn collect_free_symbols(expr: ExprId, pool: &ExprPool, out: &mut Vec<ExprId>) {
-    walk_symbols(expr, pool, &mut |s, pool| {
+    for s in crate::kernel::subs::symbols_in(expr, pool) {
         if !is_named_constant(s, pool) && !out.contains(&s) {
             out.push(s);
         }
-    });
+    }
 }
 
 #[cfg(test)]

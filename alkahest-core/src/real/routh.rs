@@ -95,7 +95,7 @@ fn poly_degree_in(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<u32> {
     if expr == var {
         return Some(1);
     }
-    if is_free_of(expr, var, pool) {
+    if !crate::kernel::subs::mentions_var(expr, var, pool) {
         return Some(0);
     }
     match pool.get(expr) {
@@ -117,28 +117,14 @@ fn poly_degree_in(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<u32> {
             ExprData::Integer(n) => n.0.to_u32(),
             _ => None,
         },
-        ExprData::Pow { base, exp } if is_free_of(base, var, pool) => {
-            if is_free_of(exp, var, pool) {
+        ExprData::Pow { base, exp } if !crate::kernel::subs::mentions_var(base, var, pool) => {
+            if !crate::kernel::subs::mentions_var(exp, var, pool) {
                 Some(0)
             } else {
                 None
             }
         }
         _ => None,
-    }
-}
-
-fn is_free_of(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
-    use crate::kernel::expr::ExprData;
-    if expr == var {
-        return false;
-    }
-    match pool.get(expr) {
-        ExprData::Add(args) | ExprData::Mul(args) => args.iter().all(|&a| is_free_of(a, var, pool)),
-        ExprData::Pow { base, exp } => is_free_of(base, var, pool) && is_free_of(exp, var, pool),
-        ExprData::Integer(_) | ExprData::Rational(_) => true,
-        ExprData::Symbol { .. } => expr != var,
-        _ => !resultant::collect_free_vars(expr, pool).contains(&var),
     }
 }
 
@@ -199,7 +185,7 @@ fn split_var_power(expr: ExprId, var: ExprId, pool: &ExprPool) -> Result<(u32, E
     if expr == var {
         return Ok((1, pool.integer(1_i32)));
     }
-    if is_free_of(expr, var, pool) {
+    if !crate::kernel::subs::mentions_var(expr, var, pool) {
         return Ok((0, expr));
     }
     match pool.get(expr) {
@@ -218,7 +204,7 @@ fn split_var_power(expr: ExprId, var: ExprId, pool: &ExprPool) -> Result<(u32, E
             let mut power = 0u32;
             let mut rest: Vec<ExprId> = Vec::new();
             for a in &args {
-                if is_free_of(*a, var, pool) {
+                if !crate::kernel::subs::mentions_var(*a, var, pool) {
                     rest.push(*a);
                 } else {
                     let (k, r) = split_var_power(*a, var, pool)?;

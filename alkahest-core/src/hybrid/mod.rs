@@ -149,7 +149,7 @@ impl HybridODE {
     pub fn guard_depends_on(&self, var: ExprId, pool: &ExprPool) -> bool {
         self.guards()
             .iter()
-            .any(|&g| structurally_contains(g, var, pool))
+            .any(|&g| crate::kernel::subs::mentions_var(g, var, pool))
     }
 
     /// Return all state variables modified by any event.
@@ -242,20 +242,6 @@ pub enum GuardStructure {
 // ---------------------------------------------------------------------------
 // Helper
 // ---------------------------------------------------------------------------
-
-fn structurally_contains(expr: ExprId, needle: ExprId, pool: &ExprPool) -> bool {
-    if expr == needle {
-        return true;
-    }
-    let children = pool.with(expr, |data| match data {
-        ExprData::Add(args) | ExprData::Mul(args) | ExprData::Func { args, .. } => args.clone(),
-        ExprData::Pow { base, exp } => vec![*base, *exp],
-        _ => vec![],
-    });
-    children
-        .into_iter()
-        .any(|c| structurally_contains(c, needle, pool))
-}
 
 // ---------------------------------------------------------------------------
 // Tests

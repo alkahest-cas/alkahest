@@ -166,17 +166,13 @@ use super::{stash_transform_side_conditions, Genericity};
 // Small helpers (mirroring transform::laplace)
 // ===========================================================================
 
-fn is_free_of(expr: ExprId, var: ExprId, pool: &ExprPool) -> bool {
-    crate::integrate::risch::poly_rde::is_free_of_var(expr, var, pool)
-}
-
 /// Extract `(a, b)` from `a·var + b` with `a, b` free of `var`. `None` if not
 /// affine in `var`.
 fn as_affine(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<(ExprId, ExprId)> {
     if expr == var {
         return Some((pool.integer(1_i32), pool.integer(0_i32)));
     }
-    if is_free_of(expr, var, pool) {
+    if !crate::kernel::subs::mentions_var(expr, var, pool) {
         return Some((pool.integer(0_i32), expr));
     }
     match pool.get(expr) {
@@ -192,7 +188,7 @@ fn as_affine(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<(ExprId, Expr
             let mut a_acc: Vec<ExprId> = Vec::new();
             let mut b_acc: Vec<ExprId> = Vec::new();
             for arg in args {
-                if is_free_of(arg, var, pool) {
+                if !crate::kernel::subs::mentions_var(arg, var, pool) {
                     b_acc.push(arg);
                 } else {
                     let (a, b) = as_affine_term(arg, var, pool)?;
@@ -222,7 +218,7 @@ fn as_affine_term(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<(ExprId,
     if expr == var {
         return Some((pool.integer(1_i32), pool.integer(0_i32)));
     }
-    if is_free_of(expr, var, pool) {
+    if !crate::kernel::subs::mentions_var(expr, var, pool) {
         return Some((pool.integer(0_i32), expr));
     }
     if let ExprData::Mul(args) = pool.get(expr) {
@@ -233,7 +229,10 @@ fn as_affine_term(expr: ExprId, var: ExprId, pool: &ExprPool) -> Option<(ExprId,
             .filter(|&(i, _)| i != pos)
             .map(|(_, &a)| a)
             .collect();
-        if others.iter().all(|&o| is_free_of(o, var, pool)) {
+        if others
+            .iter()
+            .all(|&o| !crate::kernel::subs::mentions_var(o, var, pool))
+        {
             let coeff = match others.len() {
                 0 => pool.integer(1_i32),
                 1 => others[0],
@@ -355,7 +354,7 @@ fn z_inner(
     }
 
     // Constant (free of n): Z{c} = c·z/(z−1).
-    if is_free_of(a, n, pool) {
+    if !crate::kernel::subs::mentions_var(a, n, pool) {
         return Ok(pool.mul(vec![a, geometric_transform(pool.integer(1_i32), z, pool)]));
     }
 
@@ -392,7 +391,7 @@ fn z_inner(
 
         // a^n.
         ExprData::Pow { base, exp } if exp == n => {
-            if is_free_of(base, n, pool) {
+            if !crate::kernel::subs::mentions_var(base, n, pool) {
                 Ok(geometric_transform(base, z, pool))
             } else {
                 Err(ZTransformError::NoRule(format!(
@@ -436,8 +435,9 @@ fn z_mul(
     depth: usize,
 ) -> Result<ExprId, ZTransformError> {
     // Pull out the constant (n-free) scalar prefactor.
-    let (consts, rest): (Vec<ExprId>, Vec<ExprId>) =
-        args.iter().partition(|&&a| is_free_of(a, n, pool));
+    let (consts, rest): (Vec<ExprId>, Vec<ExprId>) = args
+        .iter()
+        .partition(|&&a| !crate::kernel::subs::mentions_var(a, n, pool));
     let scalar = match consts.len() {
         0 => None,
         1 => Some(consts[0]),
@@ -515,7 +515,7 @@ fn z_product_body(
 /// If `fac` is `aⁿ` (with `a` free of `n`, `a` not `±1`/trivial), return `a`.
 fn match_geometric(fac: ExprId, n: ExprId, pool: &ExprPool) -> Option<ExprId> {
     if let ExprData::Pow { base, exp } = pool.get(fac) {
-        if exp == n && is_free_of(base, n, pool) {
+        if exp == n && !crate::kernel::subs::mentions_var(base, n, pool) {
             return Some(base);
         }
     }
@@ -885,7 +885,7 @@ fn peel_factors(numer: ExprId, needles: &[ExprId], z: ExprId, pool: &ExprPool) -
         1 => factors[0],
         _ => pool.mul(factors),
     };
-    if is_free_of(amp, z, pool) {
+    if !crate::kernel::subs::mentions_var(amp, z, pool) {
         Some(amp)
     } else {
         None
@@ -952,7 +952,7 @@ fn split_z_power(numer: ExprId, z: ExprId, pool: &ExprPool) -> Option<(ExprId, u
     if numer == z {
         return Some((pool.integer(1_i32), 1));
     }
-    if is_free_of(numer, z, pool) {
+    if !crate::kernel::subs::mentions_var(numer, z, pool) {
         return Some((numer, 0));
     }
     match pool.get(numer) {
@@ -973,7 +973,7 @@ fn split_z_power(numer: ExprId, z: ExprId, pool: &ExprPool) -> Option<(ExprId, u
                         continue;
                     }
                 }
-                if !is_free_of(a, z, pool) {
+                if crate::kernel::subs::mentions_var(a, z, pool) {
                     return None;
                 }
                 coeff_parts.push(a);
@@ -1007,7 +1007,7 @@ fn split_rational_term(term: ExprId, z: ExprId, pool: &ExprPool) -> Option<(Expr
                 let ev = e.0;
                 // A negative power free of `z` is a parametric *coefficient*
                 // (`(a − b)^{−1}` from a ℚ(params) decomposition), not a pole.
-                if ev < 0 && !is_free_of(b, z, pool) {
+                if ev < 0 && crate::kernel::subs::mentions_var(b, z, pool) {
                     if base.is_some() && base != Some(b) {
                         return None;
                     }
@@ -1046,7 +1046,7 @@ fn poly_degree(base: ExprId, z: ExprId, pool: &ExprPool) -> Option<u64> {
             Some(deg)
         }
         ExprData::Pow { .. } | ExprData::Mul(_) => monomial_degree(base, z, pool),
-        _ if is_free_of(base, z, pool) => Some(0),
+        _ if !crate::kernel::subs::mentions_var(base, z, pool) => Some(0),
         _ => None,
     }
 }
@@ -1055,7 +1055,7 @@ fn monomial_degree(term: ExprId, z: ExprId, pool: &ExprPool) -> Option<u64> {
     if term == z {
         return Some(1);
     }
-    if is_free_of(term, z, pool) {
+    if !crate::kernel::subs::mentions_var(term, z, pool) {
         return Some(0);
     }
     match pool.get(term) {
@@ -1251,7 +1251,7 @@ fn monic_quadratic_coeffs(base: ExprId, z: ExprId, pool: &ExprPool) -> Option<(E
     let mut b1_parts: Vec<ExprId> = Vec::new(); // coeffs of z
     let mut c0_parts: Vec<ExprId> = Vec::new(); // constant
     for term in terms {
-        if is_free_of(term, z, pool) {
+        if !crate::kernel::subs::mentions_var(term, z, pool) {
             c0_parts.push(term);
             continue;
         }
@@ -1299,7 +1299,10 @@ fn monomial_coeff(term: ExprId, power: ExprId, var: ExprId, pool: &ExprPool) -> 
             .filter(|&(i, _)| i != pos)
             .map(|(_, &m)| m)
             .collect();
-        if others.iter().all(|&o| is_free_of(o, var, pool)) {
+        if others
+            .iter()
+            .all(|&o| !crate::kernel::subs::mentions_var(o, var, pool))
+        {
             return Some(match others.len() {
                 0 => pool.integer(1_i32),
                 1 => others[0],

@@ -17,16 +17,7 @@ pub fn is_zero_expr(expr: ExprId, pool: &ExprPool) -> bool {
 
 /// Returns `true` if `expr` does not syntactically involve `sub`.
 pub fn is_free_of_subexpr(expr: ExprId, sub: ExprId, pool: &ExprPool) -> bool {
-    if expr == sub {
-        return false;
-    }
-    let children: Vec<ExprId> = pool.with(expr, |data| match data {
-        ExprData::Add(args) | ExprData::Mul(args) => args.clone(),
-        ExprData::Pow { base, exp } => vec![*base, *exp],
-        ExprData::Func { args, .. } => args.clone(),
-        _ => vec![],
-    });
-    children.iter().all(|&c| is_free_of_subexpr(c, sub, pool))
+    !crate::kernel::subs::mentions_var(expr, sub, pool)
 }
 
 /// Returns `true` if `expr` does not involve `var`.

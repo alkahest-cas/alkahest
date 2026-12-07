@@ -358,7 +358,7 @@ fn build_levels(root: ExprId, pool: &ExprPool) -> (Vec<Vec<ExprId>>, Table) {
         if expanded {
             let h = pool.with(id, |data| {
                 let mut h = 0_u32;
-                for_each_child(data, |c| {
+                super::engine::for_each_rewrite_child(data, |c| {
                     let ch = slot[&c].height;
                     debug_assert_ne!(ch, u32::MAX, "child emitted after its parent");
                     h = h.max(ch.saturating_add(1));
@@ -385,7 +385,7 @@ fn build_levels(root: ExprId, pool: &ExprPool) -> (Vec<Vec<ExprId>>, Table) {
             }
             stack.push((id, true));
             pool.with(id, |data| {
-                for_each_child(data, |c| {
+                super::engine::for_each_rewrite_child(data, |c| {
                     if !slot.contains_key(&c) {
                         stack.push((c, false));
                     }
@@ -396,30 +396,6 @@ fn build_levels(root: ExprId, pool: &ExprPool) -> (Vec<Vec<ExprId>>, Table) {
 
     let cells = (0..slot.len()).map(|_| AtomicU32::new(UNMAPPED)).collect();
     (levels, Table { slot, cells })
-}
-
-/// Visit the children a rewrite pass descends into.
-///
-/// Deliberately mirrors `simplify_children`: piecewise *conditions* are not
-/// descended into, and atoms (including `RootSum`) have no children.
-fn for_each_child(data: &ExprData, mut f: impl FnMut(ExprId)) {
-    match data {
-        ExprData::Add(args) | ExprData::Mul(args) => args.iter().copied().for_each(f),
-        ExprData::Func { args, .. } | ExprData::Predicate { args, .. } => {
-            args.iter().copied().for_each(f)
-        }
-        ExprData::Pow { base, exp } => {
-            f(*base);
-            f(*exp);
-        }
-        ExprData::Piecewise { branches, default } => {
-            branches.iter().for_each(|&(_, v)| f(v));
-            f(*default);
-        }
-        ExprData::Forall { body, .. } | ExprData::Exists { body, .. } => f(*body),
-        ExprData::BigO(arg) => f(*arg),
-        _ => {}
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -679,7 +655,7 @@ mod tests {
                 for &id in level {
                     prop_assert_eq!(table.slot[&id].height as usize, h);
                     let mut child_ok = true;
-                    pool.with(id, |d| for_each_child(d, |c| {
+                    pool.with(id, |d| crate::simplify::engine::for_each_rewrite_child(d, |c| {
                         child_ok &= (table.slot[&c].height as usize) < h;
                     }));
                     prop_assert!(child_ok);
