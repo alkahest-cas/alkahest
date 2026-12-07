@@ -428,3 +428,51 @@ def test_fixed_factor_from_a_slater_jastrow_style_evaluator():
     assert np.allclose(lap, -6.0)
     prob = fex.Problem.many_body(2, 3, one_body=lambda r: r**2 / 2)
     assert np.allclose(fex.local_energy(ff, prob, x), 3.0)
+
+
+# ---------------------------------------------------------------------------
+# Fermions through the compiled Slater–Jastrow evaluator
+# ---------------------------------------------------------------------------
+
+
+def _sj_evaluator():
+    try:
+        from alkahest.experimental import SlaterJastrowEvaluator
+    except ImportError:  # pragma: no cover - build without the many-body layer
+        pytest.skip("build without SlaterJastrowEvaluator")
+    return SlaterJastrowEvaluator
+
+
+def test_fermions_in_a_trap_through_slater_jastrow_evaluator():
+    # N spinless fermions in a 1-D harmonic trap: the Slater determinant of
+    # the N lowest oscillator orbitals is exact, E0 = N^2/2.
+    sje = _sj_evaluator()
+    pool = ak.ExprPool()
+    x = pool.symbol("x")
+    g = ak.exp(-(x**2) / 2)
+    herm = [pool.integer(1), 2 * x, 4 * x**2 - 2, 8 * x**3 - 12 * x]
+    ff = fex.FixedFactor.from_slater_jastrow(sje([h * g for h in herm], [], [x]))
+    prob = fex.Problem.many_body(4, 1, one_body=lambda r: r**2 / 2)
+    pts = np.random.default_rng(3).normal(size=(64, 4))
+    assert np.allclose(fex.local_energy(ff, prob, pts), 8.0, atol=1e-9)
+    est = fex.vmc_energy(ff, prob, walkers=64, burn_in=20, steps=10, rng=np.random.default_rng(4))
+    assert est.energy == pytest.approx(8.0, abs=1e-9)
+    assert est.variance < 1e-18
+
+
+def test_slater_jastrow_factor_agrees_with_fex_ansatz_for_helium():
+    # The same helium trial e^{-2(r1+r2)} x Pade-Jastrow, once through the
+    # compiled Slater-Jastrow evaluator and once through a FEX R-leaf: the
+    # local energies agree pointwise (a deterministic check, no sampling).
+    sje = _sj_evaluator()
+    pool = ak.ExprPool()
+    o = [pool.symbol(s) for s in ("x", "y", "z")]
+    phi = ak.exp(-2 * ak.sqrt(o[0] ** 2 + o[1] ** 2 + o[2] ** 2))
+    he = fex.Problem.many_body(2, 3, one_body=lambda r: -2 / r, pair=lambda r: 1 / r)
+    jas = fex.PadeJastrow(2, 3, b=0.4, spins=[1, -1])
+    sj = fex.FixedFactor.from_slater_jastrow(sje([phi], [phi], o)) * jas
+    tr = fex.Template.many_body("R", 2, 3)
+    fx = fex.FexAnsatz(tr, [1], [-2.0, 0.0], he, fixed={0: -2.0}) * jas
+    pts = np.random.default_rng(5).normal(size=(200, 6))
+    a, b = fex.local_energy(sj, he, pts), fex.local_energy(fx, he, pts)
+    assert np.allclose(a, b, rtol=1e-10, atol=1e-10)
