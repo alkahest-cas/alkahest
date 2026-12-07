@@ -86,8 +86,10 @@ def test_same_claim_in_two_sessions_gets_the_same_id(pool):
 
 def test_record_copies_verification_status_verbatim(pool):
     x = pool.symbol("x")
-    # ∫₀¹ log x = -1: singular at 0, so no certificate (the kernel refuses it).
-    definite = ak.integrate(ak.log(x), x, pool.integer(0), pool.integer(1))
+    # ∫₀¹ sin(x)/x = Si(1): `Si` is not continuous-at-0 for the kernel's rules (its
+    # rule needs x ≠ 0), so no certificate. (∫₀¹ log x, the earlier example, is now
+    # certified as an integrable endpoint singularity.)
+    definite = ak.integrate(ak.sin(x) / x, x, pool.integer(0), pool.integer(1))
     assert definite.verification["status"] == "unverified"
     with session(pool=pool) as s:
         claim = s.record(definite, method="integrate")
@@ -556,8 +558,10 @@ def test_verify_skips_claims_without_a_recipe():
 
 def test_markdown_does_not_dress_an_unverified_claim_as_certified(pool):
     x = pool.symbol("x")
-    # ∫₀¹ log x = -1: singular at 0, so no certificate (the kernel refuses it).
-    definite = ak.integrate(ak.log(x), x, pool.integer(0), pool.integer(1))
+    # ∫₀¹ sin(x)/x = Si(1): `Si` is not continuous-at-0 for the kernel's rules (its
+    # rule needs x ≠ 0), so no certificate. (∫₀¹ log x, the earlier example, is now
+    # certified as an integrable endpoint singularity.)
+    definite = ak.integrate(ak.sin(x) / x, x, pool.integer(0), pool.integer(1))
     with session(title="honest", pool=pool) as s:
         s.record(definite, method="integrate", label="Definite integral")
     document = s.graph.to_markdown()

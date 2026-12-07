@@ -154,7 +154,7 @@ example : checkDefInt [] [.ne (.var 0)] (.app .log (.var 0)) (.inv (.var 0)) .on
 -- `tan x` on [0, π/4]: `cos x ≠ 0` from `1 - 2x/π ≤ cos x`.
 example : condOn 0 (785398 / 1000000) (.ne (.app .cos (.var 0))) = true := by decide +kernel
 -- `sin x` on [1, 3]: positive (Jordan's inequality on [1, π/2], `sin (π - t)` beyond).
-example : piecesOk [.pos (.app .sin (.var 0))] 1 [(3, 2), (2, 1), (3, 1)] = true := by
+example : piecesOk [] [.pos (.app .sin (.var 0))] 1 [(3, 2), (2, 1), (3, 1)] = true := by
   decide +kernel
 
 -- Special functions on nonnegative intervals: `erf` from its integral, roots between `min t 1` and `max t 1`.
@@ -163,3 +163,46 @@ example : condOn 1 4 (.pos (.sub (.app (.root 2) (.var 0)) (.div .one (.lit 2)))
   decide +kernel
 -- … and no enclosure on an interval reaching below 0.
 example : condOn (-1) 1 (.ne (.app .erf (.var 0))) = false := by decide +kernel
+
+-- `sinh`, `cosh`, `arsinh` have enclosures; `sin` is reduced by whole turns before enclosing.
+example : condOn 1 2 (.pos (.app .sinh (.var 0))) = true := by decide +kernel
+example : condOn (-1) 1 (.pos (.sub (.app .cosh (.var 0)) (.div .one (.lit 2)))) = true := by
+  decide +kernel
+example : condOn (1 / 2) 3 (.pos (.app .arsinh (.var 0))) = true := by decide +kernel
+example : condOn 7 8 (.pos (.app .sin (.var 0))) = true := by decide +kernel
+
+-- A parameter in a condition: `x + a ≠ 0` on `[0, 1]` from `a > 0` (the sign checker on the piece).
+example : piecesOk [.pos (.var 1)] [.ne (.add (.var 0) (.var 1))] 0 [(1, 1)] = true := by
+  decide +kernel
+
+-- ∫₀¹ log x = (1·log 1 - 1) - (0·log 0 - 0): `log` is singular at 0, but `x log x - x` is
+-- continuous there, `log x ≠ 0`… is only needed on (0, 1), and `log x ≤ 0` makes it integrable.
+theorem d3 : ∫ x in (0:ℝ)..(1:ℝ), Real.log x =
+    ((1:ℝ) * Real.log (1:ℝ) - (1:ℝ)) - ((0:ℝ) * Real.log (0:ℝ) - (0:ℝ)) :=
+  defint_open_sound (P := []) (X := [.ne (.var 0)])
+    (F := .sub (.mul (.var 0) (.app .log (.var 0))) (.var 0)) (f := .app .log (.var 0))
+    (A := .zero) (B := .one)
+    (w := ⟨[⟨.var 0, .zero⟩, ⟨.fn .log, .var 0⟩, ⟨.inv, .var 0⟩], [.inv (.var 0)], [[([], 1, 1)]]⟩)
+    (pts := [(0, 1), (1, 1)]) (pos := false) (by decide +kernel) [] trivial
+
+-- … the same claim with the wrong sign for integrability is rejected.
+example : checkDefIntOpen [] [.ne (.var 0)] (.sub (.mul (.var 0) (.app .log (.var 0))) (.var 0))
+    (.app .log (.var 0)) .zero .one
+    ⟨[⟨.var 0, .zero⟩, ⟨.fn .log, .var 0⟩, ⟨.inv, .var 0⟩], [.inv (.var 0)], [[([], 1, 1)]]⟩
+    [(0, 1), (1, 1)] true = false := by
+  decide +kernel
+
+-- ∫₁^∞ 1/x² = 0 - (-1/1): `-x⁻¹ → 0` at `+∞` (the limit rules), and `1/x² ≥ 0`.
+theorem d4 : ∫ x in Set.Ioi (1:ℝ), ((x:ℝ) ^ 2)⁻¹ = (0:ℝ) - -((1:ℝ))⁻¹ :=
+  defint_top_sound (P := []) (X := [.ne (.var 0)]) (F := .neg (.inv (.var 0)))
+    (f := .inv (.pow (.var 0) 2)) (A := .one) (L := .zero)
+    (w := ⟨[⟨.var 0, .zero⟩, ⟨.inv, .var 0⟩], [], []⟩) (wl := ⟨[], [], []⟩) (pos := true)
+    (by decide +kernel) [] trivial
+
+-- … and `1/x` (no finite limit of `log x`) is not certified as improperly integrable.
+example : checkDefIntTop [] [.ne (.var 0)] (.app .log (.var 0)) (.inv (.var 0)) .one .zero
+    ⟨[⟨.var 0, .zero⟩, ⟨.fn .log, .var 0⟩, ⟨.inv, .var 0⟩], [], []⟩ ⟨[], [], []⟩ true = false := by
+  decide +kernel
+
+#print axioms d3
+#print axioms d4
