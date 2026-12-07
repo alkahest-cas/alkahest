@@ -33,9 +33,15 @@ example (x : ℝ) : Real.sin x ^ 2 + Real.cos x ^ 2 = 1 := by
 `^ n` (a numeral `n : ℕ`), numerals, `Real.pi`, `Real.log |·|`, and the
 functions `Real.exp`, `Real.log`, `Real.sin`, `Real.cos`, `Real.tan`,
 `Real.sqrt`, `Real.arctan`, `Real.arcsin`, `Real.arccos`, `Real.sinh`,
-`Real.cosh`, `Real.tanh` and `Real.arsinh`. In an equation, any other subterm
-(`f t`, `x ^ (1/3 : ℝ)`, `n : ℕ` cast to `ℝ`) is treated as an opaque atom, as
-`ring` does. In a derivative goal, an opaque subterm may not mention the
+`Real.cosh`, `Real.tanh` and `Real.arsinh`, and rational roots
+`x ^ ((1 : ℝ) / q)` (`Real.rpow` with a numeral `q`, the kernel's `x^(1/q)`,
+differentiable for `x > 0`). A function defined in the file being checked
+(`def f (x : ℝ) : ℝ := …`) is unfolded, so goals may name it
+(`HasDerivAt f (…) x`); library constants are not unfolded. A goal stated
+with binders (`∀ x : ℝ, 0 < x → HasDerivAt …`) is introduced first, and its
+hypotheses become side conditions. In an equation, any other subterm (`f t`
+for an opaque `f`, `x ^ (2/3 : ℝ)`, `n : ℕ` cast to `ℝ`) is treated as an
+opaque atom, as `ring` does. In a derivative goal, an opaque subterm may not mention the
 variable of differentiation (the kernel has no derivative for it); it may
 mention parameters.
 
@@ -144,9 +150,8 @@ tactic at a time. `alkahest_check` fits that loop as a calculation step:
    installed, which matters for proof search (no external process in the
    search tree) and for submission to a benchmark checker.
 4. A failure after that is information: the claim is false, or it needs a
-   relation the kernel does not have (`log (a·b)` splitting needs the kernel's
-   `logMul`, which the oracle does not generate yet; `√(x²) = |x|`; special
-   functions). Fall back to other tactics.
+   relation the kernel does not have (`√(x²) = |x|`, special-function
+   identities). Fall back to other tactics.
 
 Because the checker is verified, an agent cannot be misled by the oracle: the
 tactic either closes the goal with a kernel-checked proof or fails, and
@@ -171,9 +176,13 @@ process: starting Python and importing `alkahest` once per call. Importing
 
 ## Limitations
 
-* The goal must be literally of one of the three shapes; the tactic does not
-  `intro`, unfold definitions or rewrite with `deriv` lemmas first. Use
-  `show` or `unfold` to expose the shape.
+* After introducing binders and unfolding the file's own definitions, the goal
+  must be one of the three shapes; the tactic does not rewrite with `deriv`
+  lemmas or unfold library definitions. Use `show` or `unfold` to expose the
+  shape.
+* A rational power other than `x ^ ((1 : ℝ) / q)` (such as `x ^ (2/3 : ℝ)`,
+  which is `(x^(1/3))²` only for `x ≥ 0`) is an opaque atom; write it as a
+  power of a root.
 * In a derivative goal, if the point `x` also occurs inside `F` as a
   parameter (`HasDerivAt (fun y => x * y) x x`), the two occurrences become
   different variables and the check fails. Rename the point.
@@ -183,8 +192,14 @@ process: starting Python and importing `alkahest` once per call. Importing
 * The oracle generates the relations of `alkahest-core`'s certificate emitter:
   `u·u⁻¹`, `√u²`, Pythagoras for `sin/cos` and `cosh/sinh`, `tan`, `tanh`,
   the `sin`/`cos`/`exp` addition families on integer multiples of one
-  argument, and `log (exp a)`. The kernel's other relations (`logMul`,
-  `logPow`, `logInv`, `expLog`, `sqrtMul`, `sinhAdd`, `coshAdd`) can be used in
-  a hand-written witness.
+  argument, and `log (exp a)`; when those do not suffice it adds congruences
+  inside function arguments, canonical square roots of constants
+  (`√(4x) = 2√x`, `sqrtMul`/`sqrtInv`/`sqrtSq`), `log` of products, powers and
+  inverses (`logMul`, `logPow`, `logInv`), `exp (log a) = a` (`expLog`) and
+  the `sinh`/`cosh` addition formulas (`sinhAdd`, `coshAdd`, nonnegative
+  multiples only). `logMul` needs both factors nonzero and `expLog` needs
+  `0 < a`; when the hypotheses do not give them, the oracle answers with the
+  missing conditions (`log (x·y) = log x + log y` asks for `x ≠ 0` and
+  `y ≠ 0`).
 * Inequalities, limits, sums and integrals over intervals are not supported:
   the kernel decides equalities and derivatives only.

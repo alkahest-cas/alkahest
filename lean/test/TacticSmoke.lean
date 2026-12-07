@@ -175,3 +175,24 @@ example (x : ℝ) : True := by
       alkahest_check using ⟨[⟨.var 0, .zero⟩, ⟨.fn .sin, .var 0⟩, ⟨.fn .cos, .var 0⟩],
         [.pyth (.var 0)], [[([], 1, 1)]]⟩
   trivial
+
+/-! ## Rational powers, `∀` goals and named functions -/
+
+-- `x ^ (1/3 : ℝ)` is the kernel's root (`Real.rpow`, for `x > 0`)
+example (x : ℝ) (hx : 0 < x) :
+    HasDerivAt (fun y => y ^ ((1 : ℝ) / 3)) (((3 : ℝ) * (x ^ ((1 : ℝ) / 3)) ^ 2)⁻¹) x := by
+  alkahest_check
+
+-- binders and hypotheses of a `∀` goal are introduced first
+example : ∀ x : ℝ, 0 < x → HasDerivAt (fun y => Real.log y) x⁻¹ x := by
+  alkahest_check
+
+/-- A function defined in this file: `alkahest_check` unfolds it. -/
+noncomputable def alkahestTestF (x : ℝ) : ℝ := x ^ 2 * Real.sin x
+
+example (x : ℝ) :
+    HasDerivAt alkahestTestF (2 * x * Real.sin x + x ^ 2 * Real.cos x) x := by
+  alkahest_check
+
+example (x : ℝ) : alkahestTestF x = Real.sin x * x ^ 2 := by
+  alkahest_check
