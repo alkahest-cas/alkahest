@@ -212,6 +212,13 @@ impl<'a> Walker<'a> {
             return None;
         }
         for &var in &self.input_set.clone() {
+            // As in the dialect emitter: expanding a product or power of sums
+            // into one Horner polynomial cancels catastrophically where the
+            // factored form is exact, so only an already-expanded sum of
+            // monomials becomes an fma chain.
+            if !crate::emit::is_expanded_polynomial(expr, var, pool) {
+                continue;
+            }
             if let Ok(poly) = UniPoly::from_symbolic(expr, var, pool) {
                 if poly.degree() >= 2 {
                     let Some(coeffs) = poly.coefficients_i64_checked() else {
@@ -751,6 +758,28 @@ mod tests {
         assert!(out.contains("3.141592653589793"), "{out}");
     }
 
+    /// `(x−1)^5·((x+5)^5)^5` is not expanded into an fma chain: its expanded
+    /// coefficients cancel to −64 at x = 1, where it is exactly 0.
+    #[test]
+    fn a_product_of_sums_is_not_lowered_as_one_polynomial() {
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        let xm1 = pool.pow(pool.add(vec![x, pool.integer(-1)]), pool.integer(5));
+        let xp5 = pool.pow(
+            pool.pow(pool.add(vec![x, pool.integer(5)]), pool.integer(5)),
+            pool.integer(5),
+        );
+        let out = lower(
+            pool.mul(vec![xm1, xp5]),
+            &[x],
+            "f",
+            LoweringStage::ArithMath,
+            &pool,
+        )
+        .unwrap();
+        assert!(!out.contains("math.fma"), "{out}");
+    }
+
     #[test]
     fn named_constants_are_their_values() {
         let pool = p();
@@ -787,9 +816,10 @@ mod tests {
     }
 
     /// Literals are rounded to the nearest `f64`, not truncated: `10^30` is
-    /// `1e30` (truncation gave `9.999999999999999e29`), `2/5` is `0.4`
-    /// (`0.39999999999999997`), and a rational whose parts both overflow is
-    /// its value, not `inf/inf = NaN` (which the finiteness check refused).
+    /// `1e30` (truncation gave `9.999999999999999e29`), and a rational whose
+    /// parts both overflow is its value, not `inf/inf = NaN` (which the
+    /// finiteness check refused). `2/5` is checked too, though it was already
+    /// right: with both parts exact, `2.0 / 5.0` rounds correctly.
     #[test]
     fn literals_are_correctly_rounded() {
         use rug::ops::Pow;
