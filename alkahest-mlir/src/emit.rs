@@ -6,7 +6,7 @@
 //! form) — the canonicalize pass in `crate::canon` rewrites them into
 //! [`AlkahestOp::Horner`].
 
-use alkahest_core::kernel::{ExprData, ExprId, ExprPool};
+use alkahest_core::kernel::{integer_to_f64, rational_to_f64, ExprData, ExprId, ExprPool};
 use alkahest_core::poly::UniPoly;
 use std::collections::HashMap;
 
@@ -179,12 +179,13 @@ impl<'a> DialectEmitter<'a> {
         }
 
         let node = pool.with(expr, |d| match d {
-            ExprData::Integer(n) => Node::Const(n.0.to_f64()),
+            // Correctly rounded: `Integer::to_f64` truncates past 2^53.
+            ExprData::Integer(n) => Node::Const(integer_to_f64(&n.0)),
             ExprData::Float(f) => Node::Const(f.inner.to_f64()),
-            ExprData::Rational(r) => {
-                let (n, d) = r.0.clone().into_numer_denom();
-                Node::Const(n.to_f64() / d.to_f64())
-            }
+            // Correctly rounded, and finite when numerator and denominator
+            // both overflow `f64` (`n.to_f64() / d.to_f64()` truncated twice
+            // and gave `inf/inf = NaN` there).
+            ExprData::Rational(r) => Node::Const(rational_to_f64(&r.0)),
             ExprData::Add(args) => Node::Add(args.clone()),
             ExprData::Mul(args) => Node::Mul(args.clone()),
             ExprData::Pow { base, exp } => Node::Pow {
@@ -195,7 +196,11 @@ impl<'a> DialectEmitter<'a> {
                 name: name.clone(),
                 args: args.clone(),
             },
-            ExprData::Symbol { .. } => Node::Unknown, // a free symbol not in inputs
+            // A named real constant (`pi`, `EulerGamma`, …) is its value, as in
+            // every evaluator; any other symbol here is not an input.
+            ExprData::Symbol { name, .. } => {
+                alkahest_core::eval::constant_value_f64(name).map_or(Node::Unknown, Node::Const)
+            }
             _ => Node::Unknown,
         });
 
@@ -285,6 +290,22 @@ mod tests {
 
     fn p() -> ExprPool {
         ExprPool::new()
+    }
+
+    /// A named constant is its value, as in the evaluators and in
+    /// `lower`; it used to be emitted as an unresolved symbol. A rational is
+    /// the nearest double (`2/5` is `0.4`, not the truncated
+    /// `0.39999999999999997`).
+    #[test]
+    fn named_constants_and_rationals_are_values() {
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        let g = pool.symbol("EulerGamma", Domain::Real);
+        let e = pool.add(vec![pool.mul(vec![g, x]), pool.rational(2, 5)]);
+        let out = emit_dialect(e, &[x], &EmitOptions::default(), &pool);
+        assert!(out.contains("0.5772156649015329"), "{out}");
+        assert!(!out.contains("unresolved"), "{out}");
+        assert!(out.contains("value = 0.4 "), "{out}");
     }
 
     #[test]

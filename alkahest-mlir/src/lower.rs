@@ -10,7 +10,7 @@
 //!   NVPTX pipelines.
 
 use alkahest_core::kernel::expr::PredicateKind;
-use alkahest_core::kernel::{ExprData, ExprId, ExprPool};
+use alkahest_core::kernel::{integer_to_f64, rational_to_f64, ExprData, ExprId, ExprPool};
 use alkahest_core::poly::UniPoly;
 use alkahest_core::stablehlo::try_emit_stablehlo;
 use std::collections::HashMap;
@@ -410,12 +410,13 @@ impl<'a> Walker<'a> {
             Unsupported(&'static str),
         }
         let node = pool.with(expr, |d| match d {
-            ExprData::Integer(n) => Node::Const(n.0.to_f64()),
+            // Correctly rounded: `Integer::to_f64` truncates past 2^53.
+            ExprData::Integer(n) => Node::Const(integer_to_f64(&n.0)),
             ExprData::Float(f) => Node::Const(f.inner.to_f64()),
-            ExprData::Rational(r) => {
-                let (n, d) = r.0.clone().into_numer_denom();
-                Node::Const(n.to_f64() / d.to_f64())
-            }
+            // Correctly rounded, and finite when numerator and denominator
+            // both overflow `f64` (`n.to_f64() / d.to_f64()` truncated twice
+            // and gave `inf/inf = NaN` there).
+            ExprData::Rational(r) => Node::Const(rational_to_f64(&r.0)),
             ExprData::Add(args) => Node::Add(args.clone()),
             ExprData::Mul(args) => Node::Mul(args.clone()),
             ExprData::Pow { base, exp } => Node::Pow {
@@ -440,11 +441,11 @@ impl<'a> Walker<'a> {
         match node {
             Node::Const(v) => self.emit_const(v),
             Node::Sym(name) => {
-                // Same convention as the evaluators: an unbound `pi` is pi.
-                if name == "pi" {
-                    self.emit_const(std::f64::consts::PI)
-                } else {
-                    Err(LoweringError::UnboundSymbol(name))
+                // Same convention as the evaluators: an unbound named constant
+                // (`pi`, `EulerGamma`, `Catalan`, …) is its value.
+                match alkahest_core::eval::constant_value_f64(&name) {
+                    Some(v) => self.emit_const(v),
+                    None => Err(LoweringError::UnboundSymbol(name)),
                 }
             }
             Node::Unsupported(what) => Err(LoweringError::UnsupportedNode(what.to_string())),
@@ -748,6 +749,86 @@ mod tests {
         )
         .unwrap();
         assert!(out.contains("3.141592653589793"), "{out}");
+    }
+
+    #[test]
+    fn named_constants_are_their_values() {
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        for (name, text) in [
+            ("EulerGamma", "0.5772156649015329"),
+            ("Catalan", "0.915965594177219"),
+            ("GoldenRatio", "1.618033988749895"),
+        ] {
+            let c = pool.symbol(name, Domain::Real);
+            let out = lower(
+                pool.mul(vec![c, x]),
+                &[x],
+                "f",
+                LoweringStage::ArithMath,
+                &pool,
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert!(out.contains(text), "{name}: {out}");
+        }
+        let k = pool.symbol("k", Domain::Real);
+        assert_eq!(
+            lower(
+                pool.mul(vec![k, x]),
+                &[x],
+                "f",
+                LoweringStage::ArithMath,
+                &pool
+            )
+            .unwrap_err()
+            .code(),
+            "E-MLIR-001"
+        );
+    }
+
+    /// Literals are rounded to the nearest `f64`, not truncated: `10^30` is
+    /// `1e30` (truncation gave `9.999999999999999e29`), `2/5` is `0.4`
+    /// (`0.39999999999999997`), and a rational whose parts both overflow is
+    /// its value, not `inf/inf = NaN` (which the finiteness check refused).
+    #[test]
+    fn literals_are_correctly_rounded() {
+        use rug::ops::Pow;
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        let big = rug::Integer::from(10).pow(30);
+        let out = lower(
+            pool.mul(vec![pool.integer(big), x]),
+            &[x],
+            "f",
+            LoweringStage::ArithMath,
+            &pool,
+        )
+        .unwrap();
+        assert!(out.contains("1e30") || out.contains("1.0e30"), "{out}");
+        assert!(!out.contains("9.999999999999999e29"), "{out}");
+        let out = lower(
+            pool.mul(vec![pool.rational(2, 5), x]),
+            &[x],
+            "f",
+            LoweringStage::ArithMath,
+            &pool,
+        )
+        .unwrap();
+        assert!(
+            out.contains("0.4") && !out.contains("0.39999999999999997"),
+            "{out}"
+        );
+        let n = rug::Integer::from(3) * rug::Integer::from(10).pow(400) + 1u32;
+        let d = rug::Integer::from(2) * rug::Integer::from(10).pow(400);
+        let out = lower(
+            pool.mul(vec![pool.rational(n, d), x]),
+            &[x],
+            "f",
+            LoweringStage::ArithMath,
+            &pool,
+        )
+        .unwrap();
+        assert!(out.contains("1.5"), "{out}");
     }
 
     #[test]

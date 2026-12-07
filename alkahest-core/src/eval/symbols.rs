@@ -156,7 +156,7 @@ const STIELTJES_F64: [f64; MAX_STIELTJES as usize] = [
 /// through this one table (an explicit binding still wins). They are **never**
 /// folded into a float literal by a symbolic path — `ψ(1)` is `−EulerGamma`,
 /// not `−0.5772…`.
-pub(crate) fn constant_value_f64(name: &str) -> Option<f64> {
+pub fn constant_value_f64(name: &str) -> Option<f64> {
     match name {
         PI_NAME => Some(std::f64::consts::PI),
         EULER_GAMMA_NAME => Some(0.577_215_664_901_532_9),
