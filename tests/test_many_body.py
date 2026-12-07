@@ -445,3 +445,96 @@ def test_periodicity_is_not_assumed(S):
     r = akx.verify_many_body(psis, Vc, Es, S.x, S.N, concrete=(2,))
     assert r["status"] != "exactly_verified"
     assert ("boundary", "proved") not in {(c["kind"], c["status"]) for c in r["conditions"]}
+
+
+def _moshinsky_d(S):
+    D, n2, r2, _dot = _dsys(S)
+    Om = S.p.symbol("Omega")
+    a = (Om - S.om) / S.N
+    k = (Om**2 - S.om**2) / S.N
+    psi = ak.exp(
+        -S.om / 2 * akx.Sum(n2(S.i), S.i, 1, S.N)
+        - a / 2 * akx.pair_sum(r2(S.i, S.j), S.i, S.j, S.N)
+    )
+    V = S.om**2 / 2 * akx.Sum(n2(S.i), S.i, 1, S.N) + k / 2 * akx.pair_sum(
+        r2(S.i, S.j), S.i, S.j, S.N
+    )
+    return D, psi, V, D * (S.om / 2 + (S.N - 1) * Om / 2)
+
+
+@pytest.mark.parametrize("kind", ["sqrt", "abs"])
+def test_symbolic_dimension_refuses_non_polynomial_d(S, kind):
+    # sqrt((D-5)^2) + D - 5 is 0 for D <= 5 and 2(D - 5) above: a degree
+    # test by differentiation would call it linear and "prove" every D
+    D, psi, V, E = _moshinsky_d(S)
+    bump = ak.sqrt((D - 5) ** 2) if kind == "sqrt" else ak.abs(D - 5)
+    with pytest.raises(akx.PairSumError) as ei:
+        akx.verify_many_body(psi, V, E + bump + D - 5, S.x, S.N, dim=D, concrete=(2,))
+    assert ei.value.code == "E-MB-003"
+
+
+def test_symbolic_dimension_refuses_non_polynomial_component_summand(S):
+    D, _n2, _r2, _dot = _dsys(S)
+    c = S.p.symbol("c")
+    absum = ak.exp(-akx.Sum(akx.Sum(ak.abs(akx.particle(S.x, S.i, c)), c, 1, D), S.i, 1, S.N))
+    with pytest.raises(akx.PairSumError) as ei:
+        akx.verify_many_body(absum, 0, 0, S.x, S.N, dim=D)
+    assert ei.value.code == "E-MB-003"
+
+
+def test_periodicity_checks_psi_itself(S):
+    # an extra exp(sum x_i) leaves H psi / psi a constant but makes psi
+    # non-periodic: psi gains e^L under x_i -> x_i + L
+    _psis, Vs, Es, L = sutherland(S)
+    xi, xj = S.X(S.i), S.X(S.j)
+    sn = ak.sin(S.p.pi() / L * (xi - xj))
+    psi = akx.pair_product(ak.abs(sn) ** 2, S.i, S.j, S.N) * ak.exp(akx.Sum(xi, S.i, 1, S.N))
+    two = {S.lam: S.p.integer(2)}
+    V2, E2 = ak.subs(Vs, two), ak.subs(Es, two)
+    r = akx.verify_many_body(psi, V2, E2 - S.N / 2, S.x, S.N, concrete=(2,))
+    assert r["status"] == "exactly_verified"
+    assert ("boundary", "proved") not in {(c["kind"], c["status"]) for c in r["conditions"]}
+
+
+def test_decay_needs_the_whole_quadratic_form(S):
+    # log psi = -1/2 sum x^2 + 2 sum_{i<j} x_i x_j is not normalisable for N >= 2
+    xi, xj = S.X(S.i), S.X(S.j)
+    psi = ak.exp(-akx.Sum(xi**2, S.i, 1, S.N) / 2 + 2 * akx.pair_sum(xi * xj, S.i, S.j, S.N))
+    items = akx._many_body._native._mb_conditions(psi, S.p.integer(0), S.x, S.N, 1)
+    dec = [c for c in items if c["kind"] == "boundary"]
+    assert dec
+    assert dec[0]["status"] != "proved"
+    # a plain Gaussian with a rational coefficient is proved
+    ok = akx._many_body._native._mb_conditions(
+        ak.exp(-akx.Sum(xi**2, S.i, 1, S.N) / 2), S.p.integer(0), S.x, S.N, 1
+    )
+    assert [c["status"] for c in ok if c["kind"] == "boundary"] == ["proved"]
+
+
+def test_coincidence_order_and_sign(S):
+    xi, xj = S.X(S.i), S.X(S.j)
+    om = ak.exp(-akx.Sum(xi**2, S.i, 1, S.N) / 2)
+    # |x_i - x_j|^(3/4) vanishes to order 1: exponent 3/4 -> sectors only
+    a = akx.pair_product(ak.abs(xi - xj) ** S.p.rational(3, 4), S.i, S.j, S.N) * om
+    st = [
+        c["status"]
+        for c in akx._many_body._native._mb_conditions(a, S.p.integer(0), S.x, S.N, 1)
+        if c["kind"] == "coincidence"
+    ]
+    assert st == ["sectors_only"]
+    # |(x_i - x_j)^2|^(3/4): order 2, exponent 3/2 -> proved
+    b = akx.pair_product(ak.abs((xi - xj) ** 2) ** S.p.rational(3, 4), S.i, S.j, S.N) * om
+    st = [
+        c["status"]
+        for c in akx._many_body._native._mb_conditions(b, S.p.integer(0), S.x, S.N, 1)
+        if c["kind"] == "coincidence"
+    ]
+    assert st == ["proved"]
+    # (x_i - x_j)^(3/2) without |.|: not real across the coincidence
+    c_ = akx.pair_product((xi - xj) ** S.p.rational(3, 2), S.i, S.j, S.N) * om
+    st = [
+        c["status"]
+        for c in akx._many_body._native._mb_conditions(c_, S.p.integer(0), S.x, S.N, 1)
+        if c["kind"] == "coincidence"
+    ]
+    assert st == ["sectors_only"]

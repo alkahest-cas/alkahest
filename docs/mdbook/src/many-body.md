@@ -224,18 +224,32 @@ Calogero–Moser), for every `N` and `D`.
 `conditions` (for a concrete `dim`) lists them as items instead of assuming
 them:
 
-* `coincidence`: for each Jastrow factor `|g(x_i − x_j)|^λ` with `g = 0` at
-  coincidence, in one dimension: `proved` for a rational `λ > 1` (`ψ` is `C¹`
-  there and `Vψ` integrable, so `Hψ = Eψ` holds as a distributional identity
-  on all of `R^N`), `sectors_only` for `0 < λ ≤ 1` (hard-core walls), and
-  `assumed` with the condition `λ > 1` for a symbolic `λ`; `not_analysed`
-  in `D ≥ 2`.
+* `coincidence` (one dimension): for each Jastrow factor `|g(x_i − x_j)|^λ`
+  with `g = 0` at coincidence, the order `m` to which `g` vanishes (first
+  derivative proved non-zero) and the exponent `mλ`. `proved` only for a
+  rational `mλ > 1` when this is the only pair factor and the other factors
+  of `ψ` are exponentials of polynomials (`ψ` is `C¹` there and `ψ''`
+  integrable, so `Hψ = Eψ` holds as a distributional identity on all of
+  `R^N`); `assumed` with the condition stated for a symbolic `λ` or other
+  factors; `sectors_only` for `0 < mλ ≤ 1`, a negative exponent, or a base
+  without `|·|` under a non-integer power (not real across the
+  coincidence); `not_analysed` when `m` is not determined, and in `D ≥ 2`.
 * `boundary`: for trigonometric `ψ`/`V`, a period `π/κ` read off the
-  arguments and an exact check that every Jastrow base (squared) and every
-  summand of `V` is invariant under `x_i → x_i + π/κ` (`proved`: the ring's
-  periodic condition, e.g. Calogero–Sutherland with period `L`); otherwise a
-  one-body Gaussian `−a Σ|x_m|²` in `log ψ` (`proved` for a rational `a > 0`,
-  `assumed` with the condition `a > 0` for a symbolic one).
+  arguments; `proved` only when no coordinate occurs outside a particle sum
+  or product in `ψ` and `V` and every innermost summand (for `|g|^λ`: `g²`)
+  is invariant under `x_i → x_i + π/κ` (Calogero–Sutherland: period `L`; an
+  extra `exp(Σx_i)` is not periodic and is not proved). Otherwise decay:
+  `proved` only when `log ψ` is a one-body Gaussian `−a Σ|x_m|²` with a
+  positive rational `a` plus logarithms of Jastrow products with polynomial
+  bases and non-negative rational exponents; any other coordinate-dependent
+  term (a pair Gaussian, `Σ x_i x_j`, …) or a symbolic `a` makes it
+  `assumed` (the condition — a negative-definite quadratic form for every
+  `N` — is stated).
+
+In symbolic-`D` mode, `V`, `E` and the kinetic coefficient must be
+polynomials in `D` **structurally** (only `+`, `·`, non-negative integer
+powers and particle sums above `D`): `|D − 5|` or `√((D − 5)²)` are refused,
+since a degree read off from derivatives would let them through.
 
 ## Domain and soundness
 

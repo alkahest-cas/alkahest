@@ -21,7 +21,8 @@
 //!    `Δ_m G ∈ {2D, 0}`. Hence `Hψ/ψ − E = Φ(D, G)` with `Φ` a polynomial in
 //!    `D` of degree at most `p = max(1 + deg_D c, deg_D V, deg_D E)` (`c` the
 //!    kinetic coefficient; `V`, `E`, `c` may contain `D` explicitly,
-//!    polynomially — checked).
+//!    polynomially — checked structurally: only `+`, `·`, non-negative
+//!    integer powers and particle sums may sit above an occurrence of `D`).
 //! 2. **Each body group is a function of at most `k` points.** The
 //!    body-form verifier proves `Hψ/ψ − E ≡ 0` by showing that every
 //!    symmetrised group summand, a function of the coordinates of at most
@@ -193,6 +194,16 @@ fn check_component_summand(
             pool.display(body)
         ))
     };
+    // first structurally a polynomial in the components (only +, ·,
+    // non-negative integer powers above them), so that the derivative tests
+    // below run on a polynomial, where the simplifier's zero is reliable
+    let mut deg = 0;
+    for &y in &ys {
+        deg = deg.max(poly_degree(q, y, pool).ok_or_else(not_quadratic)?);
+    }
+    if deg > 2 {
+        return Err(not_quadratic());
+    }
     if !proved_zero(crate::kernel::subs::subs(q, &zero, pool), pool) {
         return Err(not_quadratic());
     }
@@ -277,17 +288,53 @@ fn hide_component_sums(e: ExprId, d: ExprId, pool: &ExprPool, n: &mut usize) -> 
 fn degree_in(e: ExprId, d: ExprId, pool: &ExprPool) -> Option<u32> {
     let mut n = 0;
     let h = hide_component_sums(e, d, pool, &mut n);
-    if !mentions(h, d, pool) {
+    let p = poly_degree(h, d, pool)?;
+    (p <= MAX_DEGREE_IN_D).then_some(p)
+}
+
+/// A bound on the degree of `e` in `d`, decided **structurally**: `d`
+/// itself, `+`, `·`, non-negative integer powers, and particle sums
+/// `Sum(body, k, lo, hi)` (linear in `body`, bounds free of `d`) over
+/// `d`-free subtrees. Anything else that contains `d` (`abs`, `sqrt`,
+/// negative or symbolic powers, other functions) answers `None` — a
+/// simplifier returning `0` for a high derivative is not trusted here.
+fn poly_degree(e: ExprId, d: ExprId, pool: &ExprPool) -> Option<u32> {
+    if e == d {
+        return Some(1);
+    }
+    if !mentions(e, d, pool) {
         return Some(0);
     }
-    let mut cur = h;
-    for p in 0..=MAX_DEGREE_IN_D {
-        cur = simplify(diff(cur, d, pool).ok()?, pool).value;
-        if proved_zero(cur, pool) {
-            return Some(p);
+    if let Some((body, _k, lo, hi)) = sum_parts(e, pool) {
+        if mentions(lo, d, pool) || mentions(hi, d, pool) {
+            return None;
         }
+        return poly_degree(body, d, pool);
     }
-    None
+    match pool.get(e) {
+        ExprData::Add(a) => {
+            let mut m = 0;
+            for c in a {
+                m = m.max(poly_degree(c, d, pool)?);
+            }
+            Some(m)
+        }
+        ExprData::Mul(a) => {
+            let mut s = 0u32;
+            for c in a {
+                s = s.checked_add(poly_degree(c, d, pool)?)?;
+            }
+            Some(s)
+        }
+        ExprData::Pow { base, exp } => {
+            let k = pool.with(exp, |x| match x {
+                ExprData::Integer(n) => n.0.to_u32(),
+                _ => None,
+            })?;
+            poly_degree(base, d, pool)?.checked_mul(k)
+        }
+        _ => None,
+    }
 }
 
 /// Body order of `log ψ` (`log_form`) or of an additive expression: the
@@ -371,6 +418,14 @@ pub fn verify_many_body_symbolic_dim(
     // validates x and n
     ParticleSystem::new(x, n, 1, pool)?;
     let kinetic = opts.kinetic.unwrap_or_else(|| pool.rational(1, 2));
+    // the body-order bound k below does not account for a coordinate-
+    // dependent kinetic coefficient, so none is accepted
+    if mentions(kinetic, x, pool) {
+        return Err(unsupported(format!(
+            "the kinetic coefficient {} must not depend on the coordinates",
+            pool.display(kinetic)
+        )));
+    }
     for (what, e) in [
         ("the wavefunction", psi),
         ("the potential", potential),
