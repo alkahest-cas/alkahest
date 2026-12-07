@@ -421,18 +421,38 @@ struct Lowering {
     sqrt_inline: bool,
     /// See [`Codegen::wide_sum_min_args`].
     wide_sum_min_args: usize,
+    /// Define the one-point entry as a function of its own. When `false`, a
+    /// point runs as a one-point batch of the column entry
+    /// ([`SCALAR_ENTRY_MAX_NODES`]).
+    scalar_entry: bool,
 }
 
 impl Lowering {
     /// The choices [`compile_cranelift_code`] makes for a DAG.
     fn for_profile(profile: &DagProfile) -> Self {
+        let simd = simd_eligible(profile);
         Lowering {
-            simd: simd_eligible(profile),
+            simd,
             sqrt_inline: !profile.sqrt_call(),
             wide_sum_min_args: WIDE_SUM_MIN_ARGS,
+            scalar_entry: !(simd && profile.nodes > SCALAR_ENTRY_MAX_NODES),
         }
     }
 }
+
+/// Above this many nodes, a DAG that gets the vector column loop gets no
+/// separate one-point entry: a point is a one-point batch of the column
+/// entry, whose tail splats it into both lanes and keeps lane 0 — the same
+/// rounding, bit for bit.
+///
+/// Both entries are one large call-free block, and register allocation of
+/// such a block is superlinear in its size: compiling the scalar entry cost
+/// as much as the column entry for the 2000-term arithmetic expressions of
+/// #609 (`sqrt`-only and rational), which is why those still compiled about
+/// twice as slowly as in 3.14 while evaluating 2–3× faster. A one-point call
+/// through the column entry costs a few extra loads and a loop test, which is
+/// noise next to a function of this size.
+pub(super) const SCALAR_ENTRY_MAX_NODES: usize = 4096;
 
 /// Call a math trampoline: directly, or once per lane in vector code (the
 /// lanes are split out, evaluated by the same scalar function, and
@@ -1203,9 +1223,7 @@ pub(super) fn compile_cranelift_fused(
     let code = compile_cranelift_code(&[expr], inputs, pool, true, fma_adds)?;
     Ok(CompiledFn {
         inner: CompiledFnInner::Cranelift {
-            fn_ptr: code
-                .scalar
-                .ok_or_else(|| JitError::CompilationFailed("no scalar entry".into()))?,
+            fn_ptr: code.scalar,
             cols_fn: code.cols,
             _prims: code.prims,
             _module: code.module,
@@ -1247,6 +1265,7 @@ fn compile_cranelift_code(
     }
     let scalar = Lowering {
         simd: false,
+        scalar_entry: true,
         ..lowering
     };
     compile_cranelift_code_with(outputs, inputs, pool, want_scalar, fma_adds, scalar)
@@ -1264,6 +1283,7 @@ fn compile_cranelift_code_with(
         simd,
         sqrt_inline,
         wide_sum_min_args,
+        scalar_entry,
     } = lowering;
     let target = EvalTarget {
         outputs,
@@ -1436,7 +1456,7 @@ fn compile_cranelift_code_with(
     // 5. Scalar eval: fn(*const f64, i64) -> f64 (single output only)
     // ------------------------------------------------------------------
     let mut scalar_id = None;
-    if want_scalar {
+    if want_scalar && scalar_entry {
         let mut eval_sig = module.make_signature();
         eval_sig.params.push(AbiParam::new(ptr_type));
         eval_sig.params.push(AbiParam::new(types::I64));
@@ -2006,6 +2026,7 @@ mod tests {
             simd: false,
             sqrt_inline: true,
             wide_sum_min_args: usize::MAX,
+            scalar_entry: true,
         };
         // As written; through the Horner and pair-elimination passes; and as
         // written with the top-level sum marked reassociated, which makes the
@@ -2048,6 +2069,7 @@ mod tests {
                         simd: true,
                         sqrt_inline: false,
                         wide_sum_min_args: 2,
+                        scalar_entry: true,
                     },
                 ] {
                     if lowering.simd && !(has_hw_fma() && cfg!(target_arch = "x86_64")) {
@@ -2065,6 +2087,75 @@ mod tests {
     /// The benchmark-shaped expression is call-heavy: no vector loop (it
     /// would be slower) and, being large, `sqrt` through the trampoline.
     /// Arithmetic with the odd call keeps both.
+    /// A large arithmetic DAG that gets the vector loop gets no scalar entry;
+    /// a one-point call then runs as a one-point batch of the column entry
+    /// and returns exactly the scalar entry's bits.
+    #[test]
+    fn a_point_through_the_columns_is_the_scalar_entry() {
+        let pool = p();
+        let xs = [
+            pool.symbol("x", Domain::Real),
+            pool.symbol("y", Domain::Real),
+            pool.symbol("z", Domain::Real),
+        ];
+        let [x, y, z] = xs;
+        // 1000 terms `c·(a·x + b·y)·(1 + d·z²)/(1 + e·x²)` with integer
+        // coefficients: arithmetic only, vectorisable, well over the limit.
+        let mut s = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut r = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            pool.integer((s % 997) as i64 + 1)
+        };
+        let terms: Vec<ExprId> = (0..1000)
+            .map(|_| {
+                let num = pool.add(vec![pool.mul(vec![r(), x]), pool.mul(vec![r(), y])]);
+                let zz = pool.add(vec![
+                    pool.integer(1),
+                    pool.mul(vec![r(), pool.pow(z, pool.integer(2))]),
+                ]);
+                let den = pool.add(vec![
+                    pool.integer(1),
+                    pool.mul(vec![r(), pool.pow(x, pool.integer(2))]),
+                ]);
+                pool.mul(vec![r(), num, zz, pool.pow(den, pool.integer(-1))])
+            })
+            .collect();
+        let e = pool.add(terms);
+        let profile = DagProfile::of(&[e], &xs, &pool);
+        assert!(
+            profile.nodes > SCALAR_ENTRY_MAX_NODES && profile.vectorisable,
+            "{profile:?}"
+        );
+        let lowering = Lowering::for_profile(&profile);
+        assert_eq!(lowering.scalar_entry, !lowering.simd, "{lowering:?}");
+        if !lowering.simd || !(has_hw_fma() && cfg!(target_arch = "x86_64")) {
+            return;
+        }
+        let with_entry = Lowering {
+            scalar_entry: true,
+            ..lowering
+        };
+        let n = 9;
+        let (want, _) = run_lowered(&[e], &xs, &pool, &IdSet::default(), with_entry, n);
+        let f = compile_cranelift(e, &xs, &pool).expect("compile");
+        assert!(
+            matches!(f.inner, CompiledFnInner::Cranelift { fn_ptr: None, .. }),
+            "no scalar entry expected"
+        );
+        for (i, w) in want.iter().enumerate() {
+            let pt: Vec<f64> = (0..3)
+                .map(|j| -2.5 + 5.0 * ((i * (2 * j + 3)) % n) as f64 / n as f64)
+                .collect();
+            let got = f.call(&pt);
+            assert!(
+                got.to_bits() == w.to_bits() || (got.is_nan() && w.is_nan()),
+                "point {i}: {got:?} vs {w:?}"
+            );
+        }
+    }
+
     #[test]
     fn call_density_picks_the_lowering() {
         let pool = p();

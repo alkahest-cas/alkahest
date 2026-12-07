@@ -710,7 +710,11 @@ enum CompiledFnInner {
 
     #[cfg(feature = "cranelift")]
     Cranelift {
-        fn_ptr: JitScalarFn,
+        /// The one-point entry; `None` when the compile left it out to save
+        /// compile time (a large vectorised DAG, see
+        /// `cranelift_backend::SCALAR_ENTRY_MAX_NODES`), and a point is
+        /// evaluated as a one-point batch through `cols_fn`.
+        fn_ptr: Option<JitScalarFn>,
         cols_fn: JitColsFn,
         /// The registry primitives the code calls through its generic
         /// trampolines; the code embeds the address of each element.
@@ -728,6 +732,33 @@ enum CompiledFnInner {
     /// call is a loop over operations with no hashing, and a batch runs each
     /// operation over a block of points at a time.
     Program(Box<NumericProgram>),
+}
+
+/// One point through a column entry: every column is one value long.
+///
+/// The vector column loop evaluates a lone point by splatting it into both
+/// lanes and keeping lane 0, which rounds exactly as the scalar entry does
+/// (`cranelift_backend` tests `vector_column_loop_is_bitwise_the_scalar_loop`
+/// and `a_point_through_the_columns_is_the_scalar_entry`).
+#[cfg(feature = "cranelift")]
+fn call_point_through_cols(cols_fn: JitColsFn, inputs: &[f64]) -> f64 {
+    const ON_STACK: usize = 16;
+    let mut out = f64::NAN;
+    let outs = [&mut out as *mut f64];
+    if inputs.len() <= ON_STACK {
+        let mut cols = [std::ptr::null::<f64>(); ON_STACK];
+        for (c, x) in cols.iter_mut().zip(inputs) {
+            *c = x as *const f64;
+        }
+        // SAFETY: each column pointer addresses one live `f64`, the output
+        // one exclusively borrowed `f64`, and the range is the one point.
+        unsafe { cols_fn(cols.as_ptr(), outs.as_ptr(), 0, 1) };
+    } else {
+        let cols: Vec<*const f64> = inputs.iter().map(|x| x as *const f64).collect();
+        // SAFETY: as above.
+        unsafe { cols_fn(cols.as_ptr(), outs.as_ptr(), 0, 1) };
+    }
+    out
 }
 
 thread_local! {
@@ -818,9 +849,16 @@ impl CompiledFn {
                 fn_ptr(inputs.as_ptr(), inputs.len() as u64)
             },
             #[cfg(feature = "cranelift")]
-            CompiledFnInner::Cranelift { fn_ptr, .. } => unsafe {
-                fn_ptr(inputs.as_ptr(), inputs.len() as u64)
-            },
+            CompiledFnInner::Cranelift {
+                fn_ptr: Some(fn_ptr),
+                ..
+            } => unsafe { fn_ptr(inputs.as_ptr(), inputs.len() as u64) },
+            #[cfg(feature = "cranelift")]
+            CompiledFnInner::Cranelift {
+                fn_ptr: None,
+                cols_fn,
+                ..
+            } => call_point_through_cols(*cols_fn, inputs),
             CompiledFnInner::Interpreter(f) => f(inputs),
             CompiledFnInner::Program(p) => {
                 let mut scratch = PROGRAM_SCRATCH.with(|c| c.take());
