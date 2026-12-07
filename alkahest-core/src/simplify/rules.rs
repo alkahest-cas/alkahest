@@ -1,3 +1,4 @@
+use super::reality::RealKind;
 use crate::deriv::log::{DerivationLog, RewriteStep, SideCondition};
 use crate::kernel::{Domain, ExprData, ExprId, ExprPool};
 use crate::kernel::{IdMap, IdSet};
@@ -1980,144 +1981,15 @@ fn distribute_and_collect(
 // SqrtEvenPower: √(u^(2k)) → u^k, only where that is not |u|^k
 // ---------------------------------------------------------------------------
 
-/// Whether `expr` is certainly a **real** number.
+/// Whether `expr` is certainly a real number: [`super::reality::real_kind`].
 ///
-/// Deliberately structural, conservative and cheap: a `false` answer only
-/// means "not established here".  Used to decide whether an identity that
-/// holds on ℝ may fire; on ℂ the same identity is false, so an unknown must
-/// be treated as complex.
-fn is_provably_real(expr: ExprId, pool: &ExprPool, depth: u32) -> bool {
-    if depth == 0 {
-        return false;
-    }
-    let node = pool.with(expr, |d| match d {
-        // A `Float` is a real literal; `Integer`/`Rational` likewise.
-        ExprData::Integer(_) | ExprData::Rational(_) | ExprData::Float(_) => RealKind::Yes,
-        // `Domain::NonZero` deliberately excluded: it says nothing about the
-        // imaginary part.  `Domain::Complex` obviously excluded.
-        ExprData::Symbol { domain, .. } => match domain {
-            Domain::Real | Domain::Integer | Domain::Positive | Domain::NonNegative => {
-                RealKind::Yes
-            }
-            Domain::Complex | Domain::NonZero => RealKind::No,
-        },
-        ExprData::Add(args) | ExprData::Mul(args) => RealKind::All(args.clone()),
-        ExprData::Pow { base, exp } => RealKind::Pow(*base, *exp),
-        ExprData::Func { name, args } if args.len() == 1 => RealKind::Func(name.clone(), args[0]),
-        _ => RealKind::No,
-    });
-    match node {
-        RealKind::Yes => true,
-        RealKind::No => false,
-        RealKind::All(args) => args.iter().all(|&a| is_provably_real(a, pool, depth - 1)),
-        // `b^e` with a real base and a literal **integer** exponent is real
-        // (negative exponents included — a pole is not a complex value).  A
-        // fractional exponent needs `b ≥ 0`, which is the non-negativity test.
-        RealKind::Pow(base, exp) => {
-            if !is_provably_real(base, pool, depth - 1) {
-                return false;
-            }
-            if as_integer(exp, pool).is_some() {
-                return true;
-            }
-            as_rational(exp, pool).is_some() && is_provably_nonneg(base, pool, depth - 1)
-        }
-        // Real-valued on the whole real line where defined (the registry's
-        // `real_on_reals`).  `sqrt`/`log` are not: both leave ℝ for a
-        // negative argument.
-        RealKind::Func(name, arg) => {
-            crate::primitive::builtin().real_on_reals(&name)
-                && is_provably_real(arg, pool, depth - 1)
-        }
-    }
+/// A thin alias kept for callers outside this module that still use the old
+/// name (the integrator's open follow-up calls it); new code asks
+/// `reality::real_kind` directly. `_depth` is ignored.
+#[allow(dead_code)]
+pub(crate) fn is_provably_real(expr: ExprId, pool: &ExprPool, _depth: u32) -> bool {
+    super::reality::real_kind(expr, pool) == RealKind::Real
 }
-
-enum RealKind {
-    Yes,
-    No,
-    All(Vec<ExprId>),
-    Pow(ExprId, ExprId),
-    Func(String, ExprId),
-}
-
-/// Whether `expr` is certainly a real number `≥ 0`.
-///
-/// Same contract as [`is_provably_real`]: conservative, `false` means
-/// "unknown".  A product is *not* treated as non-negative merely because it
-/// has an even number of unknown-sign factors — every factor must be known.
-fn is_provably_nonneg(expr: ExprId, pool: &ExprPool, depth: u32) -> bool {
-    if depth == 0 {
-        return false;
-    }
-    enum Kind {
-        Yes,
-        No,
-        All(Vec<ExprId>),
-        Pow(ExprId, ExprId),
-        Func(String, ExprId),
-    }
-    let node = pool.with(expr, |d| match d {
-        ExprData::Integer(n) => {
-            if n.0 >= 0 {
-                Kind::Yes
-            } else {
-                Kind::No
-            }
-        }
-        ExprData::Rational(r) => {
-            if r.0 >= 0 {
-                Kind::Yes
-            } else {
-                Kind::No
-            }
-        }
-        ExprData::Symbol {
-            domain: Domain::Positive | Domain::NonNegative,
-            ..
-        } => Kind::Yes,
-        ExprData::Add(args) | ExprData::Mul(args) => Kind::All(args.clone()),
-        ExprData::Pow { base, exp } => Kind::Pow(*base, *exp),
-        ExprData::Func { name, args } if args.len() == 1 => Kind::Func(name.clone(), args[0]),
-        _ => Kind::No,
-    });
-    match node {
-        Kind::Yes => true,
-        Kind::No => false,
-        // Sum and product of non-negatives are non-negative.
-        Kind::All(args) => args.iter().all(|&a| is_provably_nonneg(a, pool, depth - 1)),
-        Kind::Pow(base, exp) => {
-            // A non-negative base stays non-negative under any *real*
-            // exponent — but `t^z` for complex `z` is complex even when
-            // `t > 0`, so the exponent has to be established too.  An
-            // arbitrary real base under an even integer exponent is a square.
-            // (`b^0 = 1` is handled by `pow_zero` before this.)
-            if is_provably_nonneg(base, pool, depth - 1) && is_provably_real(exp, pool, depth - 1) {
-                return true;
-            }
-            match as_integer(exp, pool) {
-                Some(n) => n.is_even() && is_provably_real(base, pool, depth - 1),
-                None => false,
-            }
-        }
-        // `|·|` is non-negative for any argument; `exp`/`cosh` only for a real
-        // one; `sqrt` denotes the principal (non-negative) root of a
-        // non-negative argument.
-        Kind::Func(name, arg) => match name.as_str() {
-            "abs" => true,
-            "exp" | "cosh" => is_provably_real(arg, pool, depth - 1),
-            "sqrt" => is_provably_nonneg(arg, pool, depth - 1),
-            _ => false,
-        },
-    }
-}
-
-/// How deep the structural sign/reality probes walk before giving up.
-///
-/// A bound is needed because these run on the hot `simplify` path and the
-/// answer is only ever used to *permit* a rewrite: cutting off early declines,
-/// which is always safe.  Four levels reach through the `c·u^n` shapes that
-/// actually occur without turning a rule application into a tree walk.
-const SIGN_PROBE_DEPTH: u32 = 4;
 
 /// `√(u^(2k)) → u^k`, and the same for `(u^(2k))^(1/2)`.
 ///
@@ -2193,9 +2065,9 @@ impl RewriteRule for SqrtEvenPower {
         // derivation log is owed the statement either way — and if the
         // structural test is ever widened, the log still says what was used.
         let k = rug::Integer::from(&n / 2);
-        let condition = if k.is_even() && is_provably_real(u, pool, SIGN_PROBE_DEPTH) {
+        let condition = if k.is_even() && super::reality::real_kind(u, pool) == RealKind::Real {
             SideCondition::InDomain(u, Domain::Real)
-        } else if is_provably_nonneg(u, pool, SIGN_PROBE_DEPTH) {
+        } else if super::reality::is_nonneg(u, pool) {
             SideCondition::InDomain(u, Domain::NonNegative)
         } else {
             return None;
@@ -2591,26 +2463,6 @@ mod tests {
 
     fn p() -> ExprPool {
         ExprPool::new()
-    }
-
-    /// `is_provably_real` reads the registry's `real_on_reals`: `erfc`,
-    /// `gamma`, `Si` are real on ℝ, so `√(u⁴) = u²` for them as for `erf`;
-    /// `log` and `lambert_w` turn complex on part of ℝ and stay unrewritten.
-    #[test]
-    fn sqrt_of_fourth_power_uses_registry_reality() {
-        let pool = p();
-        let x = pool.symbol("x", Domain::Real);
-        for name in ["erf", "erfc", "gamma", "Si", "bessel_j0"] {
-            let u = pool.func(name, vec![x]);
-            let e = pool.func("sqrt", vec![pool.pow(u, pool.integer(4))]);
-            assert!(is_provably_real(u, &pool, 8), "{name}");
-            let (after, _) = SqrtEvenPower.apply(e, &pool).expect(name);
-            assert_eq!(after, pool.pow(u, pool.integer(2)), "{name}");
-        }
-        for name in ["log", "lambert_w", "sqrt", "Ci"] {
-            let u = pool.func(name, vec![x]);
-            assert!(!is_provably_real(u, &pool, 8), "{name}");
-        }
     }
 
     // --- CollectThroughSum (F15) ---

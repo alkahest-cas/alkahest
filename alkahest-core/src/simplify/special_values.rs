@@ -803,7 +803,7 @@ impl RadicalPower {
                 // is — and real-valued callers (the antiderivative gates, the
                 // ODE verifier) rely on that difference to refuse.  So a
                 // symbolic radicand must be provably non-negative.
-                if !numeric && !is_nonneg(a, pool, 6) {
+                if !numeric && !super::reality::is_nonneg(a, pool) {
                     return None;
                 }
                 if *total.denom() == 1 {
@@ -1134,114 +1134,6 @@ impl RewriteRule for ExpCancel {
             return None;
         }
         Some((after, one_step(self.name(), expr, after)))
-    }
-}
-
-/// Whether `e` is provably a real number `≥ 0` (conservative).
-pub(super) fn is_nonneg(e: ExprId, pool: &ExprPool, depth: u32) -> bool {
-    if depth == 0 {
-        return false;
-    }
-    enum K {
-        Yes,
-        No,
-        All(Vec<ExprId>),
-        Pow(ExprId, ExprId),
-        Func(String, ExprId),
-    }
-    let k = pool.with(e, |d| match d {
-        ExprData::Integer(n) => {
-            if n.0 >= 0 {
-                K::Yes
-            } else {
-                K::No
-            }
-        }
-        ExprData::Rational(r) => {
-            if r.0 >= 0 {
-                K::Yes
-            } else {
-                K::No
-            }
-        }
-        ExprData::Symbol { name, domain, .. } => {
-            if matches!(domain, Domain::Positive | Domain::NonNegative)
-                || crate::eval::symbols::constant_value_f64(name).is_some_and(|v| v > 0.0)
-            {
-                K::Yes
-            } else {
-                K::No
-            }
-        }
-        ExprData::Add(a) | ExprData::Mul(a) => K::All(a.clone()),
-        ExprData::Pow { base, exp } => K::Pow(*base, *exp),
-        ExprData::Func { name, args } if args.len() == 1 => K::Func(name.clone(), args[0]),
-        _ => K::No,
-    });
-    match k {
-        K::Yes => true,
-        K::No => false,
-        K::All(a) => a.iter().all(|&x| is_nonneg(x, pool, depth - 1)),
-        K::Pow(b, x) => {
-            let int = pool.with(x, |d| match d {
-                ExprData::Integer(n) => Some(n.0.is_even()),
-                ExprData::Rational(_) => Some(false),
-                _ => None,
-            });
-            match int {
-                Some(_) if is_nonneg(b, pool, depth - 1) => true,
-                Some(true) => is_real(b, pool, depth - 1),
-                _ => false,
-            }
-        }
-        K::Func(name, a) => match name.as_str() {
-            "abs" => true,
-            "sqrt" => is_nonneg(a, pool, depth - 1),
-            "exp" | "cosh" => is_real(a, pool, depth - 1),
-            _ => false,
-        },
-    }
-}
-
-/// Whether `e` is provably real (conservative).
-fn is_real(e: ExprId, pool: &ExprPool, depth: u32) -> bool {
-    if depth == 0 {
-        return false;
-    }
-    enum K {
-        Yes,
-        No,
-        All(Vec<ExprId>),
-        IntPow(ExprId),
-        Func(String, ExprId),
-    }
-    let k = pool.with(e, |d| match d {
-        ExprData::Integer(_) | ExprData::Rational(_) => K::Yes,
-        ExprData::Symbol { domain, .. } => {
-            if matches!(
-                domain,
-                Domain::Real | Domain::Integer | Domain::Positive | Domain::NonNegative
-            ) {
-                K::Yes
-            } else {
-                K::No
-            }
-        }
-        ExprData::Add(a) | ExprData::Mul(a) => K::All(a.clone()),
-        ExprData::Pow { base, exp } if pool.with(*exp, |x| matches!(x, ExprData::Integer(_))) => {
-            K::IntPow(*base)
-        }
-        ExprData::Func { name, args } if args.len() == 1 => K::Func(name.clone(), args[0]),
-        _ => K::No,
-    });
-    match k {
-        K::Yes => true,
-        K::No => false,
-        K::All(a) => a.iter().all(|&x| is_real(x, pool, depth - 1)),
-        K::IntPow(b) => is_real(b, pool, depth - 1),
-        K::Func(name, a) => {
-            crate::primitive::builtin().real_on_reals(&name) && is_real(a, pool, depth - 1)
-        }
     }
 }
 

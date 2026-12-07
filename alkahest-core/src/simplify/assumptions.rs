@@ -165,22 +165,6 @@ impl Sign {
             Sign::Positive => 1,
         }
     }
-
-    fn of_ordering(ord: std::cmp::Ordering) -> Sign {
-        match ord {
-            std::cmp::Ordering::Less => Sign::Negative,
-            std::cmp::Ordering::Equal => Sign::Zero,
-            std::cmp::Ordering::Greater => Sign::Positive,
-        }
-    }
-
-    fn negate(self) -> Sign {
-        match self {
-            Sign::Negative => Sign::Positive,
-            Sign::Zero => Sign::Zero,
-            Sign::Positive => Sign::Negative,
-        }
-    }
 }
 
 struct AmbientFrame {
@@ -292,169 +276,27 @@ fn collect_equalities(predicate: ExprId, pool: &ExprPool, out: &mut Vec<(ExprId,
 /// this returns `None` must refuse instead; that guess is the defect this
 /// function exists to remove.
 pub fn assumed_sign(expr: ExprId, pool: &ExprPool) -> Option<Sign> {
-    assumed_sign_at(expr, pool, 0)
+    super::reality::sign_set(expr, pool, super::reality::Effort::Structural)
+        .and_then(super::reality::SignSet::to_sign)
 }
 
-/// Bound on how deep the sign algebra recurses. A sign is decided by the
-/// leading structure of an expression; anything this far down is a coefficient
-/// the caller is better off refusing than exploring.
-const MAX_SIGN_DEPTH: u32 = 24;
-
-fn assumed_sign_at(expr: ExprId, pool: &ExprPool, depth: u32) -> Option<Sign> {
-    if depth > MAX_SIGN_DEPTH {
-        return None;
+/// The sign facts stated about `expr` itself — by an ambient frame's
+/// comparison, a literal bound, or its static [`Domain`] — as a sign set;
+/// [`SignSet::ANY`](super::reality::SignSet::ANY) when nothing is stated.
+pub(crate) fn stated_sign_set(expr: ExprId, pool: &ExprPool) -> super::reality::SignSet {
+    use super::reality::SignSet;
+    let mut s = SignSet::ANY;
+    if let Some(sign) = stated_sign(expr, pool) {
+        s = s.meet(SignSet::of_sign(sign));
     }
-    // A stated fact about this exact expression wins outright: the user said so.
-    if let Some(s) = stated_sign(expr, pool) {
-        return Some(s);
+    let (nonneg, nonpos) = assumed_weak_sign(expr, pool);
+    if nonneg {
+        s = s.meet(SignSet::NONNEG);
     }
-    match pool.get(expr) {
-        ExprData::Integer(n) => Some(Sign::of_ordering(n.0.cmp(&rug::Integer::ZERO))),
-        ExprData::Rational(r) => Some(Sign::of_ordering(r.0.cmp0())),
-        // The sign of the `rug` value itself: `to_f64` flushes a float past
-        // the `f64` exponent range (`1e-400` at any precision) to zero, and
-        // this used to report such a float as `Sign::Zero`.
-        ExprData::Float(f) => {
-            if !f.inner.is_finite() {
-                return None;
-            }
-            Some(Sign::of_ordering(f.inner.cmp0()?))
-        }
-        ExprData::Symbol {
-            domain: Domain::Positive,
-            ..
-        } => Some(Sign::Positive),
-        ExprData::Symbol { .. } => None,
-        ExprData::Mul(xs) => {
-            let mut sign = Sign::Positive;
-            for x in xs {
-                match assumed_sign_at(x, pool, depth + 1)? {
-                    Sign::Zero => return Some(Sign::Zero),
-                    Sign::Negative => sign = sign.negate(),
-                    Sign::Positive => {}
-                }
-            }
-            Some(sign)
-        }
-        ExprData::Add(xs) => {
-            let mut sign: Option<Sign> = None;
-            let mut decided = true;
-            for &x in &xs {
-                let Some(s) = assumed_sign_at(x, pool, depth + 1) else {
-                    decided = false;
-                    break;
-                };
-                match (sign, s) {
-                    (_, Sign::Zero) => {}
-                    (None, s) => sign = Some(s),
-                    (Some(a), b) if a == b => {}
-                    _ => {
-                        decided = false;
-                        break;
-                    }
-                }
-            }
-            if decided {
-                return sign.or(Some(Sign::Zero));
-            }
-            // `c + t` with `c` a literal: decided by a stated numeric bound on
-            // `t` — `1 − r` is positive under `r < 1` although neither summand
-            // has a sign of its own.
-            offset_sign(&xs, pool)
-        }
-        ExprData::Pow { base, exp } => {
-            let base_sign = assumed_sign_at(base, pool, depth + 1);
-            // An even integer power is non-negative whatever the base is, and
-            // strictly positive once the base is known non-zero.
-            if let ExprData::Integer(n) = pool.get(exp) {
-                if n.0.is_even() {
-                    return match base_sign {
-                        Some(Sign::Zero) => Some(Sign::Zero),
-                        Some(_) => Some(Sign::Positive),
-                        // A base of unknown sign may still be *zero*, and `0² = 0`
-                        // is not positive. `≥ 0` is not a sign, so say nothing. A
-                        // caller that separately knows the base is non-zero can
-                        // take the stronger step itself.
-                        None => None,
-                    };
-                }
-                // An odd power preserves the base's sign; `x^{-1}` too.
-                return base_sign;
-            }
-            // A positive base raised to anything real stays positive — and
-            // only to something real: `2^i` is not a positive number.
-            match base_sign {
-                Some(Sign::Positive) if provably_real(exp, pool, depth + 1) => Some(Sign::Positive),
-                _ => None,
-            }
-        }
-        ExprData::Func { name, args } => match name.as_str() {
-            // Positive on the real line only: `exp(iπ) = −1`, `cosh(iπ) = −1`.
-            "exp" | "cosh" if args.len() == 1 && provably_real(args[0], pool, depth + 1) => {
-                Some(Sign::Positive)
-            }
-            // `log x` has the sign of `x − 1`, for a real `x > 0`.
-            "log" | "ln" if args.len() == 1 => {
-                let shifted = pool.add(vec![args[0], pool.integer(-1_i32)]);
-                match assumed_sign_at(shifted, pool, depth + 1)? {
-                    // `x > 1` already makes the argument positive.
-                    Sign::Positive => Some(Sign::Positive),
-                    Sign::Zero => Some(Sign::Zero),
-                    Sign::Negative => match assumed_sign_at(args[0], pool, depth + 1)? {
-                        Sign::Positive => Some(Sign::Negative),
-                        _ => None,
-                    },
-                }
-            }
-            "abs" if args.len() == 1 => match assumed_sign_at(args[0], pool, depth + 1) {
-                Some(Sign::Zero) => Some(Sign::Zero),
-                Some(_) => Some(Sign::Positive),
-                None => None,
-            },
-            "sqrt" | "cbrt" if args.len() == 1 => assumed_sign_at(args[0], pool, depth + 1),
-            _ => None,
-        },
-        _ => None,
+    if nonpos {
+        s = s.meet(SignSet::NONPOS);
     }
-}
-
-/// Whether `expr` is certainly a real number (`false` = not established).
-///
-/// A decided sign is a proof of reality; otherwise the structure has to show
-/// it: real literals, real-domain symbols, sums and products of reals, a real
-/// base to an integer power, a positive base to a real power, and functions
-/// that map the whole real line into ℝ.
-fn provably_real(expr: ExprId, pool: &ExprPool, depth: u32) -> bool {
-    if depth > MAX_SIGN_DEPTH {
-        return false;
-    }
-    match pool.get(expr) {
-        ExprData::Integer(_) | ExprData::Rational(_) => true,
-        ExprData::Float(f) => f.inner.is_finite(),
-        ExprData::Symbol { domain, .. } => {
-            matches!(
-                domain,
-                Domain::Real | Domain::Integer | Domain::Positive | Domain::NonNegative
-            ) || stated_sign(expr, pool).is_some()
-        }
-        ExprData::Add(xs) | ExprData::Mul(xs) => {
-            xs.iter().all(|&x| provably_real(x, pool, depth + 1))
-        }
-        ExprData::Pow { base, exp } => {
-            let int_exp = matches!(pool.get(exp), ExprData::Integer(_));
-            (int_exp && provably_real(base, pool, depth + 1))
-                || (assumed_sign_at(base, pool, depth + 1) == Some(Sign::Positive)
-                    && provably_real(exp, pool, depth + 1))
-        }
-        ExprData::Func { name, args } => {
-            matches!(
-                name.as_str(),
-                "exp" | "sin" | "cos" | "sinh" | "cosh" | "tanh" | "atan" | "abs" | "erf"
-            ) && args.len() == 1
-                && provably_real(args[0], pool, depth + 1)
-        }
-        _ => false,
-    }
+    s
 }
 
 /// Non-strict sign facts about `expr` stated by the ambient frames or its
@@ -473,6 +315,9 @@ pub(crate) fn assumed_weak_sign(expr: ExprId, pool: &ExprPool) -> (bool, bool) {
 
 /// A literal-valued bound: `(value, strict)`.
 type Bound = (rug::Rational, bool);
+
+/// Bound on how deep the bound reader recurses through literal multiples.
+const MAX_SIGN_DEPTH: u32 = 24;
 
 /// The tightest lower and upper bounds the ambient frames (and `subject`'s
 /// static domain) state for `subject` against **numeric literals**.
@@ -615,7 +460,7 @@ fn collect_literal_comparisons(
 /// The sign of `c + t` (the summands `xs`, exactly one literal `c` among
 /// them) from a stated numeric bound on `t`: `t > −c` (or `t ≥ −c` with
 /// `c ≠ …` strictness carried through) is positive, `t < −c` negative.
-fn offset_sign(xs: &[ExprId], pool: &ExprPool) -> Option<Sign> {
+pub(crate) fn offset_sign(xs: &[ExprId], pool: &ExprPool) -> Option<Sign> {
     let mut c: Option<rug::Rational> = None;
     let mut rest: Vec<ExprId> = Vec::new();
     for &x in xs {
