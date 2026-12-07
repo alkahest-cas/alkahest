@@ -80,6 +80,10 @@ inductive Rel where
   in `combo`; a missing cofactor is `0`), so it holds only where those later relations do
   (`Rel.sound`'s hypothesis `hc`, discharged by `combo_sound`). -/
   | congr (f : Fn) (a b : AExpr) (cs : List Cof)
+  /-- `sinh a = (exp a - exp (-a)) / 2`. -/
+  | sinhExp (a : AExpr)
+  /-- `cosh a = (exp a + exp (-a)) / 2`. -/
+  | coshExp (a : AExpr)
   deriving DecidableEq, Repr
 
 namespace Rel
@@ -113,6 +117,8 @@ def lhs : Rel → AExpr
   | .sqrtInv a => .app .sqrt (.inv a)
   | .sqrtSq a => .app .sqrt (.pow a 2)
   | .congr f a _ _ => .app f a
+  | .sinhExp a => .app .sinh a
+  | .coshExp a => .app .cosh a
 
 /-- Right-hand side. -/
 def rhs : Rel → AExpr
@@ -145,6 +151,8 @@ def rhs : Rel → AExpr
   | .sqrtInv a => .inv (.app .sqrt a)
   | .sqrtSq a => a
   | .congr f _ b _ => .app f b
+  | .sinhExp a => .div (.sub (.app .exp a) (.app .exp (.neg a))) (.lit 2)
+  | .coshExp a => .div (.add (.app .exp a) (.app .exp (.neg a))) (.lit 2)
 
 /-- Side conditions. -/
 def conds : Rel → List Cond
@@ -232,6 +240,8 @@ theorem sound (ρ : List ℝ) (r : Rel) (h : ∀ c ∈ r.conds, c.holds ρ)
     have ha : 0 ≤ a.eval ρ := h (.nonneg a) (by simp [conds])
     simp [lhs, rhs, AExpr.eval, Fn.eval, Real.sqrt_sq ha]
   | congr f a b cs => simp [lhs, rhs, AExpr.eval, hc f a b cs rfl]
+  | sinhExp a => simp [lhs, rhs, AExpr.eval, Fn.eval, Real.sinh_eq]
+  | coshExp a => simp [lhs, rhs, AExpr.eval, Fn.eval, Real.cosh_eq]
 
 end Rel
 

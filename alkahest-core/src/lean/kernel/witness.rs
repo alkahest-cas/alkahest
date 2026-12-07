@@ -415,6 +415,88 @@ mod tests {
         assert!(w.missing.is_empty());
     }
 
+    /// Dump a witness as a Lean file (`checkEq_sound`), for checking by hand:
+    /// `ALKAHEST_KERNEL_TEST_DUMP=dir cargo test …`.
+    fn dump_eq(name: &str, hyps: &[&str], lhs: &str, rhs: &str, w: &KernelWitness) {
+        if let Ok(dir) = std::env::var("ALKAHEST_KERNEL_TEST_DUMP") {
+            let h = hyps.join(", ");
+            let src = format!(
+                "import Alkahest.Kernel\nopen Alkahest.Kernel\n\
+                 example : checkEq [{h}] {lhs} {rhs}\n  {} = true := by decide +kernel\n",
+                w.witness
+            );
+            let _ = std::fs::write(format!("{dir}/w_{name}.lean"), src);
+        }
+    }
+
+    #[test]
+    fn oracle_emits_log_exp_sqrt_and_hyperbolic_relations() {
+        let x = "(.var 0)";
+        let y = "(.var 1)";
+        let nm = names(&["x", "y"]);
+        // log (x·y) = log x + log y needs x ≠ 0, y ≠ 0
+        let lhs = format!("(.app .log (.mul {x} {y}))");
+        let rhs = format!("(.add (.app .log {x}) (.app .log {y}))");
+        let w = kernel_witness("eq", &[], &lhs, &rhs, &nm).unwrap();
+        assert!(w.witness.contains("(.logMul "), "{}", w.witness);
+        assert_eq!(w.missing.len(), 2, "{:?}", w.missing);
+        let hs = [format!("(.pos {x})"), format!("(.pos {y})")];
+        let w = kernel_witness("eq", &hs, &lhs, &rhs, &nm).unwrap();
+        assert!(w.missing.is_empty(), "{:?}", w.missing);
+        dump_eq(
+            "logmul",
+            &["(.pos (.var 0))", "(.pos (.var 1))"],
+            &lhs,
+            &rhs,
+            &w,
+        );
+        // log (x³) = 3 log x: no side condition
+        let lhs = format!("(.app .log (.pow {x} 3))");
+        let rhs = format!("(.mul (.lit 3) (.app .log {x}))");
+        let w = kernel_witness("eq", &[], &lhs, &rhs, &nm).unwrap();
+        assert!(w.witness.contains("(.logPow "), "{}", w.witness);
+        assert!(w.missing.is_empty(), "{:?}", w.missing);
+        dump_eq("logpow", &[], &lhs, &rhs, &w);
+        // exp (log x) = x needs 0 < x, reported when missing
+        let lhs = format!("(.app .exp (.app .log {x}))");
+        let w = kernel_witness("eq", &[], &lhs, x, &nm).unwrap();
+        assert!(w.witness.contains("(.expLog "), "{}", w.witness);
+        assert_eq!(w.missing, vec!["0 < (x : ℝ)".to_string()]);
+        let w = kernel_witness("eq", &[format!("(.pos {x})")], &lhs, x, &nm).unwrap();
+        assert!(w.missing.is_empty());
+        dump_eq("explog", &["(.pos (.var 0))"], &lhs, x, &w);
+        // √(4x) = 2√x: unconditional constant split
+        let lhs = format!("(.app .sqrt (.mul (.lit 4) {x}))");
+        let rhs = format!("(.mul (.lit 2) (.app .sqrt {x}))");
+        let w = kernel_witness("eq", &[], &lhs, &rhs, &nm).unwrap();
+        assert!(w.witness.contains("(.sqrtMul "), "{}", w.witness);
+        assert!(w.missing.is_empty(), "{:?}", w.missing);
+        dump_eq("sqrtmul", &[], &lhs, &rhs, &w);
+        // sinh (2x) = 2 sinh x cosh x, cosh (2x) = cosh² x + sinh² x
+        let lhs = format!("(.app .sinh (.mul (.lit 2) {x}))");
+        let rhs = format!("(.mul (.mul (.lit 2) (.app .sinh {x})) (.app .cosh {x}))");
+        let w = kernel_witness("eq", &[], &lhs, &rhs, &nm).unwrap();
+        assert!(
+            w.witness.contains("(.sinhAdd ") || w.witness.contains("(.sinhExp "),
+            "{}",
+            w.witness
+        );
+        dump_eq("sinh2", &[], &lhs, &rhs, &w);
+        let lhs = format!("(.app .cosh (.mul (.lit 2) {x}))");
+        let rhs = format!("(.add (.pow (.app .cosh {x}) 2) (.pow (.app .sinh {x}) 2))");
+        let w = kernel_witness("eq", &[], &lhs, &rhs, &nm).unwrap();
+        assert!(
+            w.witness.contains("(.coshAdd ") || w.witness.contains("(.coshExp "),
+            "{}",
+            w.witness
+        );
+        dump_eq("cosh2", &[], &lhs, &rhs, &w);
+        // a false identity still has no witness
+        let lhs = format!("(.app .log (.mul {x} {y}))");
+        let rhs = format!("(.mul (.app .log {x}) (.app .log {y}))");
+        assert!(kernel_witness("eq", &[], &lhs, &rhs, &nm).is_err());
+    }
+
     #[test]
     fn inverse_relation_reports_missing_hypothesis() {
         // x/(x+1) + 1/(x+1) = 1 needs (x+1)·(x+1)⁻¹ = 1, i.e. x + 1 ≠ 0.
