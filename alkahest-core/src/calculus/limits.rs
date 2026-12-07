@@ -947,7 +947,14 @@ fn contains_zero_to_negative_power(expr: ExprId, pool: &ExprPool) -> bool {
 
 /// True when `value` contains a node that denotes no number, however its free
 /// parameters are later chosen: a negative power of something that is exactly
-/// zero, or the `log` of one.
+/// zero, the `log` of one, or any head at one of its poles or logarithmic
+/// singularities ([`super::singular_points`]) — `Ei(2·log 1)`, `ψ(0)`, `ζ(1)`.
+///
+/// The last class matters most when the node *cancels*: `Ei(2·log 1) − Ei(log 1)`
+/// folds to `0` as `a − a`, and that `0` was returned as
+/// `lim_{x→1} k·(Ei(2·log x) − Ei(log x))` (true `k·log 2`); `ψ(2x) − ψ(x)` and
+/// `Γ(2x) − Γ(x)` at `0⁺` (true `±∞`) and `ζ(x) − ζ(2x−1)` at `1` (divergent)
+/// came back as `0` the same way.
 ///
 /// [`contains_zero_to_negative_power`] sees only a literal `0` base. A rule
 /// that substitutes the point into an expression with a parameter in it leaves
@@ -1005,6 +1012,9 @@ pub(crate) fn has_unusable_node(value: ExprId, pool: &ExprPool) -> bool {
                 (matches!(name.as_str(), "log" | "ln")
                     && args.len() == 1
                     && is_exact_zero(args[0], pool))
+                    || super::singular_points::lands_on_singularity(&name, &args, |a| {
+                        super::singular_points::ArgValue::closed(a, pool)
+                    })
                     || args.iter().any(|&a| walk(a, pool, seen))
             }
             ExprData::Add(xs) | ExprData::Mul(xs) => xs.iter().any(|&x| walk(x, pool, seen)),
@@ -1107,6 +1117,53 @@ pub(crate) fn has_untamed_pole(expr: ExprId, pool: &ExprPool) -> bool {
         ExprData::Add(xs) | ExprData::Mul(xs) => xs.iter().any(|&x| has_untamed_pole(x, pool)),
         _ => false,
     }
+}
+
+/// True when `expr` holds a head at one of its singular points
+/// ([`super::singular_points`]) that a vanishing factor does not beat — so a
+/// coefficient that folds to "zero" is not zero, only a cancelled `∞ − ∞`.
+///
+/// A logarithmic singularity (`log`, `Ei`, `Ci`, `Chi`, `li`, `atanh`,
+/// `acoth`) grows slower than every power, so under a product with an exactly
+/// zero factor (`0·Ei(0)`, the constant term of `x·Ei(x)`) it is beaten, as
+/// [`has_untamed_pole`] treats `log`. A pole (`Γ(0)`, `ψ(0)`, `ζ(1)`, …) is
+/// never beaten that way: `x·Γ(x) → 1`.
+///
+/// A bare `log` is left out, as before this check existed: every derivative
+/// of `log(a) − log(b)` with `a, b → 0` carries `a⁻¹`, `b⁻¹` poles that
+/// [`has_untamed_pole`] already stops at, and the constant term alone being
+/// skipped is what gives `lim_{x→0⁺} (log(sin x) − log x) = 0`.
+fn has_cancelled_singularity(expr: ExprId, pool: &ExprPool) -> bool {
+    use super::singular_points::{lands_on_singularity, ArgValue};
+    fn is_log_type(name: &str) -> bool {
+        matches!(
+            name,
+            "log" | "ln" | "Ei" | "Ci" | "Chi" | "li" | "atanh" | "acoth"
+        )
+    }
+    fn is_closed_zero(e: ExprId, pool: &ExprPool) -> bool {
+        matches!(pool.get(e), ExprData::Integer(n) if n.0 == 0)
+            || (is_closed_arithmetic(e, pool)
+                && crate::jit::eval_interp(e, &HashMap::new(), pool) == Some(0.0))
+    }
+    fn walk(e: ExprId, pool: &ExprPool, under_zero: bool) -> bool {
+        match pool.get(e) {
+            ExprData::Func { name, args } => {
+                (!matches!(name.as_str(), "log" | "ln")
+                    && lands_on_singularity(&name, &args, |a| ArgValue::closed(a, pool))
+                    && !(under_zero && is_log_type(&name)))
+                    || args.iter().any(|&a| walk(a, pool, false))
+            }
+            ExprData::Mul(xs) => {
+                let zero = under_zero || xs.iter().any(|&x| is_closed_zero(x, pool));
+                xs.iter().any(|&x| walk(x, pool, zero))
+            }
+            ExprData::Add(xs) => xs.iter().any(|&x| walk(x, pool, under_zero)),
+            ExprData::Pow { base, exp } => walk(base, pool, under_zero) || walk(exp, pool, false),
+            _ => false,
+        }
+    }
+    walk(expr, pool, false)
 }
 
 /// `true` when a pole sits in an exponent: `a^{(…0⁻¹…)}` or `exp(…0⁻¹…)`.
@@ -1383,6 +1440,10 @@ fn limit_inner(
     }
 
     if let Some(r) = try_direct_substitution(expr, var, point, pool) {
+        return Ok(r);
+    }
+
+    if let Some(r) = try_log_singular_regrouping(expr, var, point, direction, pool, ctx, depth)? {
         return Ok(r);
     }
 
@@ -3013,6 +3074,271 @@ fn try_direct_substitution(
     }
 }
 
+/// Which logarithmic-singularity family a head belongs to, for
+/// [`try_log_singular_regrouping`]: the head, and the point its (possibly
+/// rewritten) argument must tend to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LogSingularFamily {
+    /// `Ei(w) = γ + log|w| + A(w)`, `A` entire with `A(0) = 0` (DLMF 6.6.1);
+    /// `li(w) = Ei(log w)` joins it through its argument `log w`.
+    Ei,
+    /// `Ci(w) = γ + log w + Σ (−w²)ⁿ/(2n·(2n)!)` (DLMF 6.6.6), real for `w > 0`.
+    Ci,
+    /// `Chi(w) = γ + log w + Σ w²ⁿ/(2n·(2n)!)` (DLMF 6.6.5), real for `w > 0`.
+    Chi,
+}
+
+/// `lim Σ cᵢ·f(qᵢ·w)` for a logarithmically singular `f` (`Ei`, `li`, `Ci`,
+/// `Chi`) whose arguments all run into the singular point together.
+///
+/// Near the singular point each of these is `γ + log w + A(w)` with `A`
+/// continuous and `A(0) = 0`. With `w → 0`, `cᵢ` free of the variable,
+/// arguments `wᵢ = qᵢ·w₀` for exact rationals `qᵢ > 0` and `Σ cᵢ = 0`, the `γ`s
+/// and the `log w₀`s cancel and what is left is the exact constant
+/// `Σ cᵢ·log qᵢ`. `lim_{x→1} k·(Ei(2·log x) − Ei(log x)) = k·log 2`.
+///
+/// Why each condition is there:
+///
+/// * `qᵢ > 0`: then `qᵢ·w₀` and `w₀` have the same argument, so whichever
+///   branch convention a complex `w₀` puts them on (`Ei(iy) = γ + log y + iπ/2
+///   + …`) it is the same one and cancels. A negative `qᵢ` puts them on
+///   opposite sides (`Ei(iy) − Ei(−iy) → iπ`) and is accepted only for `Ei`
+///   with `w₀` real by construction, where `log|qᵢ·w₀| − log|w₀| = log|qᵢ|`.
+/// * `Σ cᵢ = 0` exactly: otherwise `(Σ cᵢ)·log w₀` diverges and this rule says
+///   nothing about how.
+/// * `Ci`, `Chi`: real only for a positive argument, so the rule also needs
+///   `w₀ > 0` on the approach, read off the sign of its leading Taylor term.
+/// * `li(wᵢ)` with `wᵢ → 1` is `Ei(log wᵢ)` and joins the `Ei` group through
+///   its argument `log wᵢ` — still needing an exact rational ratio.
+///
+/// The remaining summands are handed back to [`limit_inner`]; anything that
+/// does not fit — a ratio that does not simplify to a rational, an unknown
+/// sign, a rest whose limit fails — declines.
+fn try_log_singular_regrouping(
+    expr: ExprId,
+    var: ExprId,
+    point: ExprId,
+    direction: LimitDirection,
+    pool: &ExprPool,
+    ctx: &mut LimitCtx,
+    depth: u32,
+) -> Result<Option<ExprId>, LimitError> {
+    if !matches!(pool.get(expr), ExprData::Add(_) | ExprData::Mul(_)) {
+        return Ok(None);
+    }
+    // Summands `c·t` with `c` free of `var`, distributing constant factors over
+    // nested sums: `k·(Ei(2·log x) − Ei(log x))`.
+    fn summands(
+        e: ExprId,
+        c: ExprId,
+        var: ExprId,
+        pool: &ExprPool,
+        out: &mut Vec<(ExprId, ExprId)>,
+    ) {
+        match pool.get(e) {
+            ExprData::Add(xs) => {
+                for x in xs {
+                    summands(x, c, var, pool, out);
+                }
+            }
+            ExprData::Mul(xs) => {
+                let (free, bound): (Vec<ExprId>, Vec<ExprId>) =
+                    xs.iter().partition(|&&x| !depends_on(x, var, pool));
+                let c2 = if free.is_empty() {
+                    c
+                } else {
+                    let mut f = free;
+                    f.push(c);
+                    pool.mul(f)
+                };
+                match bound.as_slice() {
+                    [single] if matches!(pool.get(*single), ExprData::Add(_)) => {
+                        summands(*single, c2, var, pool, out)
+                    }
+                    _ => out.push((c2, pool.mul(bound))),
+                }
+            }
+            _ => out.push((c, e)),
+        }
+    }
+    let mut terms = Vec::new();
+    summands(expr, pool.integer(1_i32), var, pool, &mut terms);
+
+    let tends_to = |arg: ExprId, target: i64, ctx: &mut LimitCtx| -> Result<bool, LimitError> {
+        match limit_inner(arg, var, point, direction, pool, ctx, depth + 1) {
+            Ok(v) => Ok(
+                matches!(pool.get(simplify(v, pool).value), ExprData::Integer(n) if n.0 == target),
+            ),
+            Err(LimitError::DepthExceeded) => Err(LimitError::DepthExceeded),
+            Err(_) => Ok(false),
+        }
+    };
+
+    // (family, coefficient, argument tending to 0)
+    let mut singular: Vec<(LogSingularFamily, ExprId, ExprId)> = Vec::new();
+    let mut rest: Vec<ExprId> = Vec::new();
+    for (c, t) in terms {
+        let candidate = match pool.get(t) {
+            ExprData::Func { name, args } if args.len() == 1 => match name.as_str() {
+                "Ei" => Some((LogSingularFamily::Ei, args[0], 0)),
+                "Ci" => Some((LogSingularFamily::Ci, args[0], 0)),
+                "Chi" => Some((LogSingularFamily::Chi, args[0], 0)),
+                "li" => Some((LogSingularFamily::Ei, args[0], 1)),
+                _ => None,
+            },
+            _ => None,
+        };
+        match candidate {
+            Some((family, arg, target)) if tends_to(arg, target, ctx)? => {
+                let w = if target == 1 {
+                    pool.func("log", vec![arg])
+                } else {
+                    arg
+                };
+                singular.push((family, c, w));
+            }
+            _ => rest.push(pool.mul(vec![c, t])),
+        }
+    }
+    if singular.is_empty() {
+        return Ok(None);
+    }
+
+    let mut value = Vec::new();
+    for family in [
+        LogSingularFamily::Ei,
+        LogSingularFamily::Ci,
+        LogSingularFamily::Chi,
+    ] {
+        let group: Vec<(ExprId, ExprId)> = singular
+            .iter()
+            .filter(|(f, _, _)| *f == family)
+            .map(|&(_, c, w)| (c, w))
+            .collect();
+        let Some(&(_, w0)) = group.first() else {
+            continue;
+        };
+        let coeff_sum = simplify(pool.add(group.iter().map(|&(c, _)| c).collect()), pool).value;
+        if !matches!(pool.get(coeff_sum), ExprData::Integer(n) if n.0 == 0) {
+            return Ok(None);
+        }
+        if family != LogSingularFamily::Ei
+            && log_singular_argument_sign(w0, var, point, direction, pool, ctx)
+                != Some(Sign::Positive)
+        {
+            return Ok(None);
+        }
+        for &(c, w) in &group {
+            let ratio = simplify(pool.mul(vec![w, pool.pow(w0, pool.integer(-1_i32))]), pool).value;
+            let q = match pool.get(ratio) {
+                ExprData::Integer(n) if n.0 != 0 => rug::Rational::from(n.0.clone()),
+                ExprData::Rational(r) if r.0 != 0 => r.0.clone(),
+                _ => return Ok(None),
+            };
+            // A negative ratio puts `qᵢ·w₀` and `w₀` on opposite sides of 0.
+            // On the real line `Ei` takes `log|w|` on both, so the identity
+            // still holds with `log|qᵢ|`; off it they are on opposite sides
+            // of the cut and it does not. Only a `w₀` that is real by
+            // construction — a polynomial with literal coefficients in a real
+            // variable — qualifies.
+            if q < 0 && !(family == LogSingularFamily::Ei && real_polynomial_in(w0, var, pool)) {
+                return Ok(None);
+            }
+            let q = q.abs();
+            // `log q`, written `−log(1/q)` for `q < 1` so the answer reads
+            // `log 2` rather than `−log(1/2)`.
+            let term = if q < 1 {
+                let inv = rug::Rational::from(q.recip_ref());
+                pool.mul(vec![
+                    pool.integer(-1_i32),
+                    c,
+                    pool.func("log", vec![crate::orthopoly::rat_node(pool, &inv)]),
+                ])
+            } else {
+                pool.mul(vec![
+                    c,
+                    pool.func("log", vec![crate::orthopoly::rat_node(pool, &q)]),
+                ])
+            };
+            value.push(term);
+        }
+    }
+
+    let rest_limit = if rest.is_empty() {
+        pool.integer(0_i32)
+    } else {
+        match limit_inner(pool.add(rest), var, point, direction, pool, ctx, depth + 1) {
+            Ok(v) => v,
+            Err(LimitError::DepthExceeded) => return Err(LimitError::DepthExceeded),
+            Err(_) => return Ok(None),
+        }
+    };
+    if is_pos_infinity(rest_limit, pool) || is_neg_infinity(rest_limit, pool) {
+        return Ok(Some(rest_limit));
+    }
+    if depends_on(rest_limit, var, pool) || !is_finite_limit_value(rest_limit, pool) {
+        return Ok(None);
+    }
+    value.push(rest_limit);
+    let v = fold_known_reals(simplify(pool.add(value), pool).value, pool);
+    Ok(is_usable_limit_value(v, pool).then_some(v))
+}
+
+/// `true` when `w` is a polynomial with literal coefficients in `var`, and
+/// `var` is declared real — so `w` is real wherever `var` is.
+fn real_polynomial_in(w: ExprId, var: ExprId, pool: &ExprPool) -> bool {
+    use crate::kernel::Domain;
+    matches!(
+        pool.get(var),
+        ExprData::Symbol {
+            domain: Domain::Real | Domain::Integer | Domain::Positive | Domain::NonNegative,
+            ..
+        }
+    ) && is_polynomial_in(w, var, pool)
+}
+
+/// The sign of `w` on the approach to `point`, read off the leading term of its
+/// Taylor expansion there; `None` when that term's sign is not a decided
+/// number or the approach is two-sided across an odd power.
+fn log_singular_argument_sign(
+    w: ExprId,
+    var: ExprId,
+    point: ExprId,
+    direction: LimitDirection,
+    pool: &ExprPool,
+    ctx: &mut LimitCtx,
+) -> Option<Sign> {
+    let exp = local_expansion_with(w, var, point, 6, pool, ctx).ok()?;
+    let mut idx = 0usize;
+    while idx < exp.coeffs.len() && is_zero_like(exp.coeffs[idx], pool) {
+        if has_untamed_pole(exp.coeffs[idx], pool)
+            || has_cancelled_singularity(exp.coeffs[idx], pool)
+        {
+            return None;
+        }
+        idx += 1;
+    }
+    let c = constant_f64(*exp.coeffs.get(idx)?, pool)?;
+    if c == 0.0 {
+        return None;
+    }
+    let power = exp.valuation + idx as i32;
+    let side: f64 = if power % 2 == 0 {
+        1.0
+    } else {
+        match direction {
+            LimitDirection::Plus => 1.0,
+            LimitDirection::Minus => -1.0,
+            LimitDirection::Bidirectional => return None,
+        }
+    };
+    Some(if c * side > 0.0 {
+        Sign::Positive
+    } else {
+        Sign::Negative
+    })
+}
+
 /// The limit at a point where substitution lands on a pole of `tan`, `cot`,
 /// `sec` or `csc` *inside* a function that tames it — `atan(2·tan x)` at
 /// `π/2`, the shape every `tan(x/2)` (Weierstrass) antiderivative has.
@@ -3519,7 +3845,12 @@ fn expansion_to_limit(
         // `(x − log x)/x`. Only a pole inside a bounded or slower-than-every-
         // power head (`x·sin(1/x)`, `s·log(1/s)`) is genuinely beaten by the
         // vanishing factor.
-        if has_untamed_pole(coeffs[idx], pool) {
+        //
+        // The same goes for a head at one of its singular points that the
+        // fold *cancelled*: `Ei(2·log x) − Ei(log x)` at `x = 1` has the
+        // constant term `Ei(2·log 1) − Ei(log 1)`, "zero" as `a − a`, and
+        // skipping it made `lim_{x→1}` come back `0` (true `log 2`).
+        if has_untamed_pole(coeffs[idx], pool) || has_cancelled_singularity(coeffs[idx], pool) {
             return Ok(None);
         }
         idx += 1;
@@ -3673,6 +4004,174 @@ mod tests {
         let fine = p.pow(p.mul(vec![s, p.integer(2)]), p.integer(-1));
         assert!(!has_unusable_node(fine, &p));
         assert!(is_usable_limit_value(fine, &p));
+    }
+
+    /// A singular node that cancels is not a value. Each of these substituted
+    /// to `f(a) − f(a)` at a singular point `a` of `f` and came back as `0`.
+    /// The true limits are `k·log 2`, `+∞`, `−∞` and divergent: the first is
+    /// now computed exactly, and none may be `0`.
+    #[test]
+    fn a_cancelled_singular_node_is_not_a_limit() {
+        let p = ExprPool::new();
+        let x = p.symbol("x", Domain::Real);
+        let k = p.symbol("k", Domain::Real);
+        let f = |n: &str, a: ExprId| p.func(n.to_string(), vec![a]);
+        let two = |e: ExprId| p.mul(vec![p.integer(2), e]);
+        let diff = |a: ExprId, b: ExprId| p.add(vec![a, p.mul(vec![p.integer(-1), b])]);
+        let logx = f("log", x);
+        let cases: Vec<(&str, ExprId, ExprId, LimitDirection)> = vec![
+            (
+                "k*(Ei(2 log x) - Ei(log x)) @1",
+                p.mul(vec![k, diff(f("Ei", two(logx)), f("Ei", logx))]),
+                p.integer(1),
+                LimitDirection::Bidirectional,
+            ),
+            (
+                "digamma(2x) - digamma(x) @0+",
+                diff(f("digamma", two(x)), f("digamma", x)),
+                p.integer(0),
+                LimitDirection::Plus,
+            ),
+            (
+                "gamma(2x) - gamma(x) @0+",
+                diff(f("gamma", two(x)), f("gamma", x)),
+                p.integer(0),
+                LimitDirection::Plus,
+            ),
+            (
+                "zeta(x) - zeta(2x-1) @1",
+                diff(f("zeta", x), f("zeta", p.add(vec![two(x), p.integer(-1)]))),
+                p.integer(1),
+                LimitDirection::Bidirectional,
+            ),
+        ];
+        for (label, e, at, dir) in cases {
+            let r = limit(e, x, at, dir, &p);
+            if let Ok(v) = &r {
+                assert_ne!(
+                    *v,
+                    p.integer(0),
+                    "{label}: a cancelled singular node returned 0"
+                );
+            }
+        }
+        // The constructive half: `Σ cᵢ·f(qᵢ·w)` with `Σ cᵢ = 0` is the exact
+        // `Σ cᵢ·log qᵢ` (f64 values from mpmath).
+        let half = p.rational(1, 2);
+        let valued: Vec<(&str, ExprId, ExprId, LimitDirection, f64)> = vec![
+            (
+                "Ei(2 log x) - Ei(log x) @1",
+                diff(f("Ei", two(logx)), f("Ei", logx)),
+                p.integer(1),
+                LimitDirection::Bidirectional,
+                std::f64::consts::LN_2,
+            ),
+            (
+                "Ei(2x) - Ei(x) @0",
+                diff(f("Ei", two(x)), f("Ei", x)),
+                p.integer(0),
+                LimitDirection::Bidirectional,
+                std::f64::consts::LN_2,
+            ),
+            (
+                "li(x) - Ei(2 log x) @1",
+                diff(f("li", x), f("Ei", two(logx))),
+                p.integer(1),
+                LimitDirection::Bidirectional,
+                -std::f64::consts::LN_2,
+            ),
+            (
+                "Ei(-x) - Ei(x) @0, real x",
+                diff(f("Ei", p.mul(vec![p.integer(-1), x])), f("Ei", x)),
+                p.integer(0),
+                LimitDirection::Bidirectional,
+                0.0,
+            ),
+            (
+                "Ci(x/2) - Ci(x) + x @0+",
+                p.add(vec![diff(f("Ci", p.mul(vec![half, x])), f("Ci", x)), x]),
+                p.integer(0),
+                LimitDirection::Plus,
+                -std::f64::consts::LN_2,
+            ),
+            (
+                "Chi(3x) - Chi(x) @0+",
+                diff(f("Chi", p.mul(vec![p.integer(3), x])), f("Chi", x)),
+                p.integer(0),
+                LimitDirection::Plus,
+                1.0986122886681098,
+            ),
+        ];
+        for (label, e, at, dir, want) in valued {
+            let v = limit(e, x, at, dir, &p).unwrap_or_else(|err| panic!("{label}: {err:?}"));
+            let got = constant_f64(v, &p).unwrap_or_else(|| panic!("{label}: {}", p.display(v)));
+            assert!((got - want).abs() < 1e-12, "{label}: {got} vs {want}");
+        }
+        // `k·(Ei(2·log x) − Ei(log x))` is exactly `k·log 2`.
+        let v = limit(
+            p.mul(vec![k, diff(f("Ei", two(logx)), f("Ei", logx))]),
+            x,
+            p.integer(1),
+            LimitDirection::Bidirectional,
+            &p,
+        )
+        .unwrap();
+        let mut at_k = HashMap::new();
+        at_k.insert(k, p.integer(3));
+        let got = constant_f64(subs(v, &at_k, &p), &p);
+        assert!(
+            got.is_some_and(|g| (g - 3.0 * std::f64::consts::LN_2).abs() < 1e-12),
+            "{}",
+            p.display(v)
+        );
+        // Declined, never guessed: a negative ratio off a real polynomial
+        // (`Ei(−z) − Ei(z)` for complex `z` is `iπ` off the real line), a
+        // non-cancelling sum (diverges), `Ci` from the left (no real value)
+        // and two-sided (an odd leading power).
+        let neg = |e: ExprId| p.mul(vec![p.integer(-1), e]);
+        let z = p.symbol("z", Domain::Complex);
+        let mut ctx = LimitCtx::for_limit(&p, MAX_LIMIT_POOL_GROWTH);
+        let r = try_log_singular_regrouping(
+            diff(f("Ei", neg(z)), f("Ei", z)),
+            z,
+            p.integer(0),
+            LimitDirection::Plus,
+            &p,
+            &mut ctx,
+            0,
+        );
+        assert!(matches!(r, Ok(None)), "Ei(-z) - Ei(z), complex z: {r:?}");
+        for (label, e, dir) in [
+            (
+                "Ei(2x) - 2 Ei(x)",
+                diff(f("Ei", two(x)), two(f("Ei", x))),
+                LimitDirection::Plus,
+            ),
+            (
+                "Ci(2x) - Ci(x) @0-",
+                diff(f("Ci", two(x)), f("Ci", x)),
+                LimitDirection::Minus,
+            ),
+            (
+                "Ci(2x) - Ci(x) @0",
+                diff(f("Ci", two(x)), f("Ci", x)),
+                LimitDirection::Bidirectional,
+            ),
+        ] {
+            let mut ctx = LimitCtx::for_limit(&p, MAX_LIMIT_POOL_GROWTH);
+            let r = try_log_singular_regrouping(e, x, p.integer(0), dir, &p, &mut ctx, 0);
+            assert!(matches!(r, Ok(None)), "{label}: {r:?}");
+        }
+
+        // The predicate itself, on the substituted forms.
+        let log1 = f("log", p.integer(1));
+        let raw = diff(f("Ei", two(log1)), f("Ei", log1));
+        assert!(has_unusable_node(raw, &p));
+        assert!(has_unusable_node(f("digamma", p.integer(0)), &p));
+        assert!(has_unusable_node(f("li", p.integer(1)), &p));
+        assert!(has_unusable_node(f("Ci", p.integer(-2)), &p));
+        assert!(!has_unusable_node(f("li", p.integer(0)), &p));
+        assert!(!has_unusable_node(f("Ei", p.integer(-1)), &p));
     }
 
     /// Audit C4: an undefined constant makes the expression undefined at every
