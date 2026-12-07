@@ -1,0 +1,222 @@
+//! Where on the real line a function head stops being a number.
+//!
+//! One table, shared by the routes that substitute a point into an expression
+//! and need to know whether what they built is a value: the limit engine's
+//! plain substitution ([`super::limits::has_unusable_node`]) and the Taylor
+//! coefficients of [`super::series`].
+//!
+//! The question matters even when the singular node *cancels*. `Ei(2·log x) −
+//! Ei(log x)` at `x = 1` substitutes to `Ei(0) − Ei(0)`, which `simplify` folds
+//! to `0` as `a − a`; the limit is `log 2`, because `Ei(w) = γ + log|w| + A(w)`
+//! near `w = 0` and the two logarithms differ by `log 2`. `ψ(2x) − ψ(x)` at
+//! `0⁺` substitutes to `ψ(0) − ψ(0)` and folds to `0`; the limit is `+∞`. A
+//! substitution that passes through any node listed here proves nothing, and
+//! the caller must take the limit some other way or refuse.
+//!
+//! Only *positive evidence* counts: an argument whose value cannot be decided
+//! ([`ArgValue::Unknown`]) never makes a node singular, because the callers use
+//! this to gate a refusal.
+
+use crate::kernel::{ExprData, ExprId, ExprPool};
+use rug::Rational;
+use std::collections::HashMap;
+
+/// What a caller knows about one argument of a head.
+#[derive(Clone, Debug)]
+pub(crate) enum ArgValue {
+    /// An exact rational literal.
+    Exact(Rational),
+    /// A closed constant the interpreter evaluated (finite).
+    Approx(f64),
+    /// Not a decided constant (a free symbol, or a head with no interpreter).
+    Unknown,
+}
+
+/// Relative slack for [`ArgValue::Approx`]: `2·log(e) − 2` evaluates to a few
+/// ulps away from `0`, and a near miss of a singular point is still one for the
+/// purposes of a refusal gate.
+const SLACK: f64 = 1e-12;
+
+impl ArgValue {
+    /// The argument as a literal only (exact callers: Taylor coefficients).
+    pub(crate) fn literal(e: ExprId, pool: &ExprPool) -> Self {
+        pool.with(e, |d| match d {
+            ExprData::Integer(n) => ArgValue::Exact(Rational::from(n.0.clone())),
+            ExprData::Rational(q) => ArgValue::Exact(q.0.clone()),
+            _ => ArgValue::Unknown,
+        })
+    }
+
+    /// The argument as a literal, or else as the value of a closed constant.
+    pub(crate) fn closed(e: ExprId, pool: &ExprPool) -> Self {
+        match Self::literal(e, pool) {
+            ArgValue::Unknown => match crate::jit::eval_interp(e, &HashMap::new(), pool) {
+                Some(v) if v.is_finite() => ArgValue::Approx(v),
+                _ => ArgValue::Unknown,
+            },
+            known => known,
+        }
+    }
+
+    fn is(&self, t: i64) -> bool {
+        match self {
+            ArgValue::Exact(q) => *q == t,
+            ArgValue::Approx(v) => (v - t as f64).abs() <= SLACK * (1.0 + (t as f64).abs()),
+            ArgValue::Unknown => false,
+        }
+    }
+
+    fn is_nonpositive_integer(&self) -> bool {
+        match self {
+            ArgValue::Exact(q) => *q.denom() == 1 && *q <= 0,
+            ArgValue::Approx(v) => *v <= SLACK && (v - v.round()).abs() <= SLACK * (1.0 + v.abs()),
+            ArgValue::Unknown => false,
+        }
+    }
+
+    /// `true` when the value is `≤ t` (with slack for an approximation).
+    fn at_most(&self, t: i64) -> bool {
+        match self {
+            ArgValue::Exact(q) => *q <= t,
+            ArgValue::Approx(v) => *v <= t as f64 + SLACK * (1.0 + (t as f64).abs()),
+            ArgValue::Unknown => false,
+        }
+    }
+
+    fn is_negative(&self) -> bool {
+        match self {
+            ArgValue::Exact(q) => *q < 0,
+            ArgValue::Approx(v) => *v < 0.0,
+            ArgValue::Unknown => false,
+        }
+    }
+
+    fn is_negative_non_integer(&self) -> bool {
+        match self {
+            ArgValue::Exact(q) => *q < 0 && *q.denom() != 1,
+            ArgValue::Approx(v) => *v < 0.0 && (v - v.round()).abs() > SLACK * (1.0 + v.abs()),
+            ArgValue::Unknown => false,
+        }
+    }
+
+    fn is_unknown(&self) -> bool {
+        matches!(self, ArgValue::Unknown)
+    }
+}
+
+/// Heads [`is_singular_point`] or [`is_off_real_domain`] can say yes for —
+/// checked first, so an ordinary node costs no argument evaluation.
+pub(crate) fn has_table_entry(name: &str) -> bool {
+    matches!(
+        name,
+        "log"
+            | "ln"
+            | "Ei"
+            | "Ci"
+            | "Chi"
+            | "li"
+            | "atanh"
+            | "acoth"
+            | "gamma"
+            | "digamma"
+            | "trigamma"
+            | "loggamma"
+            | "polygamma"
+            | "zeta"
+            | "zeta_prime"
+            | "zeta_deriv"
+            | "hurwitz_zeta"
+            | "polylog"
+            | "bessel_y"
+            | "bessel_k"
+            | "hankel1"
+            | "hankel2"
+            | "spherical_yn"
+            | "bessel_j"
+            | "bessel_i"
+    )
+}
+
+/// Whether a head, with arguments valued by `value`, lands on one of its
+/// singular points or off the real line — the one-call form both callers use.
+pub(crate) fn lands_on_singularity(
+    name: &str,
+    args: &[ExprId],
+    value: impl Fn(ExprId) -> ArgValue,
+) -> bool {
+    if !has_table_entry(name) {
+        return false;
+    }
+    let values: Vec<ArgValue> = args.iter().map(|&a| value(a)).collect();
+    is_singular_point(name, &values) || is_off_real_domain(name, &values)
+}
+
+/// `true` when `name(args…)` is a pole or a logarithmic singularity of the
+/// head — a point with no value and no continuous extension, so neither the
+/// node nor anything it cancels against means anything.
+///
+/// | head | singular at |
+/// |---|---|
+/// | `log` | `0` |
+/// | `Ei`, `Ci`, `Chi` | `0` (`γ + log|w| + …`, DLMF 6.6.1, 6.6.5–6) |
+/// | `li` | `1` (`li = Ei∘log`) |
+/// | `atanh`, `acoth` | `±1` |
+/// | `gamma`, `digamma`, `trigamma`, `loggamma`, `polygamma(n, ·)` | `0, −1, −2, …` |
+/// | `zeta`, `zeta_prime`, `zeta_deriv(n, ·)` | `1` |
+/// | `hurwitz_zeta(s, a)` | `s = 1`, or `a ∈ {0, −1, …}` for an undecided `s` |
+/// | `polylog(s, z)` | `z = 1` with `s ≤ 1` |
+/// | `bessel_y`, `bessel_k`, `hankel1/2`, `spherical_yn` | `x = 0` |
+/// | `bessel_j`, `bessel_i` | `x = 0` with a negative non-integer order |
+pub(crate) fn is_singular_point(name: &str, args: &[ArgValue]) -> bool {
+    match (name, args) {
+        ("log" | "ln" | "Ei" | "Ci" | "Chi", [w]) => w.is(0),
+        ("li", [w]) => w.is(1),
+        ("atanh" | "acoth", [w]) => w.is(1) || w.is(-1),
+        ("gamma" | "digamma" | "trigamma" | "loggamma", [x]) => x.is_nonpositive_integer(),
+        ("polygamma", [_, x]) => x.is_nonpositive_integer(),
+        ("zeta" | "zeta_prime", [s]) => s.is(1),
+        ("zeta_deriv", [_, s]) => s.is(1),
+        ("hurwitz_zeta", [s, a]) => s.is(1) || (a.is_nonpositive_integer() && s.is_unknown()),
+        ("polylog", [s, z]) => z.is(1) && s.at_most(1),
+        ("bessel_y" | "bessel_k" | "hankel1" | "hankel2" | "spherical_yn", [_, x]) => x.is(0),
+        ("bessel_j" | "bessel_i", [nu, x]) => x.is(0) && nu.is_negative_non_integer(),
+        _ => false,
+    }
+}
+
+/// `true` when `name(args…)` has no *real* value: `Ci`, `Chi` and `li` are
+/// complex on the negative reals (`Ci(−x) = Ci(x) + iπ`), which is why their
+/// kernels refuse there. A substitution landing there has not found a real
+/// limit, whatever the node later cancels against.
+pub(crate) fn is_off_real_domain(name: &str, args: &[ArgValue]) -> bool {
+    matches!((name, args), ("Ci" | "Chi" | "li", [w]) if w.is_negative())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q(n: i64) -> ArgValue {
+        ArgValue::Exact(Rational::from(n))
+    }
+
+    #[test]
+    fn table_entries() {
+        assert!(is_singular_point("Ei", &[q(0)]));
+        assert!(is_singular_point("Ei", &[ArgValue::Approx(4e-16)]));
+        assert!(!is_singular_point("Ei", &[q(1)]));
+        assert!(is_singular_point("li", &[q(1)]));
+        assert!(!is_singular_point("li", &[q(0)]));
+        assert!(is_singular_point("digamma", &[q(-3)]));
+        assert!(!is_singular_point("digamma", &[ArgValue::Approx(-2.5)]));
+        assert!(is_singular_point("polylog", &[q(1), q(1)]));
+        assert!(!is_singular_point("polylog", &[q(2), q(1)]));
+        assert!(is_singular_point("atanh", &[q(-1)]));
+        assert!(!is_singular_point("Ei", &[ArgValue::Unknown]));
+        assert!(is_off_real_domain("Ci", &[q(-1)]));
+        assert!(!is_off_real_domain("Ei", &[q(-1)]));
+        for head in ["Ei", "li", "polylog", "zeta", "bessel_j", "acoth"] {
+            assert!(has_table_entry(head), "{head}");
+        }
+    }
+}
