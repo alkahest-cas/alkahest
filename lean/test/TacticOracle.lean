@@ -68,3 +68,31 @@ example (x : ℝ) : True := by
 example (x : ℝ) : True := by
   fail_if_success have : HasDerivAt (fun y => Real.cos y) (Real.sin x) x := by alkahest_check
   trivial
+
+/-! ## Relations the oracle adds when the basic ones do not suffice -/
+
+-- `log` of a product (both factors nonzero), of a power, `exp ∘ log` (positive argument)
+example (x y : ℝ) (hx : 0 < x) (hy : 0 < y) : Real.log (x * y) = Real.log x + Real.log y := by
+  alkahest_check
+
+example (x : ℝ) : Real.log (x ^ 3) = 3 * Real.log x := by
+  alkahest_check
+
+example (x : ℝ) (hx : 0 < x) : Real.exp (Real.log x) = x := by
+  alkahest_check
+
+-- square roots of constant factors
+example (x : ℝ) : Real.sqrt (4 * x) = 2 * Real.sqrt x := by
+  alkahest_check
+
+-- hyperbolic addition formulas
+example (x : ℝ) : Real.sinh (2 * x) = 2 * Real.sinh x * Real.cosh x := by
+  alkahest_check
+
+example (x : ℝ) : Real.cosh (2 * x) = Real.cosh x ^ 2 + Real.sinh x ^ 2 := by
+  alkahest_check
+
+-- without `0 < x`, `exp (log x) = x` is not proved (it is false for `x ≤ 0`)
+example (x : ℝ) : True := by
+  fail_if_success have : Real.exp (Real.log x) = x := by alkahest_check
+  trivial
