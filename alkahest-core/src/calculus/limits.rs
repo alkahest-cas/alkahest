@@ -579,15 +579,17 @@ fn limit_body(
 ///   returning `None` because it did not recognise the expression; and
 /// * the mirror point on the opposite side evaluates to a finite real, which
 ///   witnesses that this expression is within the interpreter's vocabulary and
-///   that the `NaN`s are therefore facts about the function's domain.
+///   that the `NaN`s are therefore facts about the function's domain — or
+///   every mirror sample is `NaN` as well: then the function is undefined on
+///   both sides (`log x · √(−x)`, `√(−x²) · log x`), which is no better.
 ///
 /// `±inf` deliberately does **not** count: `lim_{x→0⁻} 1/x = −∞` is a pole, not
 /// a domain boundary, and the answer `−∞` is correct.
 ///
-/// Two-sided limits are left alone. There the usual convention takes the limit
-/// relative to the domain, under which `lim_{x→0} √x = 0` is defensible; a
-/// caller who writes `dir="-"` has asked a question that convention does not
-/// cover.
+/// A two-sided limit is refused only when *both* sides are empty. With one
+/// side real, the usual convention takes the limit relative to the domain,
+/// under which `lim_{x→0} √x = 0` is defensible; a caller who writes `dir="-"`
+/// has asked a question that convention does not cover.
 fn approach_side_is_outside_the_domain(
     expr: ExprId,
     var: ExprId,
@@ -595,56 +597,89 @@ fn approach_side_is_outside_the_domain(
     direction: LimitDirection,
     pool: &ExprPool,
 ) -> bool {
-    let sign = match direction {
-        LimitDirection::Plus => 1.0,
-        LimitDirection::Minus => -1.0,
-        LimitDirection::Bidirectional => return false,
-    };
-    // A polynomial is defined on the whole line; so is anything whose samples
-    // would be meaningless because a second symbol is unbound.
-    if is_polynomial_in(expr, var, pool) || has_free_symbol_besides(expr, var, pool) {
-        return false;
-    }
-    let Some(at) = constant_f64(point, pool) else {
-        return false;
-    };
-
-    let mut env: HashMap<ExprId, f64> = HashMap::with_capacity(1);
-    let mut sample = |offset: f64| -> Option<f64> {
-        env.insert(var, at + offset);
-        crate::jit::eval_interp(expr, &env, pool)
-    };
-
-    for offset in APPROACH_OFFSETS {
-        match sample(sign * offset) {
-            Some(v) if v.is_nan() => {}
-            // Evaluable and real, or not evaluable at all: no verdict.
-            _ => return false,
+    let side = |plus: bool| side_samples(expr, var, point, plus, pool);
+    match direction {
+        // Undefined over ℝ on *both* sides at every sampled point
+        // (`√(−x²)`, `√x·√(−x)`, `log x·√(−x)`): no sequence to take a limit
+        // along on either side.
+        LimitDirection::Bidirectional => {
+            side(true) == SideSamples::AllNan && side(false) == SideSamples::AllNan
+        }
+        LimitDirection::Plus | LimitDirection::Minus => {
+            let plus = direction == LimitDirection::Plus;
+            side(plus) == SideSamples::AllNan
+                && matches!(side(!plus), SideSamples::SomeFinite | SideSamples::AllNan)
         }
     }
-    // The witness that the expression itself is evaluable.
-    if APPROACH_OFFSETS
-        .iter()
-        .any(|&offset| sample(-sign * offset).is_some_and(|v| v.is_finite()))
-    {
-        return true;
+}
+
+/// The one-sided side of `expr` near `point` is empty *and* the other side
+/// holds real values: the case where a two-sided limit may take the other
+/// side's value (`lim_{x→0} √x = 0`). Stricter than
+/// [`approach_side_is_outside_the_domain`]: a function undefined on both sides
+/// (`log x · √(−x)`) has no surviving side.
+fn only_the_other_side_is_real(
+    expr: ExprId,
+    var: ExprId,
+    point: ExprId,
+    empty_side_plus: bool,
+    pool: &ExprPool,
+) -> bool {
+    side_samples(expr, var, point, empty_side_plus, pool) == SideSamples::AllNan
+        && side_samples(expr, var, point, !empty_side_plus, pool) == SideSamples::SomeFinite
+}
+
+/// What double-precision samples of `expr` at the [`APPROACH_OFFSETS`] on one
+/// side of `point` show.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SideSamples {
+    /// Every sample evaluated, to `NaN`: the interpreter *ran* and the value
+    /// was not a real number — a fact about the function's domain, not a gap
+    /// in the interpreter's vocabulary (that would be `None`).
+    AllNan,
+    /// Some sample is a finite real.
+    SomeFinite,
+    /// Anything else (not evaluable, `±∞`, mixed): no verdict.
+    Other,
+}
+
+/// See [`SideSamples`]. A polynomial is defined on the whole line, and an
+/// expression with a second free symbol cannot be sampled: both are `Other`.
+fn side_samples(
+    expr: ExprId,
+    var: ExprId,
+    point: ExprId,
+    plus: bool,
+    pool: &ExprPool,
+) -> SideSamples {
+    if is_polynomial_in(expr, var, pool) || has_free_symbol_besides(expr, var, pool) {
+        return SideSamples::Other;
     }
-    // A sum or product can be undefined on *both* sides (`log x · √(−x)` at
-    // 0): then each part being finite somewhere near the point is the witness
-    // that the interpreter knows every part, so the `NaN`s are domain facts.
-    let parts = match pool.get(expr) {
-        ExprData::Add(xs) | ExprData::Mul(xs) => xs,
-        _ => return false,
+    let Some(at) = constant_f64(point, pool) else {
+        return SideSamples::Other;
     };
-    parts.iter().all(|&t| {
-        APPROACH_OFFSETS.iter().any(|&offset| {
-            [offset, -offset].iter().any(|&o| {
-                let mut env: HashMap<ExprId, f64> = HashMap::with_capacity(1);
-                env.insert(var, at + o);
-                crate::jit::eval_interp(t, &env, pool).is_some_and(|v| v.is_finite())
-            })
-        })
-    })
+    let sign = if plus { 1.0 } else { -1.0 };
+    let mut env: HashMap<ExprId, f64> = HashMap::with_capacity(1);
+    let mut all_nan = true;
+    let mut finite = false;
+    for offset in APPROACH_OFFSETS {
+        env.insert(var, at + sign * offset);
+        match crate::jit::eval_interp(expr, &env, pool) {
+            Some(v) if v.is_nan() => {}
+            Some(v) if v.is_finite() => {
+                finite = true;
+                all_nan = false;
+            }
+            _ => all_nan = false,
+        }
+    }
+    if all_nan {
+        SideSamples::AllNan
+    } else if finite {
+        SideSamples::SomeFinite
+    } else {
+        SideSamples::Other
+    }
 }
 
 /// Offsets used to sample a function as it approaches a finite point.
@@ -1794,26 +1829,10 @@ fn try_puiseux_substitution(
                 // One side settled and the other is not merely hard but
                 // *empty*: there is no left neighbourhood of `0` on which `√x`
                 // is real, so there is no sequence to disagree along.
-                (None, Some(r))
-                    if approach_side_is_outside_the_domain(
-                        expr,
-                        var,
-                        point,
-                        LimitDirection::Minus,
-                        pool,
-                    ) =>
-                {
+                (None, Some(r)) if only_the_other_side_is_real(expr, var, point, false, pool) => {
                     Ok(Some(r))
                 }
-                (Some(l), None)
-                    if approach_side_is_outside_the_domain(
-                        expr,
-                        var,
-                        point,
-                        LimitDirection::Plus,
-                        pool,
-                    ) =>
-                {
+                (Some(l), None) if only_the_other_side_is_real(expr, var, point, true, pool) => {
                     Ok(Some(l))
                 }
                 _ => Ok(None),
@@ -4131,6 +4150,50 @@ mod termination_tests {
             };
             assert_eq!(r, want, "{src}: {}", p.display(r));
         }
+    }
+
+    /// A function undefined over ℝ on both sides of the point has no limit,
+    /// one- or two-sided: the Puiseux route used to take one side's complex
+    /// continuation (`→ 0`) as the answer, and a part that is real only *at*
+    /// the point (`√(−x²)`) was never sampled finite.
+    #[test]
+    fn nowhere_real_neighbourhoods_refuse() {
+        let p = ExprPool::new();
+        for src in [
+            "log(x)*sqrt(-x)",
+            "sqrt(x)*log(-x)",
+            "sqrt(x)*sqrt(-x)",
+            "sqrt(x)+sqrt(-x)",
+            "sqrt(x)*sqrt(-x)+1",
+            "sqrt(-x^2)*log(x)",
+            "sqrt(-x^2)",
+        ] {
+            for dir in [
+                LimitDirection::Plus,
+                LimitDirection::Minus,
+                LimitDirection::Bidirectional,
+            ] {
+                let (e, x) = parse_x(src, &p);
+                assert!(limit(e, x, p.integer(0), dir, &p).is_err(), "{src} {dir:?}");
+            }
+        }
+        for src in [
+            "sqrt(x-1)*sqrt(1-x)",
+            "sqrt(x-1)+sqrt(1-x)",
+            "acos(x)*sqrt(x-1)",
+        ] {
+            let (e, x) = parse_x(src, &p);
+            assert!(
+                limit(e, x, p.integer(1), LimitDirection::Bidirectional, &p).is_err(),
+                "{src}"
+            );
+        }
+        // One real side still answers two-sided, as before.
+        let (e, x) = parse_x("sqrt(x)", &p);
+        assert_eq!(
+            limit(e, x, p.integer(0), LimitDirection::Bidirectional, &p).ok(),
+            Some(p.integer(0))
+        );
     }
 
     /// The sum/product splits decline when the parts have no real values in
