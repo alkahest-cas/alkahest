@@ -496,7 +496,7 @@ fn basis_from_roots(
     let logx = pool.func("log", vec![x]);
     let t = if euler { logx } else { x };
     let growth = |r: ExprId| -> ExprId {
-        if matches!(zero_status(pool, r), ZeroStatus::Zero) {
+        if matches!(zero_status(pool, r), ZeroStatus::ProvedZero) {
             pool.integer(1_i32)
         } else if euler {
             pool.pow(x, r)
@@ -576,7 +576,12 @@ fn symbolic_basis(
     // leading coefficient that is merely *not provably* zero stays, and the
     // order it claims becomes a side condition.
     let mut a: Vec<ExprId> = coeffs.iter().map(|&c| simp(c, pool)).collect();
-    while a.len() > 1 && matches!(zero_status(pool, *a.last().unwrap()), ZeroStatus::Zero) {
+    while a.len() > 1
+        && matches!(
+            zero_status(pool, *a.last().unwrap()),
+            ZeroStatus::ProvedZero
+        )
+    {
         a.pop();
     }
     let deg = a.len() - 1;
@@ -591,7 +596,7 @@ fn symbolic_basis(
     // Peel the `λᵏ` factor: `a₀ = … = a_{k−1} = 0` contributes the root 0 with
     // multiplicity k, whose basis is `1, x, …, x^{k−1}`.
     let mut k = 0usize;
-    while k < deg && matches!(zero_status(pool, a[k]), ZeroStatus::Zero) {
+    while k < deg && matches!(zero_status(pool, a[k]), ZeroStatus::ProvedZero) {
         k += 1;
     }
     let mut basis: Vec<ExprId> = (0..k)
@@ -655,7 +660,7 @@ fn symbolic_quadratic(
     let alpha = super::div(pool.mul(vec![neg_one, b]), two_a, pool);
 
     // 1. Decided outright: a genuine double root, for every parameter value.
-    if matches!(zero_status(pool, disc), ZeroStatus::Zero) {
+    if matches!(zero_status(pool, disc), ZeroStatus::ProvedZero) {
         let e = exp_of_root(alpha, x, pool);
         let xe = simp(pool.mul(vec![x, e]), pool);
         return Ok((vec![e, xe], "constant_coefficient_symbolic_repeated_root"));
@@ -785,7 +790,7 @@ fn strip_abs_factors(beta: ExprId, pool: &ExprPool) -> ExprId {
 
 /// `e^{r·x}`, collapsing to `1` when `r` is provably zero.
 fn exp_of_root(r: ExprId, x: ExprId, pool: &ExprPool) -> ExprId {
-    if matches!(zero_status(pool, r), ZeroStatus::Zero) {
+    if matches!(zero_status(pool, r), ZeroStatus::ProvedZero) {
         return pool.integer(1_i32);
     }
     simp(

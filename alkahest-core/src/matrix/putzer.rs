@@ -102,7 +102,7 @@ pub(crate) trait GapPolicy {
 /// is defective at `ω = 0` — so the generic expansion is a correct answer on a
 /// domain, and the domain is what has to travel with it.
 ///
-/// "Settled non-zero" is deliberately stronger than [`ZeroStatus::NonZero`],
+/// "Settled non-zero" is deliberately stronger than [`ZeroStatus::ProvedNonzero`],
 /// which for an expression mentioning a free symbol means only "not identically
 /// zero as a function of it": `ζ² − 1` qualifies and still vanishes at `ζ = 1`.
 /// That is exactly the difference between a gap that needs no condition and one
@@ -116,7 +116,7 @@ pub(crate) struct RecordedGaps {
 impl GapPolicy for RecordedGaps {
     fn classify(&mut self, lambda: ExprId, mu: ExprId, pool: &ExprPool) -> Gap {
         let d = normalised_gap(lambda, mu, pool);
-        if lambda == mu || matches!(zero_status(pool, d), ZeroStatus::Zero) {
+        if lambda == mu || matches!(zero_status(pool, d), ZeroStatus::ProvedZero) {
             return Gap::Confluent;
         }
         if !settled_nonzero(d, pool) && !self.assumed_nonzero.contains(&d) {
@@ -239,7 +239,7 @@ fn merge(terms: Vec<ExpTerm>, pool: &ExprPool) -> Vec<ExpTerm> {
             out.push(t);
         }
     }
-    out.retain(|t| !matches!(zero_status(pool, t.coeff), ZeroStatus::Zero));
+    out.retain(|t| !matches!(zero_status(pool, t.coeff), ZeroStatus::ProvedZero));
     out
 }
 
@@ -250,7 +250,7 @@ pub(crate) fn exp_poly_to_expr(terms: &[ExpTerm], t: ExprId, pool: &ExprPool) ->
         if term.power > 0 {
             factors.push(pool.pow(t, pool.integer(term.power as i64)));
         }
-        if !matches!(zero_status(pool, term.lambda), ZeroStatus::Zero) {
+        if !matches!(zero_status(pool, term.lambda), ZeroStatus::ProvedZero) {
             let lt = simp(pool.mul(vec![term.lambda, t]), pool);
             factors.push(pool.func("exp", vec![lt]));
         }
