@@ -232,15 +232,16 @@ Given the computational expense of fuzzing and PBT, our GitHub Actions / CI pipe
 * **Triggers**: Push or PR to `main` (not the scheduled cron).
 * **Typical contents**: `cargo fmt`, `clippy`, `cargo test --workspace`, `ruff`, `pytest` (defaults in `pytest.ini` exclude `@pytest.mark.slow`), ASan on the `alkahest-cas` package (**below** the FFI boundary — the PyO3 layer is not instrumented, and `detect_leaks` is off), the deterministic silent-error gate (`tests/silent_errors/`), CodSpeed micro-benchmarks (`.github/workflows/codspeed.yml`, advisory), etc. (see `.github/workflows/ci.yml`).
 * **Path-filtered**: the table at the top of `ci.yml` says which job runs for which change. Website-, playground- and Markdown-only PRs skip the Rust/Python jobs; ASan runs on a PR only when the unsafe/FFI surface changes (or with the `run-asan` label), and always on `main`, in the merge queue and on `workflow_dispatch`.
+* **Heavy jobs gate the merge queue**: macOS/Windows cross tests, the release-wheel smoke matrix and CodSpeed run on a pull request only with the `run-heavy` label; they always run in the merge queue (CodSpeed: on `main`). Superseded pull-request runs are cancelled. See [CONTRIBUTING.md § "What runs where"](CONTRIBUTING.md#what-runs-where-keeping-actions-usage-down).
 
 ### Tier 1b: Slow Python (sparse interpolation roadmap)
 * **Triggers**: Same nightly **schedule** as Tier 2 (not on every push — keeps default CI fast).
 * **Suite**: `pytest tests/test_sparse_interp.py -m slow --timeout=0 -v --override-ini="addopts=-v"` after `maturin develop --features groebner`.
 
 ### Tier 2: Nightly integration (heavy matrix)
-* **Triggers**: Cron on `main` (02:00 UTC); shards run in parallel.
+* **Triggers**: Weekly cron on `main` (Sundays 02:00 UTC; Kani all-harnesses 03:30 UTC), plus `workflow_dispatch`; shards run in parallel.
 * **Time Budget**: up to several hours per shard host cap.
-* **Kani** (`.github/workflows/kani.yml`, its own workflow): the full-width model-checking harnesses on every PR, all harnesses nightly — see [§7](#7-bounded-model-checking-kani).
+* **Kani** (`.github/workflows/kani.yml`, its own workflow): the full-width model-checking harnesses on every PR, all harnesses weekly — see [§7](#7-bounded-model-checking-kani).
 * **Suites** (each is a separate matrix job): deep `proptest` (`PROPTEST_CASES=50000`, `--release`), deep `hypothesis` (`HYPOTHESIS_MAX_EXAMPLES=5000`, full `pytest tests/`), TSan, LSan, Valgrind, AFL fuzz targets, “extras” (oracle file if present, `cargo bench`, benchmark report scripts), etc.
 
 ---
@@ -303,7 +304,7 @@ can be checked at full width. FLINT does not need to be installed — Kani never
 links — but `build.rs`'s presence probe does run; set
 `ALKAHEST_SKIP_FLINT_CHECK=1` on a machine without it. CI runs this in
 `.github/workflows/kani.yml`: `*_full_width` harnesses (including the
-`*_inductive_full_width` loop-contract ones) on every PR, all of them nightly.
+`*_inductive_full_width` loop-contract ones) on every PR, all of them weekly.
 The name decides the tier, so a harness is named `*_full_width` only once its
 runtime has been measured; an unmeasured one runs nightly until it has.
 

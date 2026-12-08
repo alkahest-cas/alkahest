@@ -34,7 +34,7 @@ on:
   pull_request:
   merge_group:
   schedule:
-    - cron: "30 3 * * *"   # 03:30 UTC, after ci.yml's 02:00 nightly
+    - cron: "30 3 * * 0"   # 03:30 UTC Sundays, after ci.yml's 02:00 weekly shards
   workflow_dispatch:
 
 permissions:

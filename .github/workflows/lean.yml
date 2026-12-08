@@ -44,6 +44,13 @@ on:
     branches: [main]
   merge_group:
 
+# Superseded pull-request runs are cancelled: a force-push or a new commit
+# makes the old run's result meaningless and only spends runner time (the
+# heaviest jobs run for an hour). Merge-group, push and scheduled runs are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 

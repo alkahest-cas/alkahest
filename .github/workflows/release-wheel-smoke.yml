@@ -51,7 +51,7 @@ jobs:
   release-wheels:
     name: release wheels
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.wheels == 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.wheels == 'true') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-heavy')) }}
     permissions:
       contents: read
     uses: ./.github/workflows/release-wheels.yml

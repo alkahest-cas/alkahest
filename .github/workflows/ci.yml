@@ -41,8 +41,15 @@ on:
   # The merge queue's runs. See CONTRIBUTING.md § "Merge queue".
   merge_group:
   schedule:
-    - cron: "0 2 * * *"   # 02:00 UTC daily — triggers the nightly job
+    - cron: "0 2 * * 0"   # 02:00 UTC Sundays — triggers the weekly nightly shards
   workflow_dispatch:        # allow re-running nightly shards after CI fixes
+
+# Superseded pull-request runs are cancelled: a force-push or a new commit
+# makes the old run's result meaningless and only spends runner time (the
+# heaviest jobs run for an hour). Merge-group, push and scheduled runs are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # No job here reads or writes repository state through the API — these are
 # build-and-test jobs only. They do run build scripts and test code from the
