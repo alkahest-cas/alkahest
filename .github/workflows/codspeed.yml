@@ -31,7 +31,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-heavy')) }}
     # Advisory, not a merge gate: a red benchmark job is an infrastructure
     # problem far more often than a regression. CodSpeed's runner rejects
     # ubuntu-latest now that it is 26.04 ("Error: Unsupported system"), which

@@ -201,6 +201,30 @@ The ASan job only runs on a pull request when the unsafe/FFI surface changes,
 but runs in the queue for any Rust change, so a memory-safety regression is still
 caught before it reaches `main` — just later than on the PR.
 
+### What runs where (keeping Actions usage down)
+
+The heavy jobs gate the **merge queue**, not every push to a pull request:
+
+| Check | Pull request | Merge queue | `main` push | Schedule |
+|---|---|---|---|---|
+| Tier 1a (lint, Rust, egraph, Python, wheel smoke), Kani full-width, Lean, semver, docs | yes | yes | yes | — |
+| ASan (`alkahest-cas`) | only if the unsafe/FFI surface changes, or `run-asan` | yes | yes | — |
+| `cross / macos-15`, `cross / windows-2022` | only with `run-heavy` | yes | yes | — |
+| Release wheel smoke | only with `run-heavy` | yes | — | — |
+| CodSpeed benchmarks (advisory) | only with `run-heavy` | — | yes | — |
+| Nightly shards (asan, tsan, lsan, valgrind, fuzz, deep proptest/hypothesis, extras), Kani all-harnesses | — | — | — | weekly (Sunday 02:00 / 03:30 UTC) |
+
+Add the `run-heavy` label (then push or re-open) when a PR needs macOS/Windows, the
+wheel matrix or benchmarks before it is queued — for example a build-system or
+FFI change. Pull-request runs of `ci.yml`, `ci-cross.yml`, `lean.yml` and the semver
+check are cancelled when a newer commit is pushed, so a push mid-run does not leave
+the old run consuming runners. Merge-queue, `main` and scheduled runs are never
+cancelled.
+
+Please keep automation light: don't re-run whole workflows in bulk, push a fix
+round as one push rather than many, and keep only a few PRs in the queue at once —
+each queue entry runs the full heavy set, and an ejection re-runs it.
+
 ## Rust vs Python
 
 > **Naming.** The directory is `alkahest-core/`; the Cargo **package** it declares is
