@@ -155,7 +155,7 @@ Changing an existing accessor's form is a **breaking change**: say so in the PR 
 ## Pull requests
 
 - Keep PRs focused on one item from `ROADMAP.md` or one issue.
-- Tier-1 CI must be green before review: unit tests, lightweight proptest/hypothesis, clippy, ruff, the silent-error gate (`pytest tests/silent_errors/`), and ASan scoped to the `alkahest-cas` package. ASan runs on a pull request only when the change touches the unsafe/FFI surface (the `asan` list in `.github/workflows/changes.yml`); add the `run-asan` label and push to force it. In the merge queue it runs for any Rust change, and it always runs on `main`. Note what that job is *not*: it runs `cargo +nightly test -p alkahest-cas`, i.e. the crate **below** the FFI boundary, with `LSAN_OPTIONS=detect_leaks=0`. No sanitizer runs `pytest`, so a leak, UAF or data race that only appears through PyO3 is not caught by CI — see [`TESTING.md` §3](TESTING.md#3-memory-safety--sanitizers). For the concurrency half of that gap the substitute is `tests/test_parallel_threadsafety.py` (invariant checks across real Python threads on a shared `ExprPool`) plus the nightly `tsan` shard, which since 3.8.0 actually builds `--features parallel` and runs `alkahest-core/tests/parallel_stress.rs`.
+- Tier-1 CI must be green before review: unit tests, lightweight proptest/hypothesis, clippy, ruff, the silent-error gate (`pytest tests/silent_errors/`), and ASan scoped to the `alkahest-cas` package. ASan runs on a pull request only when the change touches the unsafe/FFI surface (the `asan` list in `.github/workflows/changes.yml`); add the `run-asan` label and push to force it. The merge queue applies the same filter; the weekly scheduled run covers every change. Note what that job is *not*: it runs `cargo +nightly test -p alkahest-cas`, i.e. the crate **below** the FFI boundary, with `LSAN_OPTIONS=detect_leaks=0`. No sanitizer runs `pytest`, so a leak, UAF or data race that only appears through PyO3 is not caught by CI — see [`TESTING.md` §3](TESTING.md#3-memory-safety--sanitizers). For the concurrency half of that gap the substitute is `tests/test_parallel_threadsafety.py` (invariant checks across real Python threads on a shared `ExprPool`) plus the nightly `tsan` shard, which since 3.8.0 actually builds `--features parallel` and runs `alkahest-core/tests/parallel_stress.rs`.
 - Semver is enforced automatically. `cargo semver-checks check-release -p alkahest-cas --baseline-rev origin/main` runs on every PR (all features enabled) and fails on a breaking change to **any** public item of the `alkahest-cas` crate, not only to `alkahest_cas::stable`: removing or renaming a `pub` item, changing a signature, or changing the fields of a `pub` struct all fail it. Evolve the public API additively, and use `pub(crate)` for internals. On the Python side, `scripts/check_api_freeze.py` requires `alkahest.__all__` to be append-only against `main`.
 - Every PR body carries a **`## Release note`** section: one to three user-facing bullets (new capability, behaviour change with before/after, notable fix), or `None` for internal changes. See [Release notes](#release-notes).
 - New stable API additions go into `alkahest_cas::stable` and `alkahest.__all__`; experimental additions go into `alkahest_cas::experimental` and `alkahest.experimental`.
@@ -197,22 +197,30 @@ id=$(gh pr view <n> --json id -q .id)
 gh api graphql -f query='mutation($id:ID!){enqueuePullRequest(input:{pullRequestId:$id}){mergeQueueEntry{position state}}}' -F id=$id
 ```
 
-The ASan job only runs on a pull request when the unsafe/FFI surface changes,
-but runs in the queue for any Rust change, so a memory-safety regression is still
-caught before it reaches `main` — just later than on the PR.
+The ASan job runs on a pull request or in the merge queue only when the unsafe/FFI
+surface changes. A memory-safety regression elsewhere is caught by the weekly
+scheduled run (the same job, plus the workspace-wide `asan` shard).
 
 ### What runs where (keeping Actions usage down)
 
 The heavy jobs gate the **merge queue**, not every push to a pull request:
 
-| Check | Pull request | Merge queue | `main` push | Schedule |
+| Check | Pull request | Merge queue | `main` push | Weekly schedule (Sundays) |
 |---|---|---|---|---|
-| Tier 1a (lint, Rust, egraph, Python, wheel smoke), Kani full-width, Lean, semver, docs | yes | yes | yes | — |
-| ASan (`alkahest-cas`) | only if the unsafe/FFI surface changes, or `run-asan` | yes | yes | — |
-| `cross / macos-15`, `cross / windows-2022` | only with `run-heavy` | yes | yes | — |
+| Tier 1a (lint, Rust, egraph, Python, wheel smoke), Tier 1b slow Python | yes | yes | — | yes (also refreshes the build caches) |
+| ASan (`alkahest-cas`, pinned nightly) | only if the unsafe/FFI surface changes, or `run-asan` | only if the unsafe/FFI surface changes | — | yes |
+| `cross / macos-15`, `cross / windows-2022` | only with `run-heavy` | yes | — | yes (also refreshes the build caches) |
 | Release wheel smoke | only with `run-heavy` | yes | — | — |
+| Kani full-width, Lean, docs | yes | yes | yes (Lean only for Lean-related paths) | — |
+| semver check | yes | yes | — | — |
 | CodSpeed benchmarks (advisory) | only with `run-heavy` | — | yes | — |
-| Nightly shards (asan, tsan, lsan, valgrind, fuzz, deep proptest/hypothesis, extras), Kani all-harnesses | — | — | — | weekly (Sunday 02:00 / 03:30 UTC) |
+| Nightly shards (asan, tsan, lsan, valgrind, fuzz, deep proptest/hypothesis, extras), Kani all-harnesses | — | — | — | yes |
+
+Pushes to `main` do not re-run the build and test jobs: every commit on `main` came
+through the merge queue, which already ran them on that exact commit. The build
+caches, which are only saved from `main`, are refreshed by the weekly scheduled run.
+ASan gates a merge only when the unsafe/FFI surface changes; the weekly run covers
+the rest.
 
 Add the `run-heavy` label (then push or re-open) when a PR needs macOS/Windows, the
 wheel matrix or benchmarks before it is queued — for example a build-system or
