@@ -89,7 +89,7 @@ jobs:
     name: Tier 1a — lint
     needs: changes
     runs-on: ubuntu-latest
-    if: ${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
+    if: ${{ !cancelled() && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
     timeout-minutes: 60
     env:
       # The Rust half of this job is skipped for Python-only changes.
@@ -204,7 +204,7 @@ jobs:
     name: Tier 1a — Rust tests
     needs: changes
     runs-on: ubuntu-latest
-    if: ${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
+    if: ${{ !cancelled() && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && (needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
     timeout-minutes: 120
 
     steps:
@@ -273,7 +273,7 @@ jobs:
     name: Tier 1a — Rust tests (egraph feature)
     needs: changes
     runs-on: ubuntu-latest
-    if: ${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
+    if: ${{ !cancelled() && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && (needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
     timeout-minutes: 60
 
     steps:
@@ -337,7 +337,7 @@ jobs:
     name: Tier 1a — Python
     needs: changes
     runs-on: ubuntu-latest
-    if: ${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.python == 'true') }}
+    if: ${{ !cancelled() && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && (needs.changes.result != 'success' || needs.changes.outputs.python == 'true') }}
     timeout-minutes: 120
 
     steps:
@@ -469,7 +469,7 @@ jobs:
     needs: changes
     runs-on: ubuntu-latest
     if: >-
-      ${{ !cancelled() && github.event_name != 'schedule' && (
+      ${{ !cancelled() && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && (
         needs.changes.result != 'success' ||
         needs.changes.outputs.asan == 'true' ||
         contains(github.event.pull_request.labels.*.name, 'run-asan')) }}
@@ -489,9 +489,15 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install Rust nightly (for ASan)
-        uses: dtolnay/rust-toolchain@nightly
+      # Pinned, not the floating `nightly`: rust-cache keys on the compiler
+      # version, so a toolchain that changes every day misses the cache on
+      # nearly every run and rebuilds std (-Z build-std) and every dependency
+      # under ASan from scratch. Bump this date deliberately, every few weeks
+      # or when a fix needs a newer nightly.
+      - name: Install Rust nightly (for ASan, pinned)
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-12-08
           targets: x86_64-unknown-linux-gnu
           components: rust-src
 
@@ -519,7 +525,7 @@ jobs:
           LSAN_OPTIONS: detect_leaks=0
         run: |
           RUSTFLAGS="-Zsanitizer=address" \
-          cargo +nightly test -p alkahest-cas --lib --tests \
+          cargo +nightly-2026-12-08 test -p alkahest-cas --lib --tests \
             --target x86_64-unknown-linux-gnu \
             -Z build-std
 
@@ -537,7 +543,7 @@ jobs:
     name: Wheel smoke — README quickstart + fresh-interpreter parse
     needs: changes
     runs-on: ubuntu-latest
-    if: ${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.python == 'true') }}
+    if: ${{ !cancelled() && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && (needs.changes.result != 'success' || needs.changes.outputs.python == 'true') }}
     timeout-minutes: 30
 
     steps:
@@ -601,7 +607,7 @@ jobs:
     name: Tier 1b — Python slow tests
     needs: changes
     runs-on: ubuntu-latest
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.python == 'true') }}
+    if: ${{ !cancelled() && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && (needs.changes.result != 'success' || needs.changes.outputs.python == 'true') }}
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v6

@@ -231,7 +231,7 @@ Given the computational expense of fuzzing and PBT, our GitHub Actions / CI pipe
 ### Tier 1: Push / PR Checks (fast path)
 * **Triggers**: Push or PR to `main` (not the scheduled cron).
 * **Typical contents**: `cargo fmt`, `clippy`, `cargo test --workspace`, `ruff`, `pytest` (defaults in `pytest.ini` exclude `@pytest.mark.slow`), ASan on the `alkahest-cas` package (**below** the FFI boundary — the PyO3 layer is not instrumented, and `detect_leaks` is off), the deterministic silent-error gate (`tests/silent_errors/`), CodSpeed micro-benchmarks (`.github/workflows/codspeed.yml`, advisory), etc. (see `.github/workflows/ci.yml`).
-* **Path-filtered**: the table at the top of `ci.yml` says which job runs for which change. Website-, playground- and Markdown-only PRs skip the Rust/Python jobs; ASan runs on a PR only when the unsafe/FFI surface changes (or with the `run-asan` label), and always on `main`, in the merge queue and on `workflow_dispatch`.
+* **Path-filtered**: the table at the top of `ci.yml` says which job runs for which change. Website-, playground- and Markdown-only PRs skip the Rust/Python jobs; ASan runs on a PR and in the merge queue only when the unsafe/FFI surface changes (or with the `run-asan` label), and on the weekly schedule and `workflow_dispatch`.
 * **Heavy jobs gate the merge queue**: macOS/Windows cross tests, the release-wheel smoke matrix and CodSpeed run on a pull request only with the `run-heavy` label; they always run in the merge queue (CodSpeed: on `main`). Superseded pull-request runs are cancelled. See [CONTRIBUTING.md § "What runs where"](CONTRIBUTING.md#what-runs-where-keeping-actions-usage-down).
 
 ### Tier 1b: Slow Python (sparse interpolation roadmap)

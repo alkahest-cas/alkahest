@@ -17,8 +17,9 @@ name: changes
 # group — pushes to main / release/**, the nightly schedule, workflow_dispatch —
 # so those always run everything. On a merge group the filters apply to the
 # queue's diff against its base exactly as they do to a pull request's diff,
-# except `asan`, which is forced on: the merge group is the last gate before
-# main.
+# `asan` included: ASan gates a merge only when the unsafe/FFI surface changes.
+# The weekly scheduled run (ci.yml's PR-scope ASan job and the workspace-wide
+# nightly `asan` shard) covers everything else.
 #
 # Callers must check `needs.changes.result` before trusting an output: when this
 # workflow fails its outputs are empty, and every gated job is written as
@@ -245,7 +246,6 @@ jobs:
           fi
           # The queue is the last gate before main, so any Rust change gets ASan
           # there; a website-, docs- or Python-only group has nothing to instrument.
-          if [ "$EVENT" = merge_group ]; then ASAN="$RUST"; fi
           PYTHON=false
           if [ "$CODE" = true ] || [ "$MDBOOK" = true ]; then PYTHON=true; fi
           {

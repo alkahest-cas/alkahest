@@ -7,8 +7,10 @@ on:
     # would otherwise reach a tag with no CI at all: `pull_request` runs did not
     # fire for a PR based on `release/3.8.0`, and push only covered `main`, so
     # everything merged there was verified by local gates alone.
+  # Not on pushes to main: the merge queue checked the exact commit, and on
+  # main the baseline (origin/main) is the commit itself.
   push:
-    branches: [main, 'release/**']
+    branches: ['release/**']
   merge_group:
 
 # Superseded pull-request runs are cancelled: a force-push or a new commit
