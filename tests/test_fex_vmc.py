@@ -258,6 +258,31 @@ def test_hooke_search_recovers_exact_closed_form():
     assert abs(res.vmc.energy - 2.0) < 1e-8
     fin = fex.finalize_many_body(res, prob, verify=False)
     assert str(fin["expr"]).startswith("(log((1 + (1/2 *")
+    # the exact check proves H psi = 2 psi: the pair group is reduced modulo
+    # (sqrt Q)^2 = Q for the distance r12 = sqrt(Q)
+    fin = fex.finalize_many_body(res, prob)
+    assert fin["verification"]["status"] == "exactly_verified"
+    assert fin["exact"]
+    assert str(fin["energy"]) == "2"
+
+
+def test_hooke_log_form_radical_reduction_is_sound():
+    from alkahest._fex_many_body import verify_log_form
+
+    prob = fex.Problem.many_body(2, 3, one_body=lambda r: r**2 / 8, pair=lambda r: 1 / r)
+    x = list(prob.x)
+    r12 = ak.sqrt(sum((x[i] - x[i + 3]) ** 2 for i in range(3)))
+    gauss = sum(xi**2 for xi in x) / 4
+    good = verify_log_form(ak.log(1 + r12 / 2) - gauss, prob)
+    assert good["status"] == "exactly_verified"
+    assert str(good["energy"]) == "2"
+    assert verify_log_form(ak.log(1 + r12 / 2) - gauss, prob, 2)["status"] == "exactly_verified"
+    # a wrong cusp (1/3 instead of 1/2) is not an eigenfunction: never proved
+    bad = verify_log_form(ak.log(1 + r12 / 3) - gauss, prob)
+    assert bad["status"] != "exactly_verified"
+    assert bad["energy"] is None
+    # a wrong energy is not proved either
+    assert verify_log_form(ak.log(1 + r12 / 2) - gauss, prob, 3)["status"] != "exactly_verified"
 
 
 def test_cusp_penalty_drives_orbital_exponent_to_nuclear_charge():

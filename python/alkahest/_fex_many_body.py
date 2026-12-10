@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import math
 import time
+from fractions import Fraction
 from typing import Any
 
 import numpy as np
@@ -560,8 +561,208 @@ def _support(e: Any) -> frozenset:
     return frozenset(_symbols_in(e)) if _is_expr(e) else frozenset()
 
 
+# ---------------------------------------------------------------------------
+# Distances under square roots: exact reduction modulo ρ² = Q
+# ---------------------------------------------------------------------------
+#
+# A pair or radial leaf puts `√Q` (Q = |x_i − x_j|² or |x_m|²) into the
+# residual, where the generic simplifier cannot use `(√Q)² = Q`. Here every
+# `√Q` becomes a fresh symbol `ρ`, the group is put over one denominator, and
+# numerator and denominator are reduced in `Q[x][ρ_1, …]/(ρ_k² − Q_k)`
+# (multilinear in the ρ's). Each `ρ_k` is then cleared from the denominator
+# with its conjugate `d₀ − d₁ρ_k` (so the new denominator `d₀² − d₁²Q_k` is a
+# polynomial; it must not be the zero polynomial). The group is the constant
+# `c` exactly when the reduced numerator is free of ρ and equals `c` times the
+# denominator. Every step is an identity of functions (only `ρ_k² = Q_k` is
+# used), so `c` is proved; anything else answers `None` (never a refutation).
+
+_Poly = dict  # exponent tuple -> Fraction
+
+
+def _padd(a: _Poly, b: _Poly, s: int = 1) -> _Poly:
+    out = dict(a)
+    for m, c in b.items():
+        v = out.get(m, 0) + s * c
+        if v:
+            out[m] = v
+        else:
+            out.pop(m, None)
+    return out
+
+
+def _pmul(a: _Poly, b: _Poly) -> _Poly:
+    out: _Poly = {}
+    for ma, ca in a.items():
+        for mb, cb in b.items():
+            m = tuple(x + y for x, y in zip(ma, mb))
+            v = out.get(m, 0) + ca * cb
+            if v:
+                out[m] = v
+            else:
+                out.pop(m, None)
+    return out
+
+
+def _preduce(p: _Poly, rho: list[tuple[int, _Poly]]) -> _Poly:
+    """Reduce every ``ρ_k^e`` (``e ≥ 2``) to ``ρ_k^{e mod 2} Q_k^{⌊e/2⌋}``."""
+    out: _Poly = {}
+    work = list(p.items())
+    while work:
+        m, c = work.pop()
+        hit = next(((i, q) for i, q in rho if m[i] >= 2), None)
+        if hit is None:
+            v = out.get(m, 0) + c
+            if v:
+                out[m] = v
+            else:
+                out.pop(m, None)
+            continue
+        i, q = hit
+        base = list(m)
+        base[i] -= 2
+        for mq, cq in q.items():
+            work.append((tuple(x + y for x, y in zip(base, mq)), c * cq))
+    return out
+
+
+def _poly_of(e: Any, index: dict) -> _Poly | None:
+    """An expanded polynomial expression in the symbols of ``index`` as a
+    sparse dict with exact coefficients (``None`` for anything else)."""
+    from ._fex_expr import _children, _number_value
+
+    n = len(index)
+    terms = _children(e) if e.node()[0] == "add" else [e]
+    out: _Poly = {}
+    for t in terms:
+        coef = Fraction(1)
+        mono = [0] * n
+        factors = _children(t) if t.node()[0] == "mul" else [t]
+        for f in factors:
+            nv = _number_value(f)
+            if nv is not None:
+                if not isinstance(nv, Fraction):
+                    return None
+                coef *= nv
+                continue
+            kind = f.node()[0]
+            if kind == "symbol" and f in index:
+                mono[index[f]] += 1
+            elif kind == "pow":
+                b, ex = _children(f)
+                k = _number_value(ex)
+                if (
+                    b.node()[0] != "symbol"
+                    or b not in index
+                    or not isinstance(k, Fraction)
+                    or k.denominator != 1
+                    or k < 0
+                ):
+                    return None
+                mono[index[b]] += int(k)
+            else:
+                return None
+        m = tuple(mono)
+        v = out.get(m, 0) + coef
+        if v:
+            out[m] = v
+        else:
+            out.pop(m, None)
+    return out
+
+
+def _radical_constant(g: Any, coords: list[Any], pool: Any) -> Fraction | None:
+    """The constant value of ``g`` when it is proved constant by reduction
+    modulo ``(√Q)² = Q`` (see above); otherwise ``None``."""
+    from ._fex_expr import _children, _number_value, _rebuild
+
+    atoms: dict[Any, Any] = {}
+
+    from ._fex_expr import _symbols_in
+
+    # fresh names: never one of g's own symbols
+    taken = {str(sym) for sym in _symbols_in(g)}
+
+    def atom(q: Any) -> Any:
+        key = _ak.expand(q)
+        if key not in atoms:
+            k = len(atoms)
+            name = f"__rho_sqrt_reduce_{k}"
+            while name in taken:
+                k += 1000
+                name = f"__rho_sqrt_reduce_{k}"
+            taken.add(name)
+            atoms[key] = pool.symbol(name, "positive")
+        return atoms[key]
+
+    def f(node: Any, kids: list) -> Any:
+        nd = node.node()
+        if nd[0] == "func" and nd[1] == "sqrt" and len(kids) == 1:
+            return atom(kids[0])
+        if nd[0] == "pow" and len(kids) == 2:
+            k = _number_value(kids[1])
+            if isinstance(k, Fraction) and k.denominator == 2:
+                return atom(kids[0]) ** int(2 * k)
+        return None
+
+    try:
+        h = _rebuild(g, f)
+        if not atoms:
+            return None
+        syms = list(coords) + list(atoms.values())
+        index = {s: i for i, s in enumerate(syms)}
+        rho = []
+        for q, s in atoms.items():
+            qp = _poly_of(q, index)
+            if qp is None or any(m[len(coords) :] != (0,) * len(atoms) for m in qp):
+                return None
+            rho.append((index[s], qp))
+        tog = _ak.together(h)
+        num, den = [], []
+        facs = _children(tog) if tog.node()[0] == "mul" else [tog]
+        for fc in facs:
+            if fc.node()[0] == "pow":
+                b, ex = _children(fc)
+                k = _number_value(ex)
+                if isinstance(k, Fraction) and k.denominator == 1 and k < 0:
+                    den.append(b ** int(-k))
+                    continue
+            num.append(fc)
+        one = pool.integer(1)
+        ne = one
+        for x in num:
+            ne = ne * x
+        de = one
+        for x in den:
+            de = de * x
+        n_p = _poly_of(_ak.expand(ne), index)
+        d_p = _poly_of(_ak.expand(de), index)
+        if n_p is None or d_p is None:
+            return None
+        n_p = _preduce(n_p, rho)
+        d_p = _preduce(d_p, rho)
+        for i, _q in rho:
+            d0 = {m: c for m, c in d_p.items() if m[i] == 0}
+            d1 = {m: c for m, c in d_p.items() if m[i] == 1}
+            if not d1:
+                continue
+            conj = _padd(d0, d1, -1)
+            n_p = _preduce(_pmul(n_p, conj), rho)
+            d_p = _preduce(_pmul(d_p, conj), rho)
+        if not d_p or any(any(m[len(coords) :]) for m in d_p):
+            return None
+        if any(any(m[len(coords) :]) for m in n_p):
+            return None
+        m0, c0 = next(iter(d_p.items()))
+        c = n_p.get(m0, Fraction(0)) / c0
+        if _padd(n_p, {m: c * v for m, v in d_p.items()}, -1):
+            return None
+        return c
+    except Exception:
+        return None
+
+
 def _grouped_zero(
-    terms: list[Any], pool: Any, want_constant: bool = False
+    terms: list[Any], pool: Any, want_constant: bool = False, coords: list[Any] | None = None
 ) -> tuple[Any, list[str]]:
     """Decide ``Σ terms ≡ 0`` by grouping the summands by the coordinates
     they involve, simplifying each group exactly, regrouping by the support
@@ -593,8 +794,29 @@ def _grouped_zero(
     const = pool.integer(0)
     for t in groups.get(frozenset(), []):
         const = const + t
+    notes: list[str] = []
+    if leftovers and coords is not None:
+        # a group the simplifier could not reduce may still be a constant
+        # once (√Q)² = Q is used for the distances under square roots
+        still = []
+        for k in leftovers:
+            gs = groups[k][0]
+            for t in groups[k][1:]:
+                gs = gs + t
+            c = _radical_constant(gs, coords, pool)
+            if c is None:
+                still.append(k)
+            else:
+                const = const + pool.rational(c.numerator, c.denominator)
+        if len(still) < len(leftovers):
+            notes.append(
+                f"{len(leftovers) - len(still)} group(s) proved constant by reduction "
+                "modulo (sqrt Q)^2 = Q"
+            )
+        leftovers = still
     cv = _number_value(_simp(const))
-    notes = [f"{len(leftovers)} non-constant groups left"] if leftovers else []
+    if leftovers:
+        notes.append(f"{len(leftovers)} non-constant groups left")
     if leftovers:
         return None, notes
     if want_constant:
@@ -605,10 +827,12 @@ def _grouped_zero(
     return cv == 0, notes
 
 
-def _grouped_constant(terms: list[Any], pool: Any) -> tuple[Any, list[str]]:
+def _grouped_constant(
+    terms: list[Any], pool: Any, coords: list[Any] | None = None
+) -> tuple[Any, list[str]]:
     """``Σ terms`` as an exact constant when :func:`_grouped_zero`'s grouping
     reduces every group to a number (else ``None``)."""
-    verdict, notes = _grouped_zero(terms, pool, want_constant=True)
+    verdict, notes = _grouped_zero(terms, pool, want_constant=True, coords=coords)
     return verdict, notes
 
 
@@ -687,14 +911,14 @@ def verify_log_form(v: Any, problem: Any, energy: Any = None, max_terms: int = 2
     pieces = flat
     derived = None
     if energy is None:
-        const, notes = _grouped_constant(pieces, pool)
+        const, notes = _grouped_constant(pieces, pool, x)
         if const is not None:
             derived = const
             energy = const
         verdict = True if const is not None else None
     else:
         pieces.append(-energy)
-        verdict, notes = _grouped_zero(pieces, pool)
+        verdict, notes = _grouped_zero(pieces, pool, coords=x)
     method = "grouped_by_support"
     if verdict is None and mb["n"] <= 4 and energy is not None:
         try:
