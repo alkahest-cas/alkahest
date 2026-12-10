@@ -201,7 +201,8 @@ print(P.verify(psi3, V3, E3, concrete=(2,))["status"])     # → exactly_verifie
   `N = n`, forms `Hψ/ψ − E` explicitly in the `n·D` coordinates and
   zero-tests it. `proved_nonzero` there is an exact counterexample. The test
   suite also evaluates `Hψ − Eψ` in floating point from `ψ` itself, with
-  `|·|` kept and finite differences, at `N = 2 … 5`.
+  `|·|` kept and finite differences, at `N = 2 … 5` for the two Calogero models
+  and at `N = 2, 3` for the oscillators.
 * **Scope.** These restrictions apply:
   * Particle sums run from `1` to `N`, or form an ordered chain `i < j`
     (`< l`).
@@ -386,7 +387,7 @@ Validation results (exact, in the test suite):
 |---|---|---|
 | free fermions, 1D trap, `N = 2…6` | `ψ = ∏_{i<j}(x_i−x_j)·e^{−Σx²/2}`, `E = N²/2` | proved; antisymmetric proved; `E ± ½` refuted |
 | same, symbolic `ω` | `E = ωN²/2` for `V = ω²Σx²/2` | proved for every `ω` |
-| Calogero–Moser at `λ = 1` | `g = λ(λ−1) = 0`, `E₀ = ωN/2 + ωλN(N−1)/2 = N²/2`, `ψ_Cal = |ψ_F|` | matches; `ψ_Cal` symmetric, `ψ_F` antisymmetric |
+| Calogero–Moser at `λ = 1` | `g = λ(λ−1) = 0`, `E₀ = ωN/2 + ωλN(N−1)/2 = N²/2`, `ψ_Cal = \|ψ_F\|` | matches; `ψ_Cal` symmetric, `ψ_F` antisymmetric |
 | 2D oscillator closed shells | `N = 3`: `E = 5`; `N = 6`: `E = 14` | proved; `E − 1` refuted |
 | helium-like singlet `φ(r₁)φ(r₂)e^{r₁₂/2}` | spatial part symmetric, spin blocks of size one | proved |
 | helium-like triplet `det[1s, 2s]` | antisymmetric | proved |
@@ -624,7 +625,8 @@ work for the reflective kernel.
 ### Validation ladder
 
 Each row is computed by the code on this page. `E` is the true ground-state
-energy; the interval is `[Temple, Rayleigh]` unless marked.
+energy; the interval is `[Temple, Rayleigh]` unless marked. Decimals are
+rounded to nearest; `exact_lower` and `exact_upper` carry the exact bounds.
 
 | System | Trial | `E` | Interval | Tier |
 |---|---|---|---|---|
@@ -699,8 +701,10 @@ variational Monte Carlo (sampling `|ψ|²`, energy and variance losses,
 stochastic reconfiguration, blocked error bars) and for the Kato cusp
 conditions (exact symbolic checks at every coalescence, cusp-fixed Jastrow
 factors, penalties), see [Variational Monte Carlo](./vmc.md). Its numbers are
-statistical and labelled as such; a closed form it finds is proved by
-`fex.finalize_many_body` and by the symbolic-`N` checks here.
+statistical and labelled as such. A closed form it finds is proved only where
+`fex.finalize_many_body` or the symbolic-`N` checks here decide it: the
+Calogero–Moser form is, Hooke's atom's is not yet (its residual stays
+`unverified`).
 
 ## References
 
