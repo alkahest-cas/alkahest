@@ -471,7 +471,18 @@ def finalize_many_body(
     if verify and out["exact"]:
         # The energy is not snapped from the sample mean: the exact check
         # reduces −½(Δv + |∇v|²) + V to a constant, and that constant is E.
-        ver = verify_log_form(expr, problem, None, verify_max_terms)
+        ver = verify_pooled(out, problem)
+        if ver.get("status") == "exactly_verified":
+            ev_e = float(_ak.eval_expr(ver["energy"], {}))
+            if not math.isclose(ev_e, en["energy"], rel_tol=1e-6, abs_tol=1e-6):
+                # never expected; the expanded check decides instead
+                ver = {**ver, "status": "unverified", "verified": False, "energy": None}
+                log.append(f"pooled energy {ev_e} differs from the sample mean; not used")
+        if ver.get("status") != "exactly_verified":
+            expanded = verify_log_form(expr, problem, None, verify_max_terms)
+            if ver.get("status") != "not_applicable":
+                expanded["pooled"] = ver
+            ver = expanded
         if ver.get("status") == "exactly_verified":
             ver = _with_conditions(ver, out)
         out["verification"] = ver
@@ -872,6 +883,108 @@ def _grouped_constant(
     return verdict, notes
 
 
+def verify_pooled(out: dict, problem: Any) -> dict:
+    """Decide ``−½(Δv + |∇v|²) + V = E`` at the fitted ``N`` on the pooled
+    representation, without expanding the ``N(N−1)/2`` pair terms.
+
+    Applies when the skeleton is a ``+``/``−`` tree of pooled leaves (the
+    form :func:`alkahest.fex.lift_many_body` lifts) and the potential is
+    one-body plus pair. ``ψ`` and ``V`` are written with particle sums and
+    products over a symbolic ``N`` (the weights are the exact constants
+    fitted at this ``N``), and the symbolic-``N`` verifier
+    (:func:`alkahest.experimental.verify_many_body`, ``E = 0``) returns
+    ``Hψ/ψ`` in canonical body-sum form, an identity valid for every ``N``.
+    That form is evaluated at ``N = n``: each particle sum whose summand
+    simplifies to 0 at ``N = n`` vanishes, and the coordinate-free part is
+    the energy. ``exactly_verified`` only when every summand vanishes (each
+    step is exact; nothing is sampled); otherwise ``unverified`` (never a
+    refutation: the caller falls back to the expanded check)."""
+    t0 = time.perf_counter()
+    mb = _mb_spec(problem)
+    n = mb["n"]
+    base = {"n": n, "method": "pooled_symbolic_n"}
+    try:
+        from . import experimental as akx
+        from ._fex_many_body_lift import leaf_signature, symbolic_system
+
+        sig, weights = leaf_signature(out)
+        pool = problem.jet.pool
+        x, N = pool.symbol("x"), pool.symbol("N")
+        psi, V = symbolic_system(sig, [w.to_expr(pool) for w in weights], problem, x, N, mb["D"])
+    except Exception as exc:
+        return {**base, "status": "not_applicable", "verified": False, "note": str(exc)}
+    try:
+        ver = akx.verify_many_body(psi, V, pool.integer(0), x, N, dim=mb["D"], concrete=())
+    except Exception as exc:
+        return {
+            **base,
+            "status": "unverified",
+            "verified": False,
+            "note": f"symbolic-N verifier: {type(exc).__name__}: {exc}",
+            "seconds": time.perf_counter() - t0,
+        }
+    res = ver.get("residual")
+    energy, why = (None, "no residual") if res is None else _pooled_at(res, x, N, n, pool)
+    ok = energy is not None
+    return {
+        **base,
+        "status": "exactly_verified" if ok else "unverified",
+        "verified": ok,
+        "energy": energy,
+        "note": why,
+        "seconds": time.perf_counter() - t0,
+    }
+
+
+def _pooled_at(res: Any, x: Any, N: Any, n: int, pool: Any) -> tuple[Any, str]:
+    """``(E, note)``: the constant value at ``N = n`` of a canonical body-sum
+    expression whose particle sums all have summands that vanish at
+    ``N = n``; ``(None, why)`` otherwise."""
+    from ._fex_expr import _children, _number_value, _symbols_in
+
+    at = {N: pool.integer(n)}
+
+    def has_coords(e: Any) -> bool:
+        return x in _symbols_in(e)
+
+    def vanishes(e: Any) -> bool:
+        nd = e.node()
+        if nd[0] == "func" and nd[1] == "Sum":
+            return vanishes(_children(e)[0])
+        if nd[0] == "add":
+            return all(vanishes(c) for c in _children(e))
+        if nd[0] == "mul" and "Sum" in str(e):
+            # c(N)·S with one particle sum S: zero when c(n) = 0 or S vanishes
+            kids = _children(e)
+            inner = [k for k in kids if has_coords(k)]
+            if len(inner) != 1:
+                return False
+            coef = pool.integer(1)
+            for k in kids:
+                if k is not inner[0] and not has_coords(k):
+                    coef = coef * k
+            c = _simp(_ak.subs(coef, at))
+            return (_is_expr(c) and _number_value(c) == 0) or vanishes(inner[0])
+        if "Sum" in str(e):
+            return False
+        z = _simp(_ak.expand(_ak.subs(e, at)))
+        return _is_expr(z) and _number_value(z) == 0
+
+    const = pool.integer(0)
+    terms = _children(res) if res.node()[0] == "add" else [res]
+    for t in terms:
+        if not has_coords(t):
+            if "Sum" in str(t):
+                return None, "a particle sum of a coordinate-free summand"
+            const = const + t
+        elif not vanishes(t):
+            return None, f"a summand does not vanish at N = {n}"
+    e = _simp(_ak.subs(const, at))
+    if _symbols_in(e):
+        return None, "the coordinate-free part is not a number"
+    return e, f"every particle-sum summand vanishes at N = {n}"
+
+
 def verify_log_form(v: Any, problem: Any, energy: Any = None, max_terms: int = 200_000) -> dict:
     """Decide ``−½(Δv + |∇v|²) + V − E ≡ 0`` exactly at the problem's ``N``.
 
@@ -928,9 +1041,9 @@ def verify_log_form(v: Any, problem: Any, energy: Any = None, max_terms: int = 2
         if n_pieces > max_terms:
             return {
                 **base,
-                "status": "unverified",
+                "status": "not_attempted",
                 "verified": False,
-                "method": f"more than {max_terms} pieces",
+                "method": f"term cap: more than {max_terms} pieces",
                 "seconds": time.perf_counter() - t0,
             }
     pieces.extend(_flat_terms(V))
