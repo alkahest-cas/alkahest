@@ -67,6 +67,15 @@ impl ArgValue {
             return direct;
         }
         let s = crate::simplify::simplify(e, pool).value;
+        // `0^w` for a `w` declared positive is `0`, but `simplify` keeps it
+        // (it folds `0^w` only for a literal `w`): `Ei(0^w)`, the substitution
+        // of `Ei(x^w)` at `0`, is `Ei(0)`.
+        let folded = fold_positive_zero_powers(s, pool);
+        let s = if folded == s {
+            s
+        } else {
+            crate::simplify::simplify(folded, pool).value
+        };
         match Self::literal(s, pool) {
             ArgValue::Unknown => match crate::jit::eval_interp(s, &HashMap::new(), pool) {
                 Some(v) if v.is_finite() => ArgValue::Approx(v),
@@ -136,6 +145,95 @@ impl ArgValue {
             ArgValue::Approx(v) => *v > t as f64 + SLACK * (1.0 + (t as f64).abs()),
             ArgValue::Unknown => false,
         }
+    }
+}
+
+/// The sign of a power's exponent, from structure, the ambient assumptions,
+/// or — for a closed constant — its value; `None` when not established.
+pub(crate) fn exponent_sign(e: ExprId, pool: &ExprPool) -> Option<crate::simplify::Sign> {
+    use crate::simplify::Sign;
+    if let Some(s) = crate::simplify::assumed_sign(e, pool) {
+        return Some(s);
+    }
+    let v = crate::jit::eval_interp(e, &HashMap::new(), pool)?;
+    if !v.is_finite() {
+        None
+    } else if v > 0.0 {
+        Some(Sign::Positive)
+    } else if v < 0.0 {
+        Some(Sign::Negative)
+    } else {
+        Some(Sign::Zero)
+    }
+}
+
+/// `0^e` replaced by `0` wherever `e > 0` is established (a literal, a
+/// parameter declared positive, an assumption) — and only there: `0^e` with
+/// `e` of unknown sign is `0`, `1` or a pole depending on `e`, and stays.
+pub(crate) fn fold_positive_zero_powers(e: ExprId, pool: &ExprPool) -> ExprId {
+    use crate::simplify::Sign;
+    match pool.get(e) {
+        ExprData::Pow { base, exp } => {
+            let b = fold_positive_zero_powers(base, pool);
+            let x = fold_positive_zero_powers(exp, pool);
+            if matches!(pool.get(b), ExprData::Integer(n) if n.0 == 0)
+                && exponent_sign(x, pool) == Some(Sign::Positive)
+            {
+                return pool.integer(0_i32);
+            }
+            if b == base && x == exp {
+                e
+            } else {
+                pool.pow(b, x)
+            }
+        }
+        ExprData::Add(xs) => {
+            let n: Vec<ExprId> = xs.iter().map(|&t| fold_positive_zero_powers(t, pool)).collect();
+            if n == xs {
+                e
+            } else {
+                pool.add(n)
+            }
+        }
+        ExprData::Mul(xs) => {
+            let n: Vec<ExprId> = xs.iter().map(|&t| fold_positive_zero_powers(t, pool)).collect();
+            if n == xs {
+                e
+            } else {
+                pool.mul(n)
+            }
+        }
+        ExprData::Func { name, args } => {
+            let n: Vec<ExprId> = args
+                .iter()
+                .map(|&t| fold_positive_zero_powers(t, pool))
+                .collect();
+            if n == args {
+                e
+            } else {
+                pool.func(name, n)
+            }
+        }
+        _ => e,
+    }
+}
+
+/// The exponent of a `0^e` in `e` whose sign is not established — a node that
+/// is `0` for `e > 0`, `1` for `e = 0` and a pole for `e < 0`, so not a value.
+pub(crate) fn undecided_zero_power(e: ExprId, pool: &ExprPool) -> Option<ExprId> {
+    match pool.get(e) {
+        ExprData::Pow { base, exp } => {
+            if matches!(pool.get(base), ExprData::Integer(n) if n.0 == 0)
+                && exponent_sign(exp, pool).is_none()
+            {
+                return Some(exp);
+            }
+            undecided_zero_power(base, pool).or_else(|| undecided_zero_power(exp, pool))
+        }
+        ExprData::Add(xs) | ExprData::Mul(xs) | ExprData::Func { args: xs, .. } => {
+            xs.iter().find_map(|&t| undecided_zero_power(t, pool))
+        }
+        _ => None,
     }
 }
 

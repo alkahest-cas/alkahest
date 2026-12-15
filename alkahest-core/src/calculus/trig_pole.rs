@@ -101,6 +101,105 @@ pub(crate) fn contains_trig_pole(expr: ExprId, pool: &ExprPool) -> bool {
     }
 }
 
+/// `f(u + kπ)` rewritten as `±f(u + (q − k)π)` for every circular head `f`
+/// whose argument is a sum with a rational multiple `qπ` of `π` in it, `k =
+/// ⌊q⌋`: `tan` and `cot` have period `π`; `sin`, `cos`, `sec` and `csc` change
+/// sign under a shift by `π`. Exact identities for every complex `u`, so the
+/// rewritten expression is the same function everywhere.
+///
+/// What it is for: `tan(x) − tan(x + π)` at `π/2` substitutes to
+/// `tan(π/2) − tan(3π/2)`, two poles, and no rule can take the limit of a
+/// difference of two poles; written with one argument it is `tan x − tan x =
+/// 0`. `None` when nothing changed.
+pub(crate) fn reduce_period_shifts(expr: ExprId, pool: &ExprPool) -> Option<ExprId> {
+    fn go(e: ExprId, pool: &ExprPool) -> ExprId {
+        match pool.get(e) {
+            ExprData::Func { name, args } => {
+                let new_args: Vec<ExprId> = args.iter().map(|&a| go(a, pool)).collect();
+                let rebuilt = if new_args == args {
+                    e
+                } else {
+                    pool.func(name.clone(), new_args.clone())
+                };
+                let odd_sign = match name.as_str() {
+                    "tan" | "cot" => false,
+                    "sin" | "cos" | "sec" | "csc" => true,
+                    _ => return rebuilt,
+                };
+                let [arg] = new_args.as_slice() else {
+                    return rebuilt;
+                };
+                let ExprData::Add(terms) = pool.get(*arg) else {
+                    return rebuilt;
+                };
+                let mut q = rug::Rational::new();
+                let mut rest = Vec::new();
+                let mut shifted = false;
+                for t in terms {
+                    match pi_multiple(t, pool) {
+                        Some(r) if r != 0 => {
+                            q += r;
+                            shifted = true;
+                        }
+                        _ => rest.push(t),
+                    }
+                }
+                if !shifted {
+                    return rebuilt;
+                }
+                let k = q.clone().floor();
+                if k == 0 {
+                    return rebuilt;
+                }
+                let frac = q - &k;
+                if frac != 0 {
+                    let pi = pool.symbol("pi", Domain::Real);
+                    let c = pool.rational(frac.numer().clone(), frac.denom().clone());
+                    rest.push(pool.mul(vec![c, pi]));
+                }
+                let new_arg = match rest.len() {
+                    0 => pool.integer(0_i32),
+                    1 => rest[0],
+                    _ => pool.add(rest),
+                };
+                let f = pool.func(name.clone(), vec![new_arg]);
+                if odd_sign && k.numer().is_odd() {
+                    pool.mul(vec![pool.integer(-1_i32), f])
+                } else {
+                    f
+                }
+            }
+            ExprData::Add(xs) => {
+                let n: Vec<ExprId> = xs.iter().map(|&x| go(x, pool)).collect();
+                if n == xs {
+                    e
+                } else {
+                    pool.add(n)
+                }
+            }
+            ExprData::Mul(xs) => {
+                let n: Vec<ExprId> = xs.iter().map(|&x| go(x, pool)).collect();
+                if n == xs {
+                    e
+                } else {
+                    pool.mul(n)
+                }
+            }
+            ExprData::Pow { base, exp } => {
+                let (b, x) = (go(base, pool), go(exp, pool));
+                if b == base && x == exp {
+                    e
+                } else {
+                    pool.pow(b, x)
+                }
+            }
+            _ => e,
+        }
+    }
+    let out = go(expr, pool);
+    (out != expr).then_some(out)
+}
+
 /// A value in the extended reals, as far as this module tracks it.
 #[derive(Clone, Copy)]
 enum Ext {

@@ -533,6 +533,20 @@ fn limit_body(
     let r_simp = simplify(r, pool).value;
     let r_fold = fold_known_reals(r_simp, pool);
     let result = simplify(r_fold, pool).value;
+    // `0^w` is `0` once `w > 0` is established (`lim_{x→0⁺} x^w` for a
+    // positive `w`); `simplify` folds it only for a literal `w`. With `w` of
+    // unknown sign it is `0`, `1` or a pole, and the answer depends on what
+    // the caller has not said.
+    let folded = super::singular_points::fold_positive_zero_powers(result, pool);
+    let result = if folded == result {
+        result
+    } else {
+        simplify(folded, pool).value
+    };
+    if let Some(e) = super::singular_points::undecided_zero_power(result, pool) {
+        note_missing_assumption(e, var, pool, ctx);
+        return Err(LimitError::Unsupported);
+    }
     // A residual `0^{negative}` is not a value: it is what is left over when the
     // substitution `x ↦ 1/t`, `t → 0` never resolved.  Returning it produces
     // confident nonsense for limits that do not exist — `lim_{x→∞} sin x` came
@@ -979,8 +993,9 @@ pub(crate) fn has_unusable_node(value: ExprId, pool: &ExprPool) -> bool {
             }
         }
     }
-    /// `Some(true)` for a positive constant exponent, `Some(false)` for a
-    /// negative one, `None` otherwise.
+    /// `Some(true)` for an exponent established positive, `Some(false)` for
+    /// one established negative — a constant, or a parameter by its declared
+    /// sign (`0^w`, `0^{−w}` for `w > 0`) — `None` otherwise.
     fn is_negative_or_positive(e: ExprId, pool: &ExprPool) -> Option<bool> {
         match pool.get(e) {
             ExprData::Integer(n) if n.0 != 0 => Some(n.0 > 0),
@@ -995,7 +1010,11 @@ pub(crate) fn has_unusable_node(value: ExprId, pool: &ExprPool) -> bool {
                     None
                 }
             }
-            _ => None,
+            _ => match crate::simplify::assumed_sign(e, pool)? {
+                Sign::Positive => Some(true),
+                Sign::Negative => Some(false),
+                Sign::Zero => None,
+            },
         }
     }
     fn walk(e: ExprId, pool: &ExprPool, seen: &mut std::collections::HashSet<ExprId>) -> bool {
@@ -1441,6 +1460,16 @@ fn limit_inner(
 
     if let Some(r) = try_direct_substitution(expr, var, point, pool) {
         return Ok(r);
+    }
+
+    // `tan(x) − tan(x + π)` at `π/2` substitutes to two poles that cancel
+    // only once the arguments agree: shift every circular argument by its
+    // whole multiples of `π` (an identity) and start again.
+    if let Some(reduced) = super::trig_pole::reduce_period_shifts(expr, pool) {
+        let reduced = simplify(reduced, pool).value;
+        if reduced != expr {
+            return limit_inner(reduced, var, point, direction, pool, ctx, depth + 1);
+        }
     }
 
     if let Some(r) = try_log_singular_regrouping(expr, var, point, direction, pool, ctx, depth)? {
@@ -3324,17 +3353,41 @@ fn has_possibly_zero_parameter(w: ExprId, var: ExprId, pool: &ExprPool) -> bool 
     false
 }
 
-/// `true` when `w` is a polynomial with literal coefficients in `var`, and
-/// `var` is declared real — so `w` is real wherever `var` is.
+/// `true` when `w` is a polynomial in `var` whose coefficients are built from
+/// literals, named real constants and parameters declared real (`Real`,
+/// `Integer`, `Positive`, `NonNegative`) by `+`, `·` and integer powers, and
+/// `var` is declared real — so `w` is real wherever `var` is. A `NonZero` or
+/// `Complex` parameter does not qualify: it may be non-real.
 fn real_polynomial_in(w: ExprId, var: ExprId, pool: &ExprPool) -> bool {
     use crate::kernel::Domain;
-    matches!(
-        pool.get(var),
-        ExprData::Symbol {
-            domain: Domain::Real | Domain::Integer | Domain::Positive | Domain::NonNegative,
-            ..
+    fn real_domain(d: &Domain) -> bool {
+        matches!(
+            d,
+            Domain::Real | Domain::Integer | Domain::Positive | Domain::NonNegative
+        )
+    }
+    fn real_poly(e: ExprId, var: ExprId, pool: &ExprPool) -> bool {
+        if e == var {
+            return true;
         }
-    ) && is_polynomial_in(w, var, pool)
+        match pool.get(e) {
+            ExprData::Integer(_) | ExprData::Rational(_) => true,
+            ExprData::Float(f) => f.inner.is_finite(),
+            ExprData::Symbol { name, domain, .. } => {
+                name != POS_INFINITY_SYMBOL
+                    && (real_domain(&domain)
+                        || crate::eval::symbols::constant_value_f64(&name).is_some())
+            }
+            ExprData::Add(xs) | ExprData::Mul(xs) => xs.iter().all(|&x| real_poly(x, var, pool)),
+            ExprData::Pow { base, exp } => {
+                matches!(pool.get(exp), ExprData::Integer(n) if n.0 >= 0)
+                    && real_poly(base, var, pool)
+            }
+            _ => false,
+        }
+    }
+    matches!(pool.get(var), ExprData::Symbol { domain, .. } if real_domain(&domain))
+        && real_poly(w, var, pool)
 }
 
 /// The sign of `w` on the approach to `point`, read off the leading term of its
@@ -3456,7 +3509,10 @@ fn is_usable_limit_value(value: ExprId, pool: &ExprPool) -> bool {
     // The syntactic half, kept because it is the only one that can see through
     // a free parameter: `k·0⁻¹` is unusable however unknown `k` is, and the
     // numeric test below cannot evaluate it to find out.
-    if contains_zero_to_negative_power(value, pool) || has_unusable_node(value, pool) {
+    if contains_zero_to_negative_power(value, pool)
+        || has_unusable_node(value, pool)
+        || super::singular_points::undecided_zero_power(value, pool).is_some()
+    {
         return false;
     }
     if is_pos_infinity(value, pool) || is_neg_infinity(value, pool) {
@@ -4343,6 +4399,152 @@ mod tests {
             if let Ok(v) = limit(e, x, at, dir, &p) {
                 assert_ne!(v, p.integer(0), "{label}: returned 0");
             }
+        }
+    }
+
+    /// `0^w` for a positive parameter `w` is `0`, but `simplify` keeps it, so
+    /// the singular-point check saw `Ei(0^w)` as an unknown argument and the
+    /// substitution came back as the "limit" `Ei(0^w)` (true `−∞`); likewise
+    /// `Γ(0^w)`, `log(0^w)`, `0^{−w}`. With `w` of unknown sign `0^w` is `0`,
+    /// `1` or a pole, and is not a value either.
+    #[test]
+    fn a_zero_power_with_a_positive_exponent_is_zero() {
+        let p = ExprPool::new();
+        let x = p.symbol("x", Domain::Real);
+        let w = p.symbol("w", Domain::Positive);
+        let y = p.symbol("y", Domain::Real);
+        let n = p.symbol("n", Domain::NonNegative);
+        let f = |h: &str, a: ExprId| p.func(h.to_string(), vec![a]);
+        let xw = p.pow(x, w);
+        let z0 = p.integer(0);
+        let diff = |a: ExprId, b: ExprId| p.add(vec![a, p.mul(vec![p.integer(-1), b])]);
+        let cases = [
+            f("Ei", xw),
+            f("gamma", xw),
+            f("digamma", xw),
+            f("log", xw),
+            f("Ei", p.mul(vec![p.integer(2), xw])),
+            f("li", p.add(vec![p.integer(1), xw])),
+            f("Ei", p.pow(f("sin", x), w)),
+            diff(f("gamma", xw), f("gamma", p.mul(vec![p.integer(2), xw]))),
+            p.pow(x, p.mul(vec![p.integer(-1), w])),
+            f("Ei", p.pow(x, y)),
+            f("Ei", p.pow(x, n)),
+            p.pow(x, y),
+        ];
+        for e in cases {
+            if let Ok(v) = limit(e, x, z0, LimitDirection::Plus, &p) {
+                let s = p.display(v).to_string();
+                assert!(
+                    !s.contains("0^"),
+                    "{}: returned {s}, which is not a value",
+                    p.display(e)
+                );
+                assert!(
+                    is_pos_infinity(v, &p) || is_neg_infinity(v, &p) || constant_f64(v, &p).is_some(),
+                    "{}: returned {s}",
+                    p.display(e)
+                );
+            }
+        }
+        // The value itself is folded: `x^w → 0` for `w > 0`, and a positive
+        // literal multiple of it too; `x^n` with `n ≥ 0` (possibly `0`) is not.
+        assert_eq!(limit(xw, x, z0, LimitDirection::Plus, &p).ok(), Some(z0));
+        assert_eq!(
+            limit(p.mul(vec![p.integer(3), xw]), x, z0, LimitDirection::Plus, &p).ok(),
+            Some(z0)
+        );
+        assert!(limit(p.pow(x, n), x, z0, LimitDirection::Plus, &p).is_err());
+        // Near miss: a literal positive exponent was always fine.
+        let x2 = p.pow(x, p.integer(2));
+        assert_eq!(
+            limit(f("cos", x2), x, z0, LimitDirection::Plus, &p).ok(),
+            Some(p.integer(1))
+        );
+    }
+
+    /// `tan(x) − tan(x ± π)` substitutes to two poles at `π/2`; the shift by
+    /// a whole period is an identity, and the limit is `0`.
+    #[test]
+    fn a_period_shift_cancels() {
+        let p = ExprPool::new();
+        let x = p.symbol("x", Domain::Real);
+        let pi = p.symbol("pi", Domain::Real);
+        let half_pi = p.mul(vec![p.rational(1, 2), pi]);
+        let f = |h: &str, a: ExprId| p.func(h.to_string(), vec![a]);
+        let shift = |k: i64| p.add(vec![x, p.mul(vec![p.integer(k), pi])]);
+        let diff = |a: ExprId, b: ExprId| p.add(vec![a, p.mul(vec![p.integer(-1), b])]);
+        let z0 = p.integer(0);
+        for (e, at, dir) in [
+            (diff(f("tan", x), f("tan", shift(1))), half_pi, LimitDirection::Bidirectional),
+            (diff(f("tan", x), f("tan", shift(-1))), half_pi, LimitDirection::Plus),
+            (diff(f("tan", x), f("tan", shift(-2))), half_pi, LimitDirection::Minus),
+            (diff(f("cot", x), f("cot", shift(1))), z0, LimitDirection::Plus),
+            (p.add(vec![f("sec", x), f("sec", shift(1))]), half_pi, LimitDirection::Minus),
+            (p.add(vec![f("csc", x), f("csc", shift(3))]), z0, LimitDirection::Plus),
+        ] {
+            assert_eq!(limit(e, x, at, dir, &p).ok(), Some(z0), "{}", p.display(e));
+        }
+        // Near misses: a shift by half a period is not a period (`tan(x + π/2)
+        // = −cot x`), and `sec` changes sign under `π` (`sec x − sec(x + π)
+        // = 2·sec x → ∓∞`). Neither may come back as `0`.
+        let half_shift = p.add(vec![x, half_pi]);
+        for (e, dir) in [
+            (diff(f("tan", x), f("tan", half_shift)), LimitDirection::Minus),
+            (diff(f("sec", x), f("sec", shift(1))), LimitDirection::Minus),
+            (diff(f("tan", x), f("tan", shift(1))), LimitDirection::Minus),
+        ] {
+            if let Ok(v) = limit(e, x, half_pi, dir, &p) {
+                assert!(
+                    is_pos_infinity(v, &p) || v == z0 && dir == LimitDirection::Minus,
+                    "{}: {}",
+                    p.display(e),
+                    p.display(v)
+                );
+            }
+        }
+    }
+
+    /// The negative-ratio `Ei` regrouping with a real parameter in the
+    /// argument: `Ei(−w·x) − Ei(w·x) → 0` and `Ei(−2wx) − Ei(wx) → log 2` for
+    /// `w > 0`, since `w·x` is real and `Ei = γ + log|·| + A`. A parameter that
+    /// may be non-real (`NonZero`) or zero (`Real`) still declines.
+    #[test]
+    fn a_negative_ratio_with_a_real_parameter() {
+        let p = ExprPool::new();
+        let x = p.symbol("x", Domain::Real);
+        let w = p.symbol("w", Domain::Positive);
+        let v = p.symbol("v", Domain::NonZero);
+        let y = p.symbol("y", Domain::Real);
+        let f = |h: &str, a: ExprId| p.func(h.to_string(), vec![a]);
+        let m = |c: i64, a: ExprId, b: ExprId| p.mul(vec![p.integer(c), a, b]);
+        let diff = |a: ExprId, b: ExprId| p.add(vec![a, p.mul(vec![p.integer(-1), b])]);
+        let z0 = p.integer(0);
+        let e = diff(f("Ei", m(-1, w, x)), f("Ei", p.mul(vec![w, x])));
+        for dir in [
+            LimitDirection::Plus,
+            LimitDirection::Minus,
+            LimitDirection::Bidirectional,
+        ] {
+            let got = limit(e, x, z0, dir, &p).ok().and_then(|r| constant_f64(r, &p));
+            assert_eq!(got, Some(0.0), "{dir:?}");
+        }
+        let e2 = diff(f("Ei", m(-2, w, x)), f("Ei", p.mul(vec![w, x])));
+        let got = limit(e2, x, z0, LimitDirection::Minus, &p)
+            .ok()
+            .and_then(|r| constant_f64(r, &p));
+        assert!(
+            got.is_some_and(|g| (g - std::f64::consts::LN_2).abs() < 1e-12),
+            "{got:?}"
+        );
+        for q in [v, y] {
+            let e = diff(f("Ei", m(-1, q, x)), f("Ei", p.mul(vec![q, x])));
+            assert!(limit(e, x, z0, LimitDirection::Plus, &p).is_err());
+        }
+        // Ci is complex on the negative side: still declined with w.
+        let ci = diff(f("Ci", m(-1, w, x)), f("Ci", p.mul(vec![w, x])));
+        if let Ok(r) = limit(ci, x, z0, LimitDirection::Plus, &p) {
+            panic!("Ci(−wx) − Ci(wx) gave {}", p.display(r));
         }
     }
 
