@@ -280,6 +280,10 @@ impl DelsarteBound {
 ///   and dual optima disagreed, or a returned vertex failed its exact
 ///   feasibility check. All three are bugs; the uncertified number is withheld.
 pub fn delsarte_lp_bound(n: usize, d: usize, q: u64) -> Result<DelsarteBound, CodingError> {
+    // `E-CODE-005` is also how a resource refusal of the power bounds is
+    // reported, with the cause in `budget::take_trip`; the length cap below has
+    // no such cause, so make sure an earlier call's trip is not read as one.
+    crate::budget::clear_trip();
     if n == 0 {
         return Err(CodingError::InvalidLength { n });
     }

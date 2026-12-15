@@ -20,6 +20,7 @@ use alkahest_core::{ExprId, ExprPool};
 
 use crate::{
     build_dist, capture_prob_side_conditions, coerce_substituent, guard_depth, guard_depth_all,
+    reset_prob_side_conditions,
     pool_mismatch_err, prob_error_to_py, PyDistribution, PyExpr, PyExprPool, PyMatrix,
 };
 
@@ -224,12 +225,14 @@ impl PyMultivariateNormal {
     ///
     /// Raises ``E-PROB-002`` when ``Sigma`` cannot be inverted symbolically.
     fn pdf(&self, py: Python<'_>, xs: Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        reset_prob_side_conditions();
         let v = vector(py, &self.pool, &xs)?;
         derived(py, &self.pool, |p| self.inner.pdf(&v, p))
     }
 
     /// ``M(t) = E[exp(t^T X)] = exp(mu^T t + t^T Sigma t / 2)`` — entire.
     fn moment_generating_function(&self, py: Python<'_>, ts: Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        reset_prob_side_conditions();
         let v = vector(py, &self.pool, &ts)?;
         derived(py, &self.pool, |p| {
             self.inner.moment_generating_function(&v, p)
@@ -238,6 +241,7 @@ impl PyMultivariateNormal {
 
     /// ``phi(t) = E[exp(i t^T X)] = exp(i mu^T t - t^T Sigma t / 2)``.
     fn characteristic_function(&self, py: Python<'_>, ts: Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        reset_prob_side_conditions();
         let v = vector(py, &self.pool, &ts)?;
         derived(py, &self.pool, |p| {
             self.inner.characteristic_function(&v, p)
@@ -309,6 +313,7 @@ impl PyMultivariateNormal {
     /// (nats; ``base=2`` for bits). Independent of the mean; can be negative.
     #[pyo3(signature = (base=None))]
     fn entropy(&self, py: Python<'_>, base: Option<PyRef<PyExpr>>) -> PyResult<PyExpr> {
+        reset_prob_side_conditions();
         let b = base_id(&self.pool, base)?;
         derived(py, &self.pool, |p| self.inner.entropy(b, p))
     }
@@ -323,6 +328,7 @@ impl PyMultivariateNormal {
         other: PyRef<PyMultivariateNormal>,
         base: Option<PyRef<PyExpr>>,
     ) -> PyResult<PyExpr> {
+        reset_prob_side_conditions();
         if !other.pool.is(&self.pool) {
             return Err(pool_mismatch_err());
         }
@@ -344,6 +350,7 @@ impl PyMultivariateNormal {
         b: Vec<i64>,
         base: Option<PyRef<PyExpr>>,
     ) -> PyResult<PyExpr> {
+        reset_prob_side_conditions();
         let ia = to_indices(a, "mutual_information")?;
         let ib = to_indices(b, "mutual_information")?;
         let bs = base_id(&self.pool, base)?;
@@ -354,6 +361,7 @@ impl PyMultivariateNormal {
 
     /// ``E[X^T A X] = tr(A Sigma) + mu^T A mu`` for a square ``A``.
     fn quadratic_form_expectation(&self, py: Python<'_>, a: Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        reset_prob_side_conditions();
         let a = matrix(py, &self.pool, &a)?;
         derived(py, &self.pool, |p| {
             self.inner.quadratic_form_expectation(&a, p)
@@ -368,6 +376,7 @@ impl PyMultivariateNormal {
         expr: PyRef<PyExpr>,
         vars: Vec<PyRef<PyExpr>>,
     ) -> PyResult<PyExpr> {
+        reset_prob_side_conditions();
         if !expr.pool.is(&self.pool) || vars.iter().any(|v| !v.pool.is(&self.pool)) {
             return Err(pool_mismatch_err());
         }
@@ -457,6 +466,7 @@ fn py_joint_expectation(
     expr: PyRef<PyExpr>,
     blocks_ob: Bound<'_, PyAny>,
 ) -> PyResult<PyExpr> {
+    reset_prob_side_conditions();
     let pool = expr.pool.clone_ref(py);
     guard_depth(&pool.borrow(py).inner, expr.id)?;
     let bl = blocks(py, &pool, &blocks_ob)?;
@@ -478,6 +488,7 @@ fn py_covariance(
     e2: PyRef<PyExpr>,
     blocks_ob: Bound<'_, PyAny>,
 ) -> PyResult<PyExpr> {
+    reset_prob_side_conditions();
     if !e1.pool.is(&e2.pool) {
         return Err(pool_mismatch_err());
     }
@@ -498,6 +509,7 @@ fn py_joint_variance(
     e: PyRef<PyExpr>,
     blocks_ob: Bound<'_, PyAny>,
 ) -> PyResult<PyExpr> {
+    reset_prob_side_conditions();
     let pool = e.pool.clone_ref(py);
     guard_depth(&pool.borrow(py).inner, e.id)?;
     let bl = blocks(py, &pool, &blocks_ob)?;
@@ -605,6 +617,7 @@ impl PyOrderStatistic {
     /// beta). The base CDF is verified and placed exactly as
     /// :meth:`Distribution.cdf` does.
     fn cdf(&self, py: Python<'_>, x: PyRef<PyExpr>) -> PyResult<PyExpr> {
+        reset_prob_side_conditions();
         if !x.pool.is(&self.pool) {
             return Err(pool_mismatch_err());
         }
@@ -617,6 +630,7 @@ impl PyOrderStatistic {
     /// ``n!/((k-1)!(n-k)!) F**(k-1) (1 - F)**(n-k) f`` (a Gamma ratio when
     /// ``n`` or ``k`` is symbolic).
     fn pdf(&self, py: Python<'_>, x: PyRef<PyExpr>) -> PyResult<PyExpr> {
+        reset_prob_side_conditions();
         if !x.pool.is(&self.pool) {
             return Err(pool_mismatch_err());
         }
@@ -767,6 +781,7 @@ fn py_entropy_asymptotic(
     dist: PyRef<PyDistribution>,
     base: Option<PyRef<PyExpr>>,
 ) -> PyResult<PyExpr> {
+    reset_prob_side_conditions();
     let pool = dist.pool.clone_ref(py);
     let b = base_id(&pool, base)?;
     derived(py, &pool, |p| core_entropy_asymptotic(&dist.inner, b, p))

@@ -1276,10 +1276,18 @@ impl std::error::Error for TryRealRootsError {}
 /// [`TryRealRootsError::Budget`] *before* GMP is asked for an allocation it
 /// cannot satisfy — rather than aborting the process. With no budget active
 /// this is exactly [`real_roots`].
+///
+/// The trip is returned in the error, so when this is the outermost armed block
+/// it is not also left in [`crate::budget::take_trip`], where a later, unrelated
+/// refusal could read it as its own (nested in an armed block, it stays
+/// pending, so the block that armed stops too).
 pub fn try_real_roots(poly: &UniPoly) -> Result<Vec<RootInterval>, TryRealRootsError> {
     let guard = crate::budget::arm();
     let out = real_roots(poly);
     if let Some(trip) = guard.trip() {
+        if guard.is_outermost() {
+            crate::budget::clear_trip();
+        }
         return Err(TryRealRootsError::Budget(trip));
     }
     out.map_err(TryRealRootsError::Root)
@@ -1456,6 +1464,29 @@ mod tests {
             var: x,
             coeffs: flint,
         }
+    }
+
+    /// The trip is in the returned error; left in `budget::take_trip` too, a
+    /// later unrelated refusal that consults the slot would read it as its own.
+    /// Nested in an outer armed block it stays pending for that block.
+    #[test]
+    fn a_budget_stop_is_returned_not_left_behind() {
+        use crate::budget::{self, Budget};
+        let coeffs: Vec<i64> = (0..200).map(|i| (i * 37 % 19) as i64 - 9).collect();
+        let p = make_poly(&coeffs);
+        {
+            let _b = budget::enter(Budget::new().with_max_steps(1));
+            let e = try_real_roots(&p).unwrap_err();
+            assert!(matches!(e, TryRealRootsError::Budget(_)), "{e:?}");
+        }
+        assert!(budget::take_trip().is_none(), "the trip was also left out of band");
+        {
+            let _b = budget::enter(Budget::new().with_max_steps(1));
+            let outer = budget::arm();
+            assert!(try_real_roots(&p).is_err());
+            assert!(outer.trip().is_some(), "the outer armed block lost the stop");
+        }
+        budget::clear_trip();
     }
 
     // ---- sign_variations ----

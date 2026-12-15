@@ -6505,6 +6505,7 @@ fn py_integrate_parallel_risch(
 #[pyfunction]
 #[pyo3(name = "apart")]
 fn py_apart(py: Python<'_>, expr: PyRef<PyExpr>, var: PyRef<PyExpr>) -> PyResult<PyExpr> {
+    reset_apart_side_conditions();
     same_pool!("apart"; expr, var);
     let pool_py = expr.pool.clone_ref(py);
     let id = {
@@ -7637,6 +7638,7 @@ fn py_laplace_transform(
     t: PyRef<PyExpr>,
     s: PyRef<PyExpr>,
 ) -> PyResult<PyExpr> {
+    reset_transform_side_conditions();
     same_pool!("laplace_transform"; f, t, s);
     let pool_py = f.pool.clone_ref(py);
     let id = {
@@ -7658,6 +7660,7 @@ fn py_inverse_laplace_transform(
     s: PyRef<PyExpr>,
     t: PyRef<PyExpr>,
 ) -> PyResult<PyExpr> {
+    reset_transform_side_conditions();
     same_pool!("inverse_laplace_transform"; big_f, s, t);
     let pool_py = big_f.pool.clone_ref(py);
     let id = {
@@ -7686,6 +7689,18 @@ fn capture_transform_side_conditions(pool: &alkahest_core::ExprPool) {
         .map(|c| render_side_condition_or_depth(pool, c))
         .collect();
     TRANSFORM_SIDE_CONDITIONS.with(|c| *c.borrow_mut() = rendered);
+}
+
+/// Empty the rendered transform channel at the start of a call that reports
+/// into it, so a call refused before the core runs (an over-deep argument, a
+/// pool mismatch) leaves no earlier call's hypotheses readable as its own.
+fn reset_transform_side_conditions() {
+    TRANSFORM_SIDE_CONDITIONS.with(|c| c.borrow_mut().clear());
+}
+
+/// [`reset_transform_side_conditions`] for `apart`.
+fn reset_apart_side_conditions() {
+    APART_SIDE_CONDITIONS.with(|c| c.borrow_mut().clear());
 }
 
 fn capture_apart_side_conditions(pool: &alkahest_core::ExprPool) {
@@ -7753,6 +7768,7 @@ fn py_fourier_transform(
     x: PyRef<PyExpr>,
     xi: PyRef<PyExpr>,
 ) -> PyResult<PyExpr> {
+    reset_transform_side_conditions();
     same_pool!("fourier_transform"; f, x, xi);
     let pool_py = f.pool.clone_ref(py);
     let id = {
@@ -7774,6 +7790,7 @@ fn py_inverse_fourier_transform(
     xi: PyRef<PyExpr>,
     x: PyRef<PyExpr>,
 ) -> PyResult<PyExpr> {
+    reset_transform_side_conditions();
     same_pool!("inverse_fourier_transform"; g, xi, x);
     let pool_py = g.pool.clone_ref(py);
     let id = {
@@ -7814,6 +7831,7 @@ fn py_inverse_z_transform(
     z: PyRef<PyExpr>,
     n: PyRef<PyExpr>,
 ) -> PyResult<PyExpr> {
+    reset_transform_side_conditions();
     same_pool!("inverse_z_transform"; big_x, z, n);
     let pool_py = big_x.pool.clone_ref(py);
     let id = {
@@ -12088,9 +12106,10 @@ impl PyMatrix {
     /// :func:`alkahest.matrix_rank_side_conditions`; the rank is exact where
     /// they all hold and an upper bound everywhere.
     fn rank(&self, py: Python<'_>) -> PyResult<usize> {
+        // Cleared first, so a refused call leaves no earlier call's pivots.
+        MATRIX_RANK_SIDE_CONDITIONS.with(|c| c.borrow_mut().clear());
         let pool = self.pool.borrow(py);
         guard_depth_all(&pool.inner, self.inner.entries())?;
-        MATRIX_RANK_SIDE_CONDITIONS.with(|c| c.borrow_mut().clear());
         let (out, side) = core_call(|| self.inner.rank(&pool.inner));
         let r = out.map_err(|e| linear_algebra_error_to_py(e, side))?;
         capture_matrix_rank_side_conditions(&pool.inner);
@@ -12098,11 +12117,11 @@ impl PyMatrix {
     }
 
     fn rref(&self, py: Python<'_>) -> PyResult<PyMatrix> {
+        MATRIX_RANK_SIDE_CONDITIONS.with(|c| c.borrow_mut().clear());
         let pool = self.pool.borrow(py);
         guard_depth_all(&pool.inner, self.inner.entries())?;
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
-        MATRIX_RANK_SIDE_CONDITIONS.with(|c| c.borrow_mut().clear());
         let (out, side) = core_call(|| py.detach(|| inner.rref(pool_ref)));
         let r = out.map_err(|e| linear_algebra_error_to_py(e, side))?;
         capture_matrix_rank_side_conditions(&pool.inner);
@@ -12267,11 +12286,11 @@ impl PyMatrix {
     /// at ``a = b`` — the generic answer is returned and the hypothesis it rests
     /// on is listed by :func:`alkahest.matrix_exp_side_conditions`.
     fn matrix_exp(&self, py: Python<'_>) -> PyResult<PyMatrix> {
+        reset_matrix_exp_side_conditions();
         let pool = self.pool.borrow(py);
         guard_depth_all(&pool.inner, self.inner.entries())?;
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
-        reset_matrix_exp_side_conditions();
         let (out, side) = core_call(|| py.detach(|| inner.matrix_exp(pool_ref)));
         let expm = out.map_err(|e| linear_algebra_error_to_py(e, side))?;
         capture_matrix_exp_side_conditions(&pool.inner);
@@ -12289,11 +12308,11 @@ impl PyMatrix {
     /// genericity hypothesis that licenses it is listed by
     /// :func:`alkahest.matrix_inverse_side_conditions`.
     fn inverse(&self, py: Python<'_>) -> PyResult<PyMatrix> {
+        MATRIX_INVERSE_SIDE_CONDITIONS.with(|c| c.borrow_mut().clear());
         let pool = self.pool.borrow(py);
         guard_depth_all(&pool.inner, self.inner.entries())?;
         // GIL released for the core call; see `py_integrate`.
         let (inner, pool_ref) = (&self.inner, &pool.inner);
-        MATRIX_INVERSE_SIDE_CONDITIONS.with(|c| c.borrow_mut().clear());
         let (out, side) = core_call(|| py.detach(|| inner.inverse(pool_ref)));
         let inv = out.map_err(|e| matrix_error_to_py(e, side))?;
         let rendered: Vec<String> = alkahest_core::matrix::take_matrix_inverse_side_conditions()
@@ -20965,6 +20984,11 @@ fn py_solve(
     interval: Option<(f64, f64)>,
     domain: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
+    // `solve_side_conditions()` / `solve_proof_status()` describe *this* call,
+    // whichever way it returns — including the paths below that never reach
+    // the symbolic solver (homotopy, transcendental) and the refusals before
+    // any solver runs.
+    let _call = SolveCall::start();
     // `domain="complex"` asks the transcendental paths for complex solutions
     // (`exp(x) = c` → `log c + 2πik`); the polynomial path is complex anyway.
     let complex = match domain {
@@ -20994,9 +21018,6 @@ fn py_solve(
     let var_ids: Vec<ExprId> = vars.iter().map(|v| v.id).collect();
     alkahest_core::check_expr_depths(&pool_py.borrow(py).inner, &eq_ids)
         .map_err(depth_error_to_py)?;
-    // `solve_side_conditions()` must describe *this* call, including the paths
-    // below that never reach the symbolic solver (homotopy, transcendental).
-    reset_solve_side_conditions();
 
     if method == "homotopy" {
         let opts = HomotopyOpts::default();
@@ -21303,13 +21324,37 @@ thread_local! {
     static SOLVE_PROBABILISTIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Reset both ends of the side-condition channel at the start of a `solve`.
+/// The `solve` channel for one call, from its first line to its last.
+///
+/// Starting it empties both ends of the channel (the core's report and the
+/// rendered copies here), so a call refused before it reaches any solver — a
+/// bad `domain`, an over-deep equation — leaves no earlier call's hypotheses
+/// or proof status readable. Dropping it, on every return path, takes the
+/// proof status the core published while the call ran, so
+/// [`py_solve_proof_status`] describes this call and no core solve that runs
+/// later (inside some other binding) can change what it reports.
 #[cfg(feature = "groebner")]
-fn reset_solve_side_conditions() {
-    let _ = alkahest_core::solver::take_solve_side_conditions();
-    let _ = alkahest_core::solver::take_solve_proof_status();
-    SOLVE_SIDE_CONDITIONS.with(|c| c.borrow_mut().clear());
-    SOLVE_PROBABILISTIC.with(|c| c.set(false));
+struct SolveCall(());
+
+#[cfg(feature = "groebner")]
+impl SolveCall {
+    fn start() -> Self {
+        let _ = alkahest_core::solver::take_solve_side_conditions();
+        let _ = alkahest_core::solver::take_solve_proof_status();
+        SOLVE_SIDE_CONDITIONS.with(|c| c.borrow_mut().clear());
+        SOLVE_PROBABILISTIC.with(|c| c.set(false));
+        SolveCall(())
+    }
+}
+
+#[cfg(feature = "groebner")]
+impl Drop for SolveCall {
+    fn drop(&mut self) {
+        use alkahest_core::poly::groebner::GroebnerProofStatus as Status;
+        if alkahest_core::solver::take_solve_proof_status() == Status::Probabilistic {
+            SOLVE_PROBABILISTIC.with(|c| c.set(true));
+        }
+    }
 }
 
 /// Render the hypotheses the core solver just assumed, for
@@ -21393,12 +21438,7 @@ fn py_solve_side_conditions() -> Vec<String> {
 #[pyo3(name = "solve_proof_status")]
 fn py_solve_proof_status() -> &'static str {
     use alkahest_core::poly::groebner::GroebnerProofStatus as Status;
-    // Read lazily, so every return path of `solve` is covered (the transcendental
-    // ones reach the polynomial solver too); the start of each `solve` drains the
-    // core's flag, so what is set here belongs to the latest call.
-    if alkahest_core::solver::take_solve_proof_status() == Status::Probabilistic {
-        SOLVE_PROBABILISTIC.with(|c| c.set(true));
-    }
+    // Set by the `SolveCall` of the latest `solve` as it returned.
     if SOLVE_PROBABILISTIC.with(|c| c.get()) {
         Status::Probabilistic.as_str()
     } else {
@@ -23165,7 +23205,9 @@ impl PyDistribution {
 
 impl PyDistribution {
     /// Refuse an argument too deeply nested for the recursive routes below.
+    /// Also starts the call's prob channel (see [`reset_prob_side_conditions`]).
     fn guard_arg(&self, py: Python<'_>, id: ExprId) -> PyResult<()> {
+        reset_prob_side_conditions();
         guard_depth(&self.pool.borrow(py).inner, id)
     }
 
@@ -23347,6 +23389,15 @@ std::thread_local! {
 
 /// Drain the core channel and render it, so [`py_prob_side_conditions`]
 /// describes *this* call whether it succeeded or failed.
+/// Empty the rendered prob channel at the start of a call whose arguments can
+/// be refused before the core runs (an over-deep argument, a pool mismatch, a
+/// malformed block list), so the refusal leaves no earlier call's hypotheses
+/// readable as its own. The core call itself is drained by
+/// [`capture_prob_side_conditions`] on both of its paths.
+pub(crate) fn reset_prob_side_conditions() {
+    PROB_SIDE_CONDITIONS.with(|c| c.borrow_mut().clear());
+}
+
 fn capture_prob_side_conditions(pool: &alkahest_core::ExprPool) {
     let rendered: Vec<String> = core_take_prob_side_conditions()
         .iter()
@@ -23415,6 +23466,7 @@ fn py_expectation(
     var: PyRef<PyExpr>,
     dist: PyRef<PyDistribution>,
 ) -> PyResult<PyExpr> {
+    reset_prob_side_conditions();
     same_pool!("expectation"; f, var, dist);
     let pool_py = f.pool.clone_ref(py);
     let (fid, vid) = (f.id, var.id);
@@ -24305,6 +24357,7 @@ where
         &alkahest_core::ExprPool,
     ) -> Result<alkahest_core::deriv::DerivedExpr<ExprId>, CoreProbError>,
 {
+    reset_prob_side_conditions();
     // Two laws built in different pools share no `ExprId` meanings, and the
     // result of reading one law's ids through the other's pool is not an error
     // — it is a different, well-formed expression. Checked, like every other

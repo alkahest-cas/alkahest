@@ -825,3 +825,15 @@ fn delsarte_matches_plotkin_on_a_2_2d_d() {
         );
     }
 }
+
+/// `E-CODE-005` carries a budget cause in `budget::take_trip` only when the
+/// power bounds were refused for size; the LP length cap has none, so a trip
+/// left by an earlier, unrelated call must not be readable as its cause (the
+/// binding would raise `BudgetExceededError` for it).
+#[test]
+fn the_length_cap_does_not_report_an_earlier_budget_trip() {
+    crate::budget::record_trip(crate::budget::BudgetTrip::Memory { limit: 1, used: 2 });
+    let e = delsarte_lp_bound(MAX_LP_LENGTH + 1, 3, 2).unwrap_err();
+    assert_eq!(e.code(), "E-CODE-005");
+    assert!(crate::budget::take_trip().is_none(), "a stale trip was left for {e}");
+}
