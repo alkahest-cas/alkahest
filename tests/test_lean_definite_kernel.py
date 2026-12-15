@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import alkahest as ak
 import pytest
+from lean_definite_corpus import REFUSED
 
 
 @pytest.fixture(autouse=True)
@@ -24,7 +25,7 @@ def _default_mode():
 
 def _definite(f_src, a, b):
     pool = ak.ExprPool()
-    syms = {n: pool.symbol(n) for n in ("x", "y")}
+    syms = {n: pool.symbol(n) for n in ("x", "y", "a", "b")}
 
     def bound(s):
         return pool.pos_infinity() if s == "oo" else ak.parse(s, pool, syms)
@@ -91,20 +92,20 @@ def test_singular_endpoints_and_improper_integrals_take_the_kernel_path(
         assert token not in src
 
 
-@pytest.mark.parametrize(
-    ("f", "a", "b"),
-    [
-        ("1/x", "-1", "1"),  # interior pole
-        ("1/x", "0", "1"),  # not integrable at 0
-        ("1/x", "1", "oo"),  # divergent
-    ],
-)
-def test_divergent_and_singular_integrals_are_refused_by_the_kernel(f, a, b):
+@pytest.mark.parametrize("mode", ["auto", "kernel_native", "tactic"])
+@pytest.mark.parametrize(("f", "a", "b"), REFUSED)
+def test_divergent_and_singular_integrals_get_no_certificate(f, a, b, mode):
+    # The corpus's REFUSED list (interior poles, non-integrable endpoints,
+    # divergent improper integrals): no certificate on any path, in any mode.
+    # Checking only `path not in ("kernel", "kernel_native")` would let a tactic
+    # fallback certificate through.
+    ak.set_lean_certificate_mode(mode)
     try:
         r = _definite(f, a, b)
     except Exception:  # integrate itself may refuse
         return
-    assert r.certificate_status["path"] not in ("kernel", "kernel_native")
+    assert r.certificate is None, (r.certificate_status, r.certificate)
+    assert r.certificate_status["path"] is None, r.certificate_status
 
 
 def test_tactic_mode_still_uses_the_interval_ftc_emitter():

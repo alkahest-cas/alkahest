@@ -196,3 +196,57 @@ example (x : ℝ) :
 
 example (x : ℝ) : alkahestTestF x = Real.sin x * x ^ 2 := by
   alkahest_check
+
+/-! ## Recursive definitions: unfolded only at literal arguments, within a budget -/
+
+/-- A structurally recursive definition of this file: `x ^ n` as a product. -/
+noncomputable def alkahestTestPow : ℕ → ℝ → ℝ
+  | 0, _ => 1
+  | n + 1, x => x * alkahestTestPow n x
+
+-- unfolded at a literal argument (four unfoldings)
+example (x : ℝ) : alkahestTestPow 3 x = x ^ 3 := by
+  alkahest_check
+
+example (x : ℝ) : HasDerivAt (fun y => alkahestTestPow 3 y) (3 * x ^ 2) x := by
+  alkahest_check
+
+-- at a symbolic argument one step reduces (`n + 1`); `alkahestTestPow n x` stays an atom
+example (n : ℕ) (x : ℝ) : alkahestTestPow (n + 1) x = x * alkahestTestPow n x := by
+  alkahest_check
+
+-- a near miss: unfolded, then rejected by the checker
+example (x : ℝ) : True := by
+  fail_if_success have : alkahestTestPow 3 x = x ^ 4 := by alkahest_check
+  trivial
+
+-- the budget is per goal and settable
+set_option alkahest.maxUnfold 3 in
+example (x : ℝ) : True := by
+  fail_if_success have : alkahestTestPow 3 x = x ^ 3 := by alkahest_check
+  trivial
+
+/-- Unfolding doubles at every level: `2 ^ n` unfoldings for `alkahestTestDouble n x`. -/
+noncomputable def alkahestTestDouble : ℕ → ℝ → ℝ
+  | 0, x => x
+  | n + 1, x => alkahestTestDouble n x + alkahestTestDouble n x
+
+-- within the budget (`2⁷ - 1 + 2⁷ = 255` unfoldings)
+example (x : ℝ) : alkahestTestDouble 7 x = 128 * x := by
+  alkahest_check
+
+-- an exponential unfolding is refused with a stable code, not unfolded until a timeout
+/--
+error: alkahest_check [E-LEAN-001]: unfolding `alkahestTestDouble` would exceed 256 unfoldings
+-/
+#guard_msgs (substring := true) in
+example (x : ℝ) : alkahestTestDouble 30 x = 1073741824 * x := by
+  alkahest_check
+
+-- so is a deep recursion at a large literal argument
+/--
+error: alkahest_check [E-LEAN-001]: unfolding `alkahestTestPow` would exceed 256 unfoldings
+-/
+#guard_msgs (substring := true) in
+example (x : ℝ) : alkahestTestPow 3000 x = x * alkahestTestPow 2999 x := by
+  alkahest_check

@@ -37,7 +37,13 @@ functions `Real.exp`, `Real.log`, `Real.sin`, `Real.cos`, `Real.tan`,
 `x ^ ((1 : ℝ) / q)` (`Real.rpow` with a numeral `q`, the kernel's `x^(1/q)`,
 differentiable for `x > 0`). A function defined in the file being checked
 (`def f (x : ℝ) : ℝ := …`) is unfolded, so goals may name it
-(`HasDerivAt f (…) x`); library constants are not unfolded. A goal stated
+(`HasDerivAt f (…) x`); library constants are not unfolded. A recursive
+definition is unfolded only where its pattern match reduces: at a literal
+argument (`f 3 x`) or a successor (`f (n + 1) x`, one step); `f n x` stays an
+opaque atom, and a definition by well-founded recursion is not unfolded. At
+most `alkahest.maxUnfold` (default 256) definitions are unfolded per goal; past
+that, the tactic stops with `E-LEAN-001` instead of unfolding a large or
+exponentially growing recursion until Lean's heartbeat limit. A goal stated
 with binders (`∀ x : ℝ, 0 < x → HasDerivAt …`) is introduced first, and its
 hypotheses become side conditions. In an equation, any other subterm (`f t`
 for an opaque `f`, `x ^ (2/3 : ℝ)`, `n : ℕ` cast to `ℝ`) is treated as an

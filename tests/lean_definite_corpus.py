@@ -22,8 +22,8 @@ Integrable endpoint singularities (``∫₀¹ log x``) are certified by
 ``defint_open_sound`` and improper integrals over ``(a, ∞)`` by
 ``defint_top_sound``. Interior singularities, non-integrable endpoint
 singularities and divergent improper integrals are listed in ``REFUSED`` and
-must not be certified by the kernel. The script fails when too
-few integrals are certified, or when the kernel certifies a refused one.
+must not be certified at all, in any mode. The script fails when too few
+integrals are certified, or when any certificate is emitted for a refused one.
 """
 
 import argparse
@@ -123,6 +123,10 @@ REFUSED = [
     ("1/x^2", "0", "1"),
     ("1/x", "1", "oo"),
     ("exp(x)", "0", "oo"),
+    # symbolic endpoints around a pole: `integrate` answers (`-2/y`), but the
+    # integral diverges for every `y`, so no certificate may be emitted
+    ("1/x^2", "-y", "y"),
+    ("1/x^4", "-y", "y"),
 ]
 
 # Below this many certificates the emitter is considered broken.
@@ -171,8 +175,14 @@ def main():
         paths[path] = paths.get(path, 0) + 1
         n += 1
     for case, r in results(REFUSED):
-        if r is not None and r.certificate_status["path"] in ("kernel", "kernel_native"):
-            raise SystemExit(f"{case}: the kernel certified an improper or singular integral")
+        # Whatever the mode: neither the kernel nor the tactic fallback may emit a
+        # certificate for one of these (checking only the kernel path let a tactic
+        # certificate of a divergent integral through unnoticed).
+        if r is not None and r.certificate is not None:
+            raise SystemExit(
+                f"{case}: a certificate was emitted for an improper or singular integral "
+                f"(path {r.certificate_status['path']!r})"
+            )
     print(f"wrote {n} definite-integral certificates to {args.output} (by path: {paths})")
     for case, why in withheld:
         print(f"  withheld: {case}  ({why})")

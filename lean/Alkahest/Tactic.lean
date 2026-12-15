@@ -41,6 +41,13 @@ register_option alkahest.oracle : String := {
     It reads one JSON query on stdin and prints one JSON answer. Empty (the default): no oracle."
 }
 
+register_option alkahest.maxUnfold : Nat := {
+  defValue := 256
+  descr := "How many times `alkahest_check` may unfold definitions of the file being checked \
+    while reifying one goal. A recursive definition is unfolded only where its argument is a \
+    literal (`f 3 x`); past this many unfoldings the tactic stops with error E-LEAN-001."
+}
+
 namespace Alkahest.Kernel
 
 open Lean Meta Elab Tactic
@@ -172,12 +179,21 @@ def autoWitness (es : List AExpr) : Witness :=
 /-! ### Reification -/
 
 
-/-- Reification state: the atoms, i.e. the entries of the variable list `ρ`. -/
-abbrev ReifyM := StateRefT (Array Expr) MetaM
+/-- Reification state: the atoms, i.e. the entries of the variable list `ρ`, and (inner
+state) how many definitions have been unfolded so far. -/
+abbrev ReifyM := StateRefT (Array Expr) (StateRefT Nat MetaM)
+
+/-- Run a reification from no atoms and no unfoldings. -/
+def ReifyM.run' {α : Type} (x : ReifyM α) : MetaM (α × Array Expr) :=
+  (StateRefT'.run x #[]).run' 0
+
+/-- The stable code of the unfolding-budget refusal (a Lean-side code, listed with the
+`E-LEAN-*` row of `docs/mdbook/src/errors.md`). -/
+def unfoldBudgetCode : String := "E-LEAN-001"
 
 /-- The index of an atom, compared up to reducible defeq, added if new. -/
 def atomIndex (e : Expr) : ReifyM Nat := do
-  let as ← get
+  let as ← getThe (Array Expr)
   for h : i in [:as.size] do
     if ← withReducible (isDefEq as[i] e) then return i
   set (as.push e)
@@ -238,8 +254,23 @@ partial def reify (e : Expr) : ReifyM AExpr := do
         return .app f (← reify (e.getArg! 0))
     -- A definition of the file being checked (a user's `def f (x : ℝ) := …`) is unfolded, so
     -- goals may be stated about named functions; library constants stay atoms.
+    -- `unfoldDefinition?` unfolds a structurally recursive definition one step, and only
+    -- where its match reduces (`f 3 x`, `f (n + 1) x`; `f n x` stays an atom); definitions
+    -- by well-founded recursion are irreducible and stay atoms. Each unfolding counts
+    -- against `alkahest.maxUnfold`, so a recursion at a large argument, or one whose
+    -- unfolding grows exponentially (`f (n+1) x = f n x + f n x`), is refused (E-LEAN-001)
+    -- rather than unfolded without end. Nothing here is trusted: the closing `isDefEq` of
+    -- the kernel's statement against the goal, and the kernel itself, re-check the unfolding.
     if (← getEnv).getModuleIdxFor? c |>.isNone then
       if let some e' ← unfoldDefinition? e then
+        let n ← getThe Nat
+        let budget := alkahest.maxUnfold.get (← getOptions)
+        if n ≥ budget then
+          throwError "alkahest_check [{unfoldBudgetCode}]: unfolding `{c}` would exceed \
+            {budget} unfoldings of definitions of this file (`set_option alkahest.maxUnfold`). \
+            A recursive definition at a large literal argument, or one whose unfolding grows \
+            exponentially, is not reified; state the goal about a closed form instead."
+        modifyThe Nat (· + 1)
         return ← reify e'.headBeta
   return .var (← atomIndex e)
 
@@ -307,7 +338,7 @@ def reifyFun (fn : Expr) : ReifyM AExpr := do
     let y := ys[0]!
     set #[y]
     let a ← reify body
-    let as ← get
+    let as ← getThe (Array Expr)
     for h : i in [1:as.size] do
       if as[i].containsFVar y.fvarId! then
         throwError "alkahest_check: the subterm{indentExpr as[i]}\ndepends on the variable \
@@ -350,9 +381,9 @@ def reifyHyps : ReifyM (List (Cond × Expr)) := do
 /-- Reify the goal and the hypotheses (hypotheses may append atoms). -/
 def reifyGoal (g : MVarId) : MetaM Reified := g.withContext do
   let t ← whnfR (← instantiateMVars (← g.getType))
-  let (((kind, lhs, rhs), hyps), atoms) ← (do
+  let (((kind, lhs, rhs), hyps), atoms) ← ReifyM.run' (do
     let k ← reifyTarget t
-    return (k, ← reifyHyps)).run #[]
+    return (k, ← reifyHyps))
   return { kind, lhs, rhs, atoms, hyps }
 
 /-! ### Building the proof -/
