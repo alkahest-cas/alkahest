@@ -108,12 +108,19 @@ def _num(c: Any) -> _Num | None:
         f = c.as_fraction()
         if f is not None:
             return _Num(f)
-        # r·√2 or r·√3 (one term)
-        if len(c.terms) == 1:
-            r, mono = c.terms[0]
-            if len(mono) == 1 and mono[0][1] == 1 and mono[0][0] in ("sqrt2", "sqrt3"):
-                return _Num(0, r, 2 if mono[0][0] == "sqrt2" else 3)
-        return None
+        # r₀ + r₁·√2 or r₀ + r₁·√3
+        out = _Num(0)
+        for r, mono in c.terms:
+            if not mono:
+                t = _Num(r)
+            elif len(mono) == 1 and mono[0][1] == 1 and mono[0][0] in ("sqrt2", "sqrt3"):
+                t = _Num(0, r, 2 if mono[0][0] == "sqrt2" else 3)
+            else:
+                return None
+            out = out + t
+            if out is None:
+                return None
+        return out
     if isinstance(c, (int, Fraction)):
         return _Num(c)
     return None

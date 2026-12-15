@@ -90,7 +90,7 @@ def test_exponent_one_is_only_a_sector_solution():
     assert conds["boundary"] == "proved"
 
 
-@pytest.mark.parametrize(("n", "d"), [(3, 1), (5, 3)])
+@pytest.mark.parametrize(("n", "d"), [(2, 1), (3, 1), (5, 3), (7, 1)])
 def test_oscillators_physical_and_sign_flipped_modes(n, d):
     s = (n + 1) ** 0.5
     w_pair = (1 - s) / (2 * n)
@@ -102,6 +102,16 @@ def test_oscillators_physical_and_sign_flipped_modes(n, d):
     st, conds = _status(bad)
     assert st == "identity_verified"
     assert conds["boundary"] == "refuted"
+
+
+def test_exact_constants_read_as_surds():
+    from alkahest._fex_finalize import Const
+    from alkahest._fex_many_body_conditions import _num
+
+    # 1/4 − √3/4 (N = 2 oscillators) is a two-term Const over the snapping basis
+    c = Const(((Fraction(1, 4), ()), (Fraction(-1, 4), (("sqrt3", 1),))))
+    assert _num(c).sign() < 0
+    assert _num(Const(((Fraction(1), (("pi", 1),)),))) is None  # π: not read
 
 
 def test_exact_quadratic_surd_signs():
