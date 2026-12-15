@@ -347,6 +347,91 @@ def _root_leaves(shape: str, e: list[int], binary: list[str]) -> list[tuple[int,
     return out if go(root, 1) else None
 
 
+def leaf_signature(out: dict) -> tuple[tuple, list]:
+    """The pooled leaves ``((kind, phi), …)`` of a ``finalize_many_body``
+    result whose skeleton is a ``+``/``−`` tree of leaves, sorted, with their
+    exact signed weights (constant leaves dropped). Raises ``E-FEX-009``
+    otherwise."""
+    from .fex import Template
+
+    n_p, dd_p = out["particles"]
+    t = Template(out["shape"], out["unary"], out["binary"], particles=(n_p, dd_p))
+    lv = _root_leaves(out["shape"], out["e"], out["binary"])
+    if lv is None:
+        raise _err("the skeleton is not a sum of leaves")
+    sig = []
+    weights = []
+    for slot, sign in lv:
+        kind = t.leaf_kinds[slot]
+        phi = out["unary"][out["e"][slot]]
+        if kind in (None, "L"):
+            raise _err("a coordinate leaf L does not lift to symbolic N")
+        if phi in ("0", "1"):
+            continue  # a constant: normalisation of ψ
+        w = out["params_exact"][t.param_offsets[slot]]
+        if w is None:
+            raise _err("a leaf weight is not exact")
+        sig.append((kind, phi))
+        weights.append(w if sign > 0 else _negate(w))
+    order = sorted(range(len(sig)), key=lambda k: sig[k])
+    return tuple(sig[k] for k in order), [weights[k] for k in order]
+
+
+def symbolic_system(signature: tuple, weights: list, prob: Any, x: Any, N: Any, dd: int) -> tuple:
+    """``(ψ, V)`` in symbolic-``N`` form: ``ψ`` the product over the pooled
+    leaves ``signature`` with the given weight expressions (a Jastrow
+    product for ``P[log]``, ``exp(w Σ φ)`` otherwise), ``V`` from the
+    problem's one-body and pair functions of ``r``."""
+    from . import experimental as akx
+    from ._fex_finalize import _unary
+    from ._fex_many_body import exact_expr
+
+    pool = prob.jet.pool
+    i, j, m = pool.symbol("i"), pool.symbol("j"), pool.symbol("m")
+
+    def coord(p: Any, c: int) -> Any:
+        return akx.particle(x, p) if dd == 1 else akx.particle(x, p, c + 1)
+
+    def dist(a: Any, b: Any | None, squared: bool) -> Any:
+        if dd == 1:
+            d = coord(a, 0) - coord(b, 0) if b is not None else coord(a, 0)
+            return d**2 if squared else _ak.abs(d)
+        s = None
+        for c in range(dd):
+            d = coord(a, c) - coord(b, c) if b is not None else coord(a, c)
+            s = d**2 if s is None else s + d**2
+        return s if squared else _ak.sqrt(s)
+
+    psi = None
+    for (kind, phi), w in zip(signature, weights):
+        pair = kind in ("P", "P2")
+        sq = kind in ("R2", "P2")
+        if pair and phi == "log":
+            factor = akx.pair_product(dist(i, j, sq) ** w, i, j, N)
+        else:
+            arg = dist(i, j, sq) if pair else dist(m, None, sq)
+            body = _unary(phi, arg, pool)
+            total = akx.pair_sum(body, i, j, N) if pair else akx.Sum(body, m, 1, N)
+            factor = _ak.exp(w * total)
+        psi = factor if psi is None else psi * factor
+    if psi is None:
+        raise _err("the wave function is constant")
+    # the potential, from the problem's one-body / pair functions of r
+    # (r = |x_i − x_j| in D = 1, √(Σ_c (x_ic − x_jc)²) otherwise)
+    mb = prob.spec["many_body"]
+    r = mb["r"]
+    V = pool.integer(0)
+    if mb["one_body"] is not None:
+        f1 = exact_expr(mb["one_body"], pool)
+        V = V + akx.Sum(_ak.subs(f1, {r: dist(m, None, False)}), m, 1, N)
+    if mb["pair"] is not None:
+        f2 = exact_expr(mb["pair"], pool)
+        V = V + akx.pair_sum(_ak.subs(f2, {r: dist(i, j, False)}), i, j, N)
+    if mb.get("extra") is not None:
+        raise _err("an extra potential term does not lift to symbolic N")
+    return psi, V
+
+
 def lift_many_body(results: list[tuple[Any, dict]], *, concrete: tuple = (2, 3, 4)) -> dict:
     """Lift ``[(problem, finalize_many_body output), …]`` (one skeleton,
     several ``N``) to symbolic ``N`` and prove it with
@@ -362,13 +447,12 @@ def lift_many_body(results: list[tuple[Any, dict]], *, concrete: tuple = (2, 3, 
     try:
         from . import experimental as akx
 
-        pair_sum = akx.pair_sum
         verify = akx.verify_many_body
+        akx.pair_sum  # noqa: B018  (the symbolic-N pair-sum layer is present)
     except (ImportError, AttributeError) as exc:
         raise _err(f"the symbolic-N pair-sum layer is not available ({exc})") from None
     if len(results) < 2:
         raise _err("need results at two or more N")
-    from .fex import Template
 
     # Each result as its pooled leaves with signed weights: a `+` and a `−`
     # tree with the sign absorbed in the weight are the same function.
@@ -378,27 +462,7 @@ def lift_many_body(results: list[tuple[Any, dict]], *, concrete: tuple = (2, 3, 
         if not out.get("exact") or out.get("energy") is None:
             raise _err("a result is not exact (finalize_many_body did not prove it)")
         n_p, dd_p = out["particles"]
-        t = Template(out["shape"], out["unary"], out["binary"], particles=(n_p, dd_p))
-        lv = _root_leaves(out["shape"], out["e"], out["binary"])
-        if lv is None:
-            raise _err("the skeleton is not a sum of leaves")
-        sig = []
-        weights = []
-        for slot, sign in lv:
-            kind = t.leaf_kinds[slot]
-            phi = out["unary"][out["e"][slot]]
-            if kind in (None, "L"):
-                raise _err("a coordinate leaf L does not lift to symbolic N")
-            if phi in ("0", "1"):
-                continue  # a constant: normalisation of ψ
-            w = out["params_exact"][t.param_offsets[slot]]
-            if w is None:
-                raise _err("a leaf weight is not exact")
-            sig.append((kind, phi))
-            weights.append(w if sign > 0 else _negate(w))
-        order = sorted(range(len(sig)), key=lambda k: sig[k])
-        sig = tuple(sig[k] for k in order)
-        weights = [weights[k] for k in order]
+        sig, weights = leaf_signature(out)
         if signature is None:
             signature = sig
         elif sig != signature:
@@ -412,7 +476,6 @@ def lift_many_body(results: list[tuple[Any, dict]], *, concrete: tuple = (2, 3, 
     pool = prob0.jet.pool
     x = pool.symbol("x")
     N = pool.symbol("N")
-    i, j, m = pool.symbol("i"), pool.symbol("j"), pool.symbol("m")
     families: dict[str, Any] = {}
 
     def fam_of(name: str, vals: dict[int, Any]) -> Any:
@@ -422,51 +485,11 @@ def lift_many_body(results: list[tuple[Any, dict]], *, concrete: tuple = (2, 3, 
         families[name] = f
         return family_expr(f, N, pool, sorted(vals))
 
-    def coord(p: Any, c: int) -> Any:
-        return akx.particle(x, p) if dd == 1 else akx.particle(x, p, c + 1)
-
-    def dist(a: Any, b: Any | None, squared: bool) -> Any:
-        if dd == 1:
-            d = coord(a, 0) - coord(b, 0) if b is not None else coord(a, 0)
-            return d**2 if squared else _ak.abs(d)
-        s = None
-        for c in range(dd):
-            d = coord(a, c) - coord(b, c) if b is not None else coord(a, c)
-            s = d**2 if s is None else s + d**2
-        return s if squared else _ak.sqrt(s)
-
-    from ._fex_many_body import exact_expr
-
-    psi = None
-    for k, (kind, phi) in enumerate(signature or ()):
-        w = fam_of(f"{kind}[{phi}] weight", {n: v["weights"][k] for n, v in per_n.items()})
-        pair = kind in ("P", "P2")
-        sq = kind in ("R2", "P2")
-        if pair and phi == "log":
-            factor = akx.pair_product(dist(i, j, sq) ** w, i, j, N)
-        else:
-            from ._fex_finalize import _unary
-
-            arg = dist(i, j, sq) if pair else dist(m, None, sq)
-            body = _unary(phi, arg, pool)
-            total = pair_sum(body, i, j, N) if pair else akx.Sum(body, m, 1, N)
-            factor = _ak.exp(w * total)
-        psi = factor if psi is None else psi * factor
-    if psi is None:
-        raise _err("the wave function is constant")
-    # the potential, from the problem's one-body / pair functions of r
-    # (r = |x_i − x_j| in D = 1, √(Σ_c (x_ic − x_jc)²) otherwise)
-    mb = prob0.spec["many_body"]
-    r = mb["r"]
-    V = pool.integer(0)
-    if mb["one_body"] is not None:
-        f1 = exact_expr(mb["one_body"], pool)
-        V = V + akx.Sum(_ak.subs(f1, {r: dist(m, None, False)}), m, 1, N)
-    if mb["pair"] is not None:
-        f2 = exact_expr(mb["pair"], pool)
-        V = V + pair_sum(_ak.subs(f2, {r: dist(i, j, False)}), i, j, N)
-    if mb.get("extra") is not None:
-        raise _err("an extra potential term does not lift to symbolic N")
+    weights = [
+        fam_of(f"{kind}[{phi}] weight", {n: v["weights"][k] for n, v in per_n.items()})
+        for k, (kind, phi) in enumerate(signature or ())
+    ]
+    psi, V = symbolic_system(signature or (), weights, prob0, x, N, dd)
     from ._fex_many_body import _snap
 
     energy = fam_of("energy", {n: _snap_back(v["out"]["energy"], _snap) for n, v in per_n.items()})

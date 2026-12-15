@@ -472,6 +472,8 @@ def finalize_many_body(
         # The energy is not snapped from the sample mean: the exact check
         # reduces −½(Δv + |∇v|²) + V to a constant, and that constant is E.
         ver = verify_log_form(expr, problem, None, verify_max_terms)
+        if ver.get("status") == "exactly_verified":
+            ver = _with_conditions(ver, out)
         out["verification"] = ver
         out["energy"] = ver.get("energy")
         if out["energy"] is not None:
@@ -481,6 +483,40 @@ def finalize_many_body(
     out["exact"] = bool(out["exact"] and out["energy"] is not None)
     out["seconds"] = time.perf_counter() - t0
     return out
+
+
+def _with_conditions(ver: dict, out: dict) -> dict:
+    """Attach the coincidence and boundary items to a proved identity, and
+    keep ``exactly_verified`` only when both are proved: otherwise the status
+    is ``identity_verified`` (``Hψ = Eψ`` holds away from coincidences) and
+    ``missing`` names what is not proved."""
+    from ._fex_many_body_conditions import fixed_n_conditions
+
+    conds = fixed_n_conditions(out)
+    missing = [
+        f"{c['kind']}: {c['status']}"
+        for c in conds
+        if c["status"] not in ("proved", "not_applicable")
+    ]
+    ver = dict(ver)
+    ver["conditions"] = conds
+    ver["missing"] = missing
+    ver["identity"] = "exactly_verified"
+    if missing:
+        ver["status"] = "identity_verified"
+        ver["verified"] = False
+        ver["domain"] = (
+            "H psi = E psi is proved away from the points where log psi is not smooth "
+            "(particle coincidences); psi is not proved to be an eigenfunction ("
+            + "; ".join(missing)
+            + ")"
+        )
+    else:
+        ver["domain"] = (
+            "H psi = E psi on all of R^(ND) as a distributional identity, and psi is "
+            "square-integrable: an eigenfunction"
+        )
+    return ver
 
 
 def exact_expr(v: Any, pool: Any, notes: list | None = None) -> Any:
