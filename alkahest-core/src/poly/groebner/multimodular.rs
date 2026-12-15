@@ -673,7 +673,11 @@ pub(crate) fn run_jobs<T: Send, R: Send>(
             let out: Vec<R> = jobs.into_par_iter().map(|job| ctx.run(|| f(job))).collect();
             // Charges the workers' steps and records a trip one of them hit.
             drop(ctx);
-            if crate::budget::interrupt_pending() {
+            // Each worker checked the step limit against the count at the
+            // capture, so together they can pass it with no worker tripping:
+            // poll once more now that their steps are charged (a no-op when
+            // nothing is armed — the caller's next `check` sees the count).
+            if crate::budget::interrupted() {
                 return Err(());
             }
             return Ok(out);
@@ -1644,6 +1648,22 @@ pub(crate) fn fglm_lex_general(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Two jobs that each stay under the step limit counted from the capture,
+    /// but not together: the batch must not be accepted (review of #638).
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn jobs_that_pass_the_limit_together_are_interrupted() {
+        use crate::budget::{self, Budget};
+        let _budget = budget::enter(Budget::new().with_max_steps(3));
+        let _armed = budget::arm();
+        let out = run_jobs(vec![0, 1], |_| {
+            budget::check().unwrap();
+            budget::check().unwrap();
+        });
+        assert!(out.is_err(), "4 steps against a limit of 3 were accepted");
+        assert!(budget::interrupt_pending());
+    }
 
     #[test]
     fn rational_reconstruction_recovers_small_fractions() {

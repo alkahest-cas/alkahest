@@ -80,6 +80,11 @@ const JAC_SEG: usize = 4096;
 /// program's kernels (and everything else that uses Rayon inside `f`) run on
 /// that many threads. Without the `parallel` feature, or if the pool cannot
 /// be built, `f` runs on the calling thread.
+///
+/// `f` itself runs on one of the new pool's workers, so it is entered under
+/// the caller's [`crate::thread_context::ThreadContext`]: the active budget
+/// and `assuming(...)` reach it as they would on the calling thread, and the
+/// steps it spends are charged back to the caller's budget.
 pub fn with_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
     #[cfg(feature = "parallel")]
     {
@@ -87,7 +92,9 @@ pub fn with_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R 
             .num_threads(threads.max(1))
             .build()
         {
-            return pool.install(f);
+            let ctx = crate::thread_context::ThreadContext::capture();
+            let ctx = &ctx;
+            return pool.install(move || ctx.run(f));
         }
     }
     let _ = threads;

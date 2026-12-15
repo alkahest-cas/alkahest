@@ -766,3 +766,44 @@ fn bdf_reports_an_index_two_dae_as_a_typed_error() {
     assert!(matches!(e, MolError::DaeIndex(_)), "{e:?}");
     assert!(e.to_string().contains("index > 1"), "{e}");
 }
+
+/// `with_threads` runs its closure on a worker of a new pool, whose
+/// thread-locals start empty: the caller's budget and `assuming(...)` must be
+/// carried there, and the steps spent there charged back.
+#[cfg(feature = "parallel")]
+#[test]
+fn with_threads_carries_the_budget_and_the_assumptions() {
+    use crate::budget::{self, Budget};
+    use crate::kernel::expr::PredicateKind;
+    use crate::simplify::assumptions::{
+        ambient_assumptions_active, enter_assumptions, AssumptionContext,
+    };
+    let pool = ExprPool::new();
+    let x = pool.symbol("x", Domain::Real);
+    let mut ctx = AssumptionContext::new();
+    ctx.refine(
+        pool.predicate(PredicateKind::Gt, vec![x, pool.integer(0_i32)]),
+        &pool,
+    )
+    .unwrap();
+    let _scope = enter_assumptions(&ctx, &pool);
+    let _budget = budget::enter(Budget::new().with_max_steps(10));
+    let pool_ref = &pool;
+    let (active, assumed) = with_threads(2, || {
+        (budget::is_active(), ambient_assumptions_active(pool_ref))
+    });
+    assert!(active, "the pool worker ran unbudgeted");
+    assert!(assumed, "the pool worker lost the ambient assumptions");
+    with_threads(2, || {
+        for _ in 0..8 {
+            budget::check().unwrap();
+        }
+    });
+    // 8 spent on the worker, so the 3rd step here passes the limit of 10.
+    assert!(budget::check().is_ok());
+    assert!(budget::check().is_ok());
+    assert!(
+        budget::check().is_err(),
+        "the worker's steps were not charged back"
+    );
+}
