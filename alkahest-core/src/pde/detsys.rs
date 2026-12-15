@@ -74,6 +74,10 @@ pub(crate) struct DetSys {
     /// integrability condition reduces to zero.
     pub passive: bool,
     normalized: Vec<bool>,
+    /// A coefficient's parameter content could not be computed and the
+    /// coefficient was treated as non-zero without a case split: the
+    /// branch is then not complete (`run` records it).
+    undecided_nonzero: std::cell::Cell<bool>,
 }
 
 enum Nz {
@@ -207,6 +211,13 @@ pub(crate) fn canon_powers(e: ExprId, pool: &ExprPool) -> ExprId {
             if !is_sym || is_number(exp, pool) {
                 return pool.pow(b, canon_powers(exp, pool));
             }
+            // The exponent expanded, so that `2(m − 1)`, `m − 1` and
+            // `(m − 1) + 1` all come apart into the same numeric and
+            // symbolic parts (`z^(2(m−1))` → `z^(−2)·(z^m)²`).
+            let exp = crate::simplify::engine::simplify_expanded(exp, pool).value;
+            if is_number(exp, pool) {
+                return pool.pow(b, exp);
+            }
             let terms = match pool.get(exp) {
                 ExprData::Add(xs) => xs,
                 _ => vec![exp],
@@ -326,6 +337,7 @@ impl DetSys {
             steps: Vec::new(),
             passive: true,
             normalized: Vec::new(),
+            undecided_nonzero: std::cell::Cell::new(false),
         }
     }
 
@@ -590,6 +602,9 @@ impl DetSys {
         let Ok((rf, gens)) =
             crate::poly::cancel::rational_over_generators(canon_powers(c, pool), vec![], pool)
         else {
+            // Its parameter content is unknown: it is used as non-zero, but
+            // the branch can no longer claim to cover every parameter value.
+            self.undecided_nonzero.set(true);
             return Nz::Yes;
         };
         let var_dep: Vec<bool> = gens
@@ -621,7 +636,10 @@ impl DetSys {
                 None => p,
                 Some(q) => match q.gcd(&p) {
                     Some(r) => r,
-                    None => return Nz::Yes,
+                    None => {
+                        self.undecided_nonzero.set(true);
+                        return Nz::Yes;
+                    }
                 },
             });
         }
@@ -774,6 +792,20 @@ impl DetSys {
         // Independence of the monomials in the dependent generators.
         let mut fams: Vec<String> = Vec::new();
         let mut ok = true;
+        // Two powers of `z` with different symbolic exponents (`z^m` and
+        // `z^(m−1)`, `z^(m/2)`, `z^n`) are not independent in general:
+        // `z^m = z·z^(m−1)`.  The monomials are then not proven independent
+        // (and the special values of a second exponent are not tracked).
+        let sym_pows: BTreeSet<ExprId> = dep
+            .iter()
+            .filter_map(|&g| match pool.get(gens[g]) {
+                ExprData::Pow { base, exp } if base == z && !is_number(exp, pool) => Some(exp),
+                _ => None,
+            })
+            .collect();
+        if sym_pows.len() > 1 {
+            ok = false;
+        }
         let mut trig: Option<(usize, usize)> = None; // (sin idx, cos idx)
         let mut sym_pow: Option<(usize, ExprId)> = None;
         for &g in &dep {
@@ -939,10 +971,11 @@ impl DetSys {
             if support.len() > 1 && !mixed {
                 continue;
             }
-            if !self.depends_on_vars(c, pool) {
-                if let Nz::Split(f) = self.nonzero_kind(c, pool) {
-                    return Step::Branch(f);
-                }
+            // `c·∂^α f = 0` gives `∂^α f = 0` only where `c ≢ 0`: a
+            // parameter factor of `c` (also of one that depends on the
+            // variables, `(m + 1)·u^m`) forces a case split.
+            if let Nz::Split(f) = self.nonzero_kind(c, pool) {
+                return Step::Branch(f);
             }
             self.eqs.remove(i);
             self.normalized.remove(i);
@@ -1404,6 +1437,17 @@ impl DetSys {
 
     /// The loop; `Some(f)` asks for a case split on the parameter factor `f`.
     fn run(&mut self, pool: &ExprPool) -> Option<ExprId> {
+        let r = self.run_steps(pool);
+        if self.undecided_nonzero.get() {
+            self.complete = false;
+            self.note(
+                "a coefficient was assumed non-zero without deciding its parameter content",
+            );
+        }
+        r
+    }
+
+    fn run_steps(&mut self, pool: &ExprPool) -> Option<ExprId> {
         for _ in 0..MAX_STEPS {
             if crate::budget::tripped().is_some() {
                 self.complete = false;
@@ -1445,10 +1489,17 @@ impl DetSys {
                 Step::Branch(f) => return Some(f),
                 Step::None => {}
             }
-            break;
+            // Fixed point: nothing applies and the completion is closed.
+            // Residual equations are reported by the caller (they may be
+            // the superposition part of a linear equation, which is
+            // complete).
+            return None;
         }
-        // Residual equations are reported by the caller (they may be the
-        // superposition part of a linear equation, which is complete).
+        // The step budget ran out before a fixed point: what is left was
+        // not reduced to a completed system.
+        self.complete = false;
+        self.passive = false;
+        self.note("the solver's step budget was exhausted before a fixed point");
         None
     }
 
