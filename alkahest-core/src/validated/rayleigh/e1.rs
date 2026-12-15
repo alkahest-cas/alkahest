@@ -6,7 +6,8 @@
 //! positive coefficients in radial variables, which are positive) and uses
 //! the known spectrum of the remaining harmonic or hydrogenic operator.
 
-use super::poly::{Parser, Poly};
+use super::exact_hylleraas::{exchange_symmetric, triangle_integral};
+use super::poly::{rpow, Parser, Poly};
 use super::{Coordinates, E1Bound, SpatialDomain, TrialProblem};
 use crate::ball::ArbBall;
 use crate::kernel::ExprPool;
@@ -154,6 +155,9 @@ pub(crate) fn derive_e1(pool: &ExprPool, problem: &TrialProblem, prec: u32) -> O
                     return None;
                 }
             }
+            if let Some(b) = bazley_helium(pool, problem, &v, &z1, &z2, &c0, prec) {
+                return Some(b);
+            }
             let a1 = Rational::from(&z1 * &z1);
             let a2 = Rational::from(&z2 * &z2);
             let s1 = Rational::from(&a1 / 8u32) + Rational::from(&a2 / 2u32);
@@ -169,4 +173,239 @@ pub(crate) fn derive_e1(pool: &ExprPool, problem: &TrialProblem, prec: u32) -> O
             })
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Bazley's intermediate problem for helium-like Hylleraas problems
+// ---------------------------------------------------------------------------
+//
+// H = H₀ + B with H₀ = −(1/2m)(Δ₁ + Δ₂) − Z/r₁ − Z/r₂ + c₀ and B = c/r₁₂ (+
+// terms ≥ 0, dropped: that only lowers H). For a positive operator B and
+// p_i = B^{−1} u_i, the B-orthogonal projection Q onto span{p_i} gives
+// B ≥ B Q (Aronszajn; Bazley's "special choice"), and
+//
+//   B Q f = Σ_ij u_i (G^{−1})_ij ⟨u_j, f⟩,   G_ij = ⟨u_i, B^{−1} u_j⟩ = ⟨u_i, r₁₂ u_j⟩ / c.
+//
+// With u_i eigenfunctions of H₀, H₀ + B Q leaves span{u_i} and its orthogonal
+// complement invariant; on the span it is diag(e) + G^{−1} (orthonormal u),
+// on the complement it is H₀. So, on the sector of exchange-symmetric
+// L = 0 (natural-parity) functions of (r₁, r₂, r₁₂) — invariant under H, H₀
+// and B Q because every u_i lies in it — min–max gives
+//
+//   λ₂(H) ≥ λ₂(H₀ + B Q) = second smallest of eig(diag(e) + G^{−1}) ∪ {e_{K+1}},
+//
+// where u_1 … u_K are the symmetrised 1s·ns products (the only eigenvalues of
+// H₀ in this sector below its essential spectrum [c₀ − mZ²/2, ∞) are
+// e_n = c₀ − (mZ²/2)(1 + 1/n²), each simple). The count of eigenvalues
+// below t is the inertia of the congruent rational matrix
+// diag((e_i − t)/N_i) + G_v^{−1} (unnormalised u_i = v_i/√N_i), decided by
+// exact LDLᵀ — no floating point anywhere.
+//
+// Source: N. W. Bazley, "Lower bounds for eigenvalues with application to
+// the helium atom", Proc. Natl. Acad. Sci. USA 45, 850 (1959) and Phys. Rev.
+// 120, 144 (1960); A. Weinstein and W. Stenger, "Methods of Intermediate
+// Problems for Eigenvalues" (Academic Press, 1972), ch. 4.
+
+/// Number of 1s·ns functions kept in the intermediate problem.
+const BAZLEY_K: u32 = 4;
+
+/// The unnormalised hydrogenic radial function `R_{n0}` for `m Z`:
+/// `L^{(1)}_{n−1}(2 m Z r/n) e^{−m Z r/n}` as (polynomial in r, exponent).
+fn hydrogenic_s(n: u32, mz: &Rational) -> (Vec<Rational>, Rational) {
+    let rho = (2 * mz.clone()) / Rational::from(n);
+    let mut coefs = Vec::new();
+    for k in 0..n {
+        let c = Rational::from(Integer::binomial_u(n, k + 1))
+            / Rational::from(Integer::from(Integer::factorial(k)))
+            * rpow(&rho, k);
+        coefs.push(if k % 2 == 0 { c } else { -c });
+    }
+    (coefs, Rational::from(mz / n))
+}
+
+/// `v_n` as terms `(P(r₁, r₂, r₁₂), a, b)` meaning `P e^{−a r₁ − b r₂}`.
+fn sym_product(n: u32, mz: &Rational) -> Vec<(Poly, Rational, Rational)> {
+    let (p1, a1) = hydrogenic_s(1, mz);
+    let (pn, an) = hydrogenic_s(n, mz);
+    let prod = |pa: &[Rational], pb: &[Rational]| -> Poly {
+        let mut out = Poly::zero(3);
+        for (i, x) in pa.iter().enumerate() {
+            for (j, y) in pb.iter().enumerate() {
+                out.add_term(vec![i as i32, j as i32, 0], Rational::from(x * y));
+            }
+        }
+        out
+    };
+    if n == 1 {
+        return vec![(prod(&p1, &p1), a1.clone(), a1)];
+    }
+    vec![
+        (prod(&p1, &pn), a1.clone(), an.clone()),
+        (prod(&pn, &p1), an, a1),
+    ]
+}
+
+/// `⟨v, w·v'⟩` for term lists, `w` a polynomial weight.
+fn pair_integral(
+    v: &[(Poly, Rational, Rational)],
+    w: &Poly,
+    u: &[(Poly, Rational, Rational)],
+) -> Option<Rational> {
+    let mut acc = Rational::new();
+    for (p, a, b) in v {
+        for (q, c, d) in u {
+            let pq = p.mul(q).mul(w);
+            acc += triangle_integral(&pq, &Rational::from(a + c), &Rational::from(b + d))?;
+        }
+    }
+    Some(acc)
+}
+
+#[allow(clippy::needless_range_loop)]
+fn mat_inverse(m: &[Vec<Rational>]) -> Option<Vec<Vec<Rational>>> {
+    let n = m.len();
+    let mut a: Vec<Vec<Rational>> = m.to_vec();
+    let mut inv: Vec<Vec<Rational>> = (0..n)
+        .map(|i| (0..n).map(|j| Rational::from(u32::from(i == j))).collect())
+        .collect();
+    for col in 0..n {
+        let piv = (col..n).find(|&r| a[r][col] != 0)?;
+        a.swap(col, piv);
+        inv.swap(col, piv);
+        let d = a[col][col].clone();
+        for j in 0..n {
+            a[col][j] /= &d;
+            inv[col][j] /= &d;
+        }
+        for r in 0..n {
+            if r != col && a[r][col] != 0 {
+                let f = a[r][col].clone();
+                for j in 0..n {
+                    let x = Rational::from(&f * &a[col][j]);
+                    a[r][j] -= x;
+                    let y = Rational::from(&f * &inv[col][j]);
+                    inv[r][j] -= y;
+                }
+            }
+        }
+    }
+    Some(inv)
+}
+
+/// Number of negative eigenvalues of a symmetric rational matrix, by exact
+/// LDLᵀ without pivoting; `None` when a zero pivot appears.
+#[allow(clippy::needless_range_loop)]
+fn negative_inertia(m: &[Vec<Rational>]) -> Option<usize> {
+    let n = m.len();
+    let mut a: Vec<Vec<Rational>> = m.to_vec();
+    let mut neg = 0;
+    for k in 0..n {
+        let d = a[k][k].clone();
+        if d == 0 {
+            return None;
+        }
+        if d < 0 {
+            neg += 1;
+        }
+        for i in k + 1..n {
+            let f = Rational::from(&a[i][k] / &d);
+            for j in k + 1..n {
+                let x = Rational::from(&f * &a[k][j]);
+                a[i][j] -= x;
+            }
+        }
+    }
+    Some(neg)
+}
+
+fn bazley_helium(
+    pool: &ExprPool,
+    problem: &TrialProblem,
+    v: &Poly,
+    z1: &Rational,
+    z2: &Rational,
+    c0: &Rational,
+    prec: u32,
+) -> Option<E1Bound> {
+    if z1 != z2 {
+        return None;
+    }
+    let c = coef(v, &[0, 0, -1]);
+    if c <= 0 {
+        return None;
+    }
+    // ψ must lie in the exchange-symmetric sector the bound is about.
+    if !exchange_symmetric(pool, problem.psi, &problem.vars)? {
+        return None;
+    }
+    let m = &problem.mass;
+    let mz = Rational::from(m * z1);
+    let half_mz2 = Rational::from(&mz * z1) / 2u32;
+    let level = |n: u32| -> Rational {
+        c0.clone() - &half_mz2 * (Rational::from(1) + Rational::from((1, n * n)))
+    };
+    let k = BAZLEY_K as usize;
+    let vs: Vec<_> = (1..=BAZLEY_K).map(|n| sym_product(n, &mz)).collect();
+    let one = Poly::one(3);
+    let r12 = Poly::var(3, 2);
+    let mut norms = Vec::with_capacity(k);
+    let mut g = vec![vec![Rational::new(); k]; k];
+    for i in 0..k {
+        norms.push(pair_integral(&vs[i], &one, &vs[i])?);
+        for j in i..k {
+            let x = pair_integral(&vs[i], &r12, &vs[j])? / &c;
+            g[i][j] = x.clone();
+            g[j][i] = x;
+        }
+    }
+    // the v_i are eigenfunctions of H₀ with distinct eigenvalues: check
+    // their orthogonality exactly as a guard against a wrong basis.
+    for i in 0..k {
+        for j in i + 1..k {
+            if pair_integral(&vs[i], &one, &vs[j])? != 0 {
+                return None;
+            }
+        }
+    }
+    let ginv = mat_inverse(&g)?;
+    let energies: Vec<Rational> = (1..=BAZLEY_K).map(level).collect();
+    let cap = level(BAZLEY_K + 1);
+    // fewer than two eigenvalues of H₀ + BQ below t  ⇔  λ₂(H₀ + BQ) ≥ t
+    let below = |t: &Rational| -> Option<usize> {
+        let mut s = ginv.clone();
+        for i in 0..k {
+            s[i][i] += Rational::from(&energies[i] - t) / &norms[i];
+        }
+        let n = negative_inertia(&s)?;
+        Some(n + usize::from(cap < *t))
+    };
+    // λ₂ ≥ e₂ always (B Q ≥ 0); bisect upward on dyadic rationals.
+    let mut lo = level(2);
+    if below(&lo)? > 1 {
+        return None;
+    }
+    let mut hi = cap.clone();
+    let scale = Rational::from(Integer::from(Integer::u_pow_u(2, 48)));
+    for _ in 0..60 {
+        let mid = Rational::from(&lo + &hi) / 2u32;
+        // round down to a multiple of 2^-48 to keep the numbers small
+        let mid = Rational::from((Rational::from(&mid * &scale)).floor_ref()) / &scale;
+        if mid <= lo {
+            break;
+        }
+        match below(&mid) {
+            Some(n) if n <= 1 => lo = mid,
+            Some(_) => hi = mid,
+            // t is an eigenvalue of a leading minor: nudge
+            None => hi = mid,
+        }
+    }
+    Some(E1Bound {
+        value: ArbBall::from_rational(&lo, prec),
+        exact: Some(lo.clone()),
+        source: format!(
+            "derived by Bazley's intermediate problem (Phys. Rev. 120, 144 (1960); Weinstein & Stenger, Methods of Intermediate Problems, 1972): V >= {c0} - {z1}/r1 - {z1}/r2 + {c}/r12 (non-negative terms dropped), H >= H0 + B Q with B = {c}/r12 and Q the B-orthogonal projection onto r12 u_i for the {BAZLEY_K} lowest symmetrised 1s-ns hydrogenic products u_i; the second min-max level of H0 + B Q on exchange-symmetric L = 0 functions is >= {lo} (exact rational inertia count of a {BAZLEY_K}x{BAZLEY_K} pencil, with e_{} = {cap} as the next level of H0); psi is exchange-symmetric (checked)",
+            BAZLEY_K + 1
+        ),
+    })
 }

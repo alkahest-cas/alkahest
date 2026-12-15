@@ -333,7 +333,105 @@ fn check_vanishes(pool: &ExprPool, psi: ExprId, x: ExprId, at: f64) -> Result<()
     }
 }
 
+fn proven_zero(pool: &ExprPool, e: ExprId) -> bool {
+    is_literal_zero(pool, simp(pool, e))
+}
+
+/// Whether `f` is invariant under all rotations of `R^n`, `n ≥ 2`: every
+/// angular derivative `(x_i ∂_j − x_j ∂_i) f` must simplify to the literal
+/// `0`. (The rotation orbits are spheres, connected for `n ≥ 2`, so a
+/// function continuous off the origin with vanishing angular derivatives is
+/// constant on each sphere.) Anything short of a proof answers `false`.
+fn rotation_invariant(pool: &ExprPool, f: ExprId, vars: &[ExprId]) -> bool {
+    for i in 0..vars.len() {
+        for j in i + 1..vars.len() {
+            let (Ok(dj), Ok(di)) = (d(pool, f, vars[j]), d(pool, f, vars[i])) else {
+                return false;
+            };
+            let ang = pool.add(vec![
+                pool.mul(vec![vars[i], dj]),
+                pool.mul(vec![pool.integer(-1), vars[j], di]),
+            ]);
+            if !proven_zero(pool, ang) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The parity of `f` under `x → −x` (one coordinate), when it is proved:
+/// `Some(true)` even, `Some(false)` odd.
+fn reflection_parity(pool: &ExprPool, f: ExprId, x: ExprId) -> Option<bool> {
+    let mut m = HashMap::new();
+    m.insert(x, pool.mul(vec![pool.integer(-1), x]));
+    let g = subs(f, &m, pool);
+    let minus_f = pool.mul(vec![pool.integer(-1), f]);
+    if proven_zero(pool, pool.add(vec![g, minus_f])) {
+        return Some(true);
+    }
+    if proven_zero(pool, pool.add(vec![g, f])) {
+        return Some(false);
+    }
+    None
+}
+
+/// A rotation-invariant Cartesian problem on `R^n` (`n = 2, 3`) rewritten as
+/// the radial problem `ψ(r, 0, …, 0)` on `R^n`: the same Rayleigh quotient
+/// and `⟨H²⟩` (the surface factor `|S^{n−1}|` cancels), integrated in one
+/// dimension instead of `n`.
+fn radial_reduction(pool: &ExprPool, problem: &TrialProblem) -> Option<TrialProblem> {
+    let n = problem.vars.len();
+    if !(2..=3).contains(&n) || problem.domain != SpatialDomain::Whole {
+        return None;
+    }
+    if !rotation_invariant(pool, problem.psi, &problem.vars)
+        || !rotation_invariant(pool, problem.potential, &problem.vars)
+    {
+        return None;
+    }
+    let r = pool.symbol("r_radial_reduction", crate::kernel::Domain::Positive);
+    let mut m = HashMap::new();
+    m.insert(problem.vars[0], r);
+    for &x in &problem.vars[1..] {
+        m.insert(x, pool.integer(0));
+    }
+    let psi = simp(pool, subs(problem.psi, &m, pool));
+    let v = simp(pool, subs(problem.potential, &m, pool));
+    let mut out = problem.clone();
+    out.psi = psi;
+    out.potential = v;
+    out.vars = vec![r];
+    out.coords = Coordinates::Radial { dim: n as u32 };
+    Some(out)
+}
+
 pub(crate) fn quadrature(
+    pool: &ExprPool,
+    problem: &TrialProblem,
+    opts: &EnergyOptions,
+) -> Result<QuadParts> {
+    if let Some(radial) = radial_reduction(pool, problem) {
+        let mut parts = quadrature(pool, &radial, opts)?;
+        parts.log.insert(
+            0,
+            format!(
+                "psi and V are rotation invariant on R^{} (every angular derivative (x_i d_j - x_j d_i) simplifies to 0): reduced to the radial problem psi(r) = {} with measure r^{}",
+                problem.vars.len(),
+                pool.display(radial.psi),
+                problem.vars.len() - 1
+            ),
+        );
+        parts.assumptions.insert(
+            0,
+            "psi and V are continuous away from the origin, so vanishing angular derivatives make them functions of |x| alone; the certified (cut-off) trial is radial and is also a valid Cartesian trial".into(),
+        );
+        return Ok(parts);
+    }
+    quadrature_direct(pool, problem, opts)
+}
+
+fn quadrature_direct(
     pool: &ExprPool,
     problem: &TrialProblem,
     opts: &EnergyOptions,
@@ -402,6 +500,27 @@ pub(crate) fn quadrature(
                 ]);
                 exprs.push(pool.pow(hpsi, two));
             }
+            // Reflection symmetry: where psi has a proved parity in x_i and V
+            // is even in x_i, every integrand (psi^2, |grad psi|^2, V psi^2,
+            // (H psi)^2) is even in x_i, so a symmetric box can be halved.
+            let mut bx = bx;
+            let mut folds = 0u32;
+            for (i, &x) in vars.iter().enumerate() {
+                if bx[i].0 != -bx[i].1 {
+                    continue;
+                }
+                if reflection_parity(pool, psi, x).is_some()
+                    && reflection_parity(pool, vpot, x) == Some(true)
+                {
+                    bx[i].0 = 0.0;
+                    folds += 1;
+                }
+            }
+            if folds > 0 {
+                log.push(format!(
+                    "reflection symmetry: psi has a proved parity and V is even in {folds} coordinate(s), so the integrals are 2^{folds} times those over the half box {bx:?}"
+                ));
+            }
             let prec = opts.prec.min(256);
             let (vals, exhausted) = if n == 1 {
                 let mut out = Vec::new();
@@ -438,7 +557,8 @@ pub(crate) fn quadrature(
                         .into(),
                 );
             }
-            let mut it = vals.into_iter();
+            let fold = ArbBall::from_f64(2f64.powi(folds as i32), prec);
+            let mut it = vals.into_iter().map(|v| v * fold.clone());
             Ok(QuadParts {
                 norm: it.next().unwrap(),
                 kin: it.next().unwrap(),

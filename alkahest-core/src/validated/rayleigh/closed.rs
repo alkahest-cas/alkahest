@@ -18,6 +18,20 @@ pub(crate) enum Basis {
     Ln2,
     /// `π²`.
     PiSq,
+    /// `ln q` for a positive rational `q ≠ 1, 2` (`ln 2` is [`Basis::Ln2`]).
+    Ln(Rational),
+    /// The dilogarithm `Li₂(z)` for a rational `|z| < 1`, `z ≠ 0`.
+    Li2(Rational),
+    /// `e^κ/√det · 2√(p/π) · F_k(T)`: a Gaussian against a Coulomb `1/|u|`,
+    /// with the Boys function `F_k(T) = ∫₀¹ s^{2k} e^{−T s²} ds` (the common
+    /// `π^{n/2}` factored out as for [`Basis::Gauss`]).
+    Boys {
+        kappa: Rational,
+        det: Rational,
+        p: Rational,
+        k: u32,
+        t: Rational,
+    },
     /// `e^κ / √det` — a Gaussian normalisation with the common `π^{n/2}`
     /// factored out.
     Gauss { kappa: Rational, det: Rational },
@@ -60,6 +74,36 @@ impl Closed {
             r.add_term(b.clone(), Rational::from(c * q));
         }
         r
+    }
+
+    /// Add `q · ln(x)` for a positive rational `x`, normalising `ln 1 = 0`
+    /// and `ln 2` to [`Basis::Ln2`].
+    pub fn add_ln(&mut self, x: &Rational, q: Rational) {
+        debug_assert!(*x > 0);
+        if *x == 1 {
+            return;
+        }
+        if *x == 2 {
+            self.add_term(Basis::Ln2, q);
+        } else {
+            self.add_term(Basis::Ln(x.clone()), q);
+        }
+    }
+
+    /// Add `q · Li₂(z)` for a rational `|z| ≤ 1`, normalising `Li₂(0) = 0`,
+    /// `Li₂(1) = π²/6` and `Li₂(−1) = −π²/12`.
+    pub fn add_li2(&mut self, z: &Rational, q: Rational) {
+        if *z == 0 {
+            return;
+        }
+        if *z == 1 {
+            self.add_term(Basis::PiSq, q / 6u32);
+        } else if *z == -1 {
+            self.add_term(Basis::PiSq, -q / 12u32);
+        } else {
+            debug_assert!(Rational::from(z.abs_ref()) < 1);
+            self.add_term(Basis::Li2(z.clone()), q);
+        }
     }
 
     pub fn is_zero(&self) -> bool {
@@ -109,6 +153,26 @@ impl Closed {
                     (ArbBall::from_rational(kappa, prec).exp()
                         / ArbBall::from_rational(det, prec).sqrt()?)?
                 }
+                Basis::Ln(x) => ArbBall::from_rational(x, prec).log()?,
+                Basis::Boys {
+                    kappa,
+                    det,
+                    p,
+                    k,
+                    t,
+                } => {
+                    let g = (ArbBall::from_rational(kappa, prec).exp()
+                        / ArbBall::from_rational(det, prec).sqrt()?)?;
+                    let c = (ArbBall::from_rational(p, prec) / pi_ball(prec))?.sqrt()?
+                        * ArbBall::from_f64(2.0, prec);
+                    g * c * boys_ball(*k, t, prec)?
+                }
+                Basis::Li2(z) => {
+                    if Rational::from(z.abs_ref()) >= 1 {
+                        return None;
+                    }
+                    ArbBall::from_rational(z, prec).dilog()?
+                }
             };
             acc = acc + qb * bv;
         }
@@ -130,6 +194,15 @@ impl Closed {
                 Basis::SqrtPiOver(c) => write!(s, "({q})·√(π/({c}))"),
                 Basis::Ln2 => write!(s, "({q})·ln2"),
                 Basis::PiSq => write!(s, "({q})·π²"),
+                Basis::Ln(x) => write!(s, "({q})·ln({x})"),
+                Basis::Li2(z) => write!(s, "({q})·Li2({z})"),
+                Basis::Boys {
+                    kappa,
+                    det,
+                    p,
+                    k,
+                    t,
+                } => write!(s, "({q})·e^({kappa})/√({det})·2√(({p})/π)·F_{k}({t})"),
                 Basis::Gauss { kappa, det } => {
                     if *kappa == 0 && *det == 1 {
                         write!(s, "{q}")
@@ -143,4 +216,58 @@ impl Closed {
         }
         s
     }
+}
+
+/// Rigorous enclosure of the Boys function
+/// `F_k(T) = ∫₀¹ s^{2k} e^{−T s²} ds = γ(k + ½, T) / (2 T^{k+½})` for a
+/// rational `T ≥ 0`, from the confluent series of the lower incomplete
+/// gamma function
+///
+/// ```text
+/// F_k(T) = e^{−T} Σ_{i≥0} (2T)^i / ((2k+1)(2k+3)…(2k+2i+1)),
+/// ```
+///
+/// whose terms are positive with ratios `r_i = 2T/(2k+2i+3)` decreasing in
+/// `i`: once `r_i ≤ ½` the tail after term `i` is at most
+/// `term_i · r_i/(1 − r_i) ≤ term_i`, which is added as `[0, term_i]`.
+/// `None` for `T < 0` or `T ≥ 10⁵`.
+pub(crate) fn boys_ball(k: u32, t: &Rational, prec: u32) -> Option<ArbBall> {
+    use crate::validated::{from_bounds, lb, ub};
+    if *t < 0 {
+        return None;
+    }
+    let first = Rational::from((1, 2 * k + 1));
+    if *t == 0 {
+        return Some(ArbBall::from_rational(&first, prec));
+    }
+    let tf = t.to_f64();
+    if !(tf < 1.0e5) {
+        return None;
+    }
+    // the partial sums grow like e^T: carry enough extra bits
+    let work = prec + 64 + (tf * std::f64::consts::LOG2_E) as u32;
+    let two_t_q = Rational::from(t * 2u32);
+    let two_t = ArbBall::from_rational(&two_t_q, work);
+    let mut term = ArbBall::from_rational(&first, work);
+    let mut sum = term.clone();
+    let mut eps_rel = rug::Float::with_val(work, 1);
+    eps_rel >>= prec + 16;
+    let half = Rational::from((1, 2));
+    for i in 0u32..1_000_000 {
+        let den = Rational::from(2 * k + 2 * i + 3);
+        let ratio = Rational::from(&two_t_q / &den);
+        term = (term * two_t.clone() / ArbBall::from_rational(&den, work))?;
+        sum = sum + term.clone();
+        if ratio <= half {
+            let tail_hi = ub(&term);
+            let thresh = rug::Float::with_val(work, lb(&sum).abs()) * &eps_rel;
+            if tail_hi < thresh {
+                let tail = from_bounds(&rug::Float::new(work), &tail_hi, work);
+                let et = ArbBall::from_rational(&Rational::from(-t), work).exp();
+                let v = (sum + tail) * et;
+                return Some(from_bounds(&lb(&v), &ub(&v), prec));
+            }
+        }
+    }
+    None
 }
