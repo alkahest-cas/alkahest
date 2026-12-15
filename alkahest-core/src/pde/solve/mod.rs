@@ -33,10 +33,16 @@
 //!   the equation in jets and the jet symbols; a milestone needing more (the
 //!   principal symbol for M2, the domain for M4) reads it from
 //!   [`Ctx::problem`] or adds a lazily computed field.
-//! * **[`PdeSolutionKind`]** is `#[non_exhaustive]`: series, integral
-//!   representations and reductions (M3–M6) are new variants.
+//! * **[`PdeSolutionKind`]** is `#[non_exhaustive]`: new kinds of answer are
+//!   new variants ([`PdeSolutionKind::Series`] for the `series` tier).
 //! * **Verification** is not per tier: a tier can never return an
-//!   unverified answer, whatever it does internally.
+//!   unverified answer, whatever it does internally.  The one answer that is
+//!   not an exact closed form is the `series` tier's truncated
+//!   Cauchy–Kovalevskaya series, which is verified *to its order*
+//!   ([`VerificationStatus::VerifiedToOrder`]: the residual's Taylor
+//!   coefficients up to that order are proved zero) and returned as
+//!   [`PdeSolutionKind::Series`]; it runs last, only when no other tier
+//!   answered.
 //!
 //! # First-order tiers (this milestone)
 //!
@@ -70,6 +76,7 @@ pub(crate) mod names;
 pub(crate) mod nonlinear;
 pub(crate) mod riccati;
 pub(crate) mod second_order_tier;
+pub(crate) mod series;
 pub(crate) mod util;
 
 use names::FreshNames;
@@ -94,11 +101,18 @@ pub enum PdeSolutionKind {
     /// solutions, expansion-method or Cole–Hopf families): verified, but not
     /// a general solution.
     Special,
+    /// A truncated power series in the data variable `s` (the `series`
+    /// tier, Cauchy–Kovalevskaya): the residual vanishes to the stated order
+    /// in `s − s₀` and the data hold exactly, but the value is **not** a
+    /// solution in closed form.  Its verification status is
+    /// [`VerificationStatus::VerifiedToOrder`], never `exactly_verified`;
+    /// the truncation degree is [`PdeSolution::series_order`].
+    Series,
 }
 
 impl PdeSolutionKind {
     /// `"general"`, `"particular"`, `"implicit"`, `"complete_integral"`,
-    /// `"singular_integral"`.
+    /// `"singular_integral"`, `"special"`, `"series"`.
     pub fn as_str(self) -> &'static str {
         match self {
             PdeSolutionKind::General => "general",
@@ -107,6 +121,7 @@ impl PdeSolutionKind {
             PdeSolutionKind::CompleteIntegral => "complete_integral",
             PdeSolutionKind::SingularIntegral => "singular_integral",
             PdeSolutionKind::Special => "special",
+            PdeSolutionKind::Series => "series",
         }
     }
 }
@@ -134,14 +149,19 @@ pub struct PdeSolution {
     /// (`Jacobian ≠ 0`), the breaking time (`t_b − t > 0`), a non-vanishing
     /// `Φ_u` for an implicit relation.
     pub side_conditions: Vec<SideCondition>,
-    /// The verification record (always `exactly_verified` for a returned
-    /// solution).
+    /// The verification record: `exactly_verified` for every returned
+    /// solution except a [`PdeSolutionKind::Series`], whose record is
+    /// `verified_to_order` (see [`Self::series_order`]).
     pub verification: PdeVerification,
     /// Human-readable derivation steps.
     pub steps: Vec<String>,
     /// Further verified answers of the same call (a singular integral next
     /// to a complete integral).
     pub alternatives: Vec<PdeSolution>,
+    /// For a [`PdeSolutionKind::Series`]: `(N, k)` — the value is the series
+    /// through `(s − s₀)^N`, and the residual of the order-`k` equation is
+    /// `O((s − s₀)^(N − k + 1))`.  `None` for every other kind.
+    pub series_order: Option<(u32, u32)>,
 }
 
 /// Options of [`pdsolve`].
@@ -152,6 +172,9 @@ pub struct PdsolveOptions {
     pub hint: Option<String>,
     /// Prefix of the arbitrary functions (`"F"` → `F1, F2, …`).
     pub function_prefix: String,
+    /// Truncation degree of the `series` tier (see
+    /// [`Self::with_series_order`]).
+    series_order: u32,
 }
 
 impl Default for PdsolveOptions {
@@ -159,6 +182,7 @@ impl Default for PdsolveOptions {
         PdsolveOptions {
             hint: None,
             function_prefix: "F".to_string(),
+            series_order: series::DEFAULT_ORDER,
         }
     }
 }
@@ -174,6 +198,19 @@ impl PdsolveOptions {
     pub fn with_function_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.function_prefix = prefix.into();
         self
+    }
+
+    /// Options with the truncation degree `N` of the `series` tier (the
+    /// answer keeps the terms through `(s − s₀)^N`; default 6, at least the
+    /// equation's order, at most 30).
+    pub fn with_series_order(mut self, order: u32) -> Self {
+        self.series_order = order;
+        self
+    }
+
+    /// The truncation degree of the `series` tier.
+    pub fn series_order(&self) -> u32 {
+        self.series_order
     }
 }
 
@@ -308,6 +345,16 @@ pub static TIERS: &[Tier] = &[
         applies: |c| c.order >= 2 && m6::applies_nonlinear(c),
         solve: m6::solve_similarity,
     },
+    // Last: it only runs when no tier above answered (see `run`).
+    Tier {
+        name: "series",
+        milestone: "M7",
+        data: DataHandling::FittedByTier,
+        description: "Cauchy–Kovalevskaya: truncated power series in the data variable, \
+                      verified to its order (not a closed form)",
+        applies: |c| !c.problem.conditions().is_empty(),
+        solve: series::solve_series,
+    },
 ];
 
 /// The valid `hint` names, in preference order.
@@ -352,6 +399,10 @@ pub struct Ctx<'a> {
     pub(crate) linearity: Option<Linearity>,
     /// The arbitrary-function prefix requested in the options.
     pub(crate) prefix: String,
+    /// The truncation degree requested for the `series` tier.
+    pub(crate) series_order: u32,
+    /// What the `series` tier's candidate needs for its verification.
+    pub(crate) series: Option<series::Plan>,
 }
 
 impl<'a> Ctx<'a> {
@@ -418,6 +469,8 @@ impl<'a> Ctx<'a> {
             failures,
             linearity,
             prefix: opts.function_prefix.clone(),
+            series_order: opts.series_order,
+            series: None,
         };
         if order == 1 {
             ctx.affine = ctx.affine_form(pool);
@@ -528,11 +581,21 @@ fn run(
         if !(tier.applies)(&ctx) {
             continue;
         }
+        // The series tier is a last resort: never next to an exact answer.
+        if tier.name == "series" && !out.is_empty() {
+            continue;
+        }
         if crate::budget::tripped().is_some() {
             ctx.fail("the active budget was exhausted".into());
             break;
         }
-        applicable += 1;
+        // The series tier counts as applicable only once it has a candidate
+        // (the problem is a Cauchy problem in Kovalevskaya form): a problem
+        // no other tier applies to keeps its "no method" refusal.
+        let is_series = tier.name == "series";
+        if !is_series {
+            applicable += 1;
+        }
         let mut got = false;
         // Every tier, and each pass of it, starts from the same names: its
         // answer is written with F1 / C1 whatever earlier tiers tried.
@@ -555,6 +618,8 @@ fn run(
             let cands = (tier.solve)(&mut ctx, pool);
             if cands.is_empty() {
                 ctx.fail(format!("{}: no candidate", tier.name));
+            } else if is_series && pass == 0 {
+                applicable += 1;
             }
             let mut expanded: Vec<Candidate> = Vec::new();
             for cand in cands {
@@ -608,6 +673,16 @@ fn run(
                 // Its linearity is unknown, so neither the linear nor the
                 // nonlinear methods were tried.
                 msg.push_str(&format!("; {}", ctx.failures.join("; ")));
+            } else if opts.hint.as_deref() == Some("series") {
+                // Why the series tier refused (not Kovalevskaya, …).
+                let why: Vec<&String> = ctx
+                    .failures
+                    .iter()
+                    .filter(|f| f.starts_with("series: ") && !f.ends_with("no candidate"))
+                    .collect();
+                if let Some(w) = why.first() {
+                    msg.push_str(&format!("; {w}"));
+                }
             }
             return Err(PdeError::PdsolveUnsupported(msg));
         }
@@ -636,6 +711,9 @@ fn finalize(
             format!("u = {s}")
         }
     };
+    if cand.kind == PdeSolutionKind::Series {
+        return finalize_series(ctx, method, cand, value, pool);
+    }
     let (verification, mut side) = if cand.implicit {
         verify_implicit(ctx, value, pool)
             .ok_or_else(|| format!("{} is not a relation in u", shown()))?
@@ -683,6 +761,7 @@ fn finalize(
         verification,
         steps: cand.steps.clone(),
         alternatives: Vec::new(),
+        series_order: None,
     };
     if cand.kind == PdeSolutionKind::CompleteIntegral && !cand.implicit {
         if let Some(sing) = nonlinear::singular_integral(ctx, value, &cand.constants, pool) {
@@ -696,6 +775,71 @@ fn finalize(
         }
     }
     Ok(sol)
+}
+
+/// Verify the `series` tier's candidate: as a closed form first (a series
+/// that terminates is an exact solution and is returned as `Particular`),
+/// else to its order ([`series::verify_to_order`]).
+fn finalize_series(
+    ctx: &Ctx,
+    method: &'static str,
+    cand: Candidate,
+    value: ExprId,
+    pool: &ExprPool,
+) -> Result<PdeSolution, String> {
+    let plan = ctx
+        .series
+        .clone()
+        .ok_or_else(|| "series candidate without its plan".to_string())?;
+    let exact = verify_pde_solution(ctx.problem, &[value], pool).map_err(|e| e.to_string())?;
+    let mut steps = cand.steps.clone();
+    let (kind, verification, series_order) =
+        if exact.status == VerificationStatus::ExactlyVerified {
+            steps.push(
+                "the series terminates: the polynomial is an exact solution (residual \
+                 identically zero)"
+                    .into(),
+            );
+            (PdeSolutionKind::Particular, exact, None)
+        } else {
+            let v = series::verify_to_order(ctx, &plan, value, &exact, pool);
+            if v.status != VerificationStatus::VerifiedToOrder {
+                let bad: Vec<String> = v
+                    .checks
+                    .iter()
+                    .filter(|c| c.status != ZeroStatus::ProvedZero)
+                    .map(|c| format!("{} coefficient {} {}", c.kind, c.index, c.status.as_str()))
+                    .collect();
+                return Err(format!(
+                    "truncated series discarded ({}: {})",
+                    v.status.as_str(),
+                    bad.join(", ")
+                ));
+            }
+            steps.push(format!(
+                "verified to order: the residual is O(({} − {})^{}) (Taylor coefficients 0..{} \
+                 proved zero) and the data hold exactly; not a closed form",
+                pool.display(ctx.indep[plan.slot]),
+                pool.display(plan.s0),
+                plan.order - plan.k + 1,
+                plan.order - plan.k
+            ));
+            (PdeSolutionKind::Series, v, Some((plan.order, plan.k)))
+        };
+    Ok(PdeSolution {
+        unknown: ctx.unknown,
+        value,
+        implicit: false,
+        kind,
+        method,
+        arbitrary_functions: verification.arbitrary_functions.clone(),
+        constants: Vec::new(),
+        side_conditions: cand.side_conditions.clone(),
+        verification,
+        steps,
+        alternatives: Vec::new(),
+        series_order,
+    })
 }
 
 /// Cosmetic clean-up of an answer before verification (which sees the

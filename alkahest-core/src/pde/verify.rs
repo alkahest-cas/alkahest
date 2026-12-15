@@ -40,17 +40,24 @@ pub enum VerificationStatus {
     Refuted,
     /// Nothing conclusive for at least one residual.
     Unverified,
+    /// A truncated series (`pdsolve`'s `series` tier): every data condition
+    /// is proved, and the equation's residual is proved to vanish **to the
+    /// stated order** (its Taylor coefficients in the data variable up to
+    /// that order are proved zero).  Not a proof that the value solves the
+    /// equation: [`Self::is_verified`] is `false`.
+    VerifiedToOrder,
 }
 
 impl VerificationStatus {
-    /// `"exactly_verified"`, `"numerically_checked"`, `"refuted"` or
-    /// `"unverified"`.
+    /// `"exactly_verified"`, `"numerically_checked"`, `"refuted"`,
+    /// `"unverified"` or `"verified_to_order"`.
     pub fn as_str(self) -> &'static str {
         match self {
             VerificationStatus::ExactlyVerified => "exactly_verified",
             VerificationStatus::NumericallyChecked => "numerically_checked",
             VerificationStatus::Refuted => "refuted",
             VerificationStatus::Unverified => "unverified",
+            VerificationStatus::VerifiedToOrder => "verified_to_order",
         }
     }
 

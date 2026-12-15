@@ -141,6 +141,25 @@ def run_entry(entry: dict, wall_ms: float | None = None) -> dict:
         "side_conditions": [s[2] for s in sol.side_conditions],
         "seconds": time.perf_counter() - t0,
     }
+    if sol.kind == "series":
+        # A truncated Cauchy–Kovalevskaya series is never a verified closed
+        # form; it is its own status.  The verifier's record must say
+        # "verified to order" with every residual coefficient proved zero,
+        # and the data are re-checked independently (they hold exactly).
+        v = sol.verification
+        ok = (
+            not sol.verified
+            and v["status"] == "verified_to_order"
+            and sol.series_order is not None
+            and all(c["status"] == "proved_zero" for k in ("pde", "ic", "bc") for c in v[k])
+            and len(v["pde"]) == sol.residual_order
+        )
+        if ok:
+            again = akx.verify_pde_solution(pde, sol.value)
+            ok = all(c["status"] == "proved_zero" for k in ("ic", "bc") for c in again[k])
+        out["status"] = "series" if ok else "unverified"
+        out["series_order"] = sol.series_order
+        return out
     if not sol.verified:
         out["status"] = "unverified"
         return out

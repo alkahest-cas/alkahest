@@ -37,7 +37,10 @@ class PdeSolution:
         ``"general"`` (arbitrary functions ``F1, …``), ``"particular"`` (a
         Cauchy problem's solution), ``"implicit"`` (``Φ(ξ₁, ξ₂) = 0`` or an
         implicit Cauchy solution), ``"complete_integral"`` (constants
-        ``C1, …``), ``"singular_integral"``.
+        ``C1, …``), ``"singular_integral"``, ``"special"``, or ``"series"``
+        — a truncated Cauchy–Kovalevskaya power series in the data variable
+        (method ``"series"``), which is **not** a closed-form solution: its
+        residual vanishes only to :attr:`residual_order`.
     method : str
         The tier that produced it (a valid ``hint``).
     arbitrary_functions : list[str]
@@ -47,12 +50,22 @@ class PdeSolution:
         a non-characteristic Jacobian, the breaking time ``t_b - t > 0``, a
         non-vanishing ``Φ_u``.
     verification : dict
-        As :func:`verify_pde_solution` (``status`` is always
-        ``"exactly_verified"`` for a returned solution).
+        As :func:`verify_pde_solution`.  ``status`` is
+        ``"exactly_verified"`` for every returned solution except a
+        ``"series"`` one, whose status is ``"verified_to_order"``: each data
+        condition is proved and the residual's Taylor coefficients in
+        ``s - s0`` of orders ``0 … residual_order - 1`` are proved zero
+        (``verification["pde"]``, method ``"series_coefficient"``).
     steps : list[str]
     alternatives : list[PdeSolution]
         Further verified answers (a singular integral next to a complete
         integral).
+    series_order : int or None
+        For a ``"series"`` answer, the truncation degree ``N``: the value is
+        the series through ``(s - s0)**N``.  ``None`` otherwise.
+    residual_order : int or None
+        For a ``"series"`` answer, ``N - k + 1`` for an order-``k`` equation:
+        the residual is ``O((s - s0)**residual_order)``.  ``None`` otherwise.
     """
 
     __slots__ = (
@@ -62,6 +75,8 @@ class PdeSolution:
         "implicit",
         "kind",
         "method",
+        "residual_order",
+        "series_order",
         "side_conditions",
         "steps",
         "unknown",
@@ -81,10 +96,13 @@ class PdeSolution:
         self.verification = d["verification"]
         self.steps = list(d["steps"])
         self.alternatives = [PdeSolution(a) for a in d["alternatives"]]
+        self.series_order = d.get("series_order")
+        self.residual_order = d.get("residual_order")
 
     @property
     def verified(self) -> bool:
-        """``True`` — only exactly verified answers are returned."""
+        """Whether the answer is an exactly verified solution: ``True`` for
+        every kind except ``"series"`` (verified only to its order)."""
         return bool(self.verification.get("verified"))
 
     @property
@@ -108,7 +126,17 @@ def pdsolve_hints() -> list:
     return list(_pde_solve_hints())
 
 
-def pdsolve(problem_or_eq, u=None, hint=None, *, ics=None, bcs=None, solvefun="F", all=False):
+def pdsolve(
+    problem_or_eq,
+    u=None,
+    hint=None,
+    *,
+    ics=None,
+    bcs=None,
+    solvefun="F",
+    all=False,
+    series_order=None,
+):
     """Solve a PDE, returning a verified :class:`PdeSolution`.
 
     ``problem_or_eq`` is a :class:`PDE` (with ``.ic(...)`` data) or an
@@ -132,6 +160,15 @@ def pdsolve(problem_or_eq, u=None, hint=None, *, ics=None, bcs=None, solvefun="F
     ``f(p, q) = 0``, ``f(u, p, q) = 0``, separable / Hamilton–Jacobi,
     Lagrange–Charpit; singular integrals by envelope).
 
+    When no other method answers a Cauchy problem ``∂_s^j u = φ_j`` on
+    ``s = s0`` (``j < k``, ``k`` the order) whose equation is solvable for
+    ``∂_s^k u`` (Kovalevskaya form), the last method, ``"series"``, returns
+    the Cauchy–Kovalevskaya series truncated at ``(s - s0)**series_order``
+    (default 6) with ``kind == "series"`` and ``verified == False``: the
+    residual vanishes to the stated order, which is all that is claimed.  A
+    series that terminates verifies exactly and is returned as
+    ``"particular"``.
+
     Raises :class:`PdeError`: ``E-PDE-050`` (no method for this problem, or
     an unknown hint), ``E-PDE-051`` (no candidate verified), ``E-PDE-052``
     (data on a characteristic), ``E-PDE-053`` (data that cannot be imposed).
@@ -152,6 +189,6 @@ def pdsolve(problem_or_eq, u=None, hint=None, *, ics=None, bcs=None, solvefun="F
         conds.append(_condition("ic", c, None))
     for c in bcs or ():
         conds.append(_condition("bc", c, None))
-    out = _pde_solve(pde.equations, pde.unknowns, conds, hint, solvefun, all)
+    out = _pde_solve(pde.equations, pde.unknowns, conds, hint, solvefun, all, series_order)
     sols = [PdeSolution(d) for d in out]
     return sols if all else sols[0]

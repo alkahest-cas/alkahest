@@ -792,6 +792,7 @@ pub(crate) fn verification_dict<'py>(
         "evidence",
         match v.status.as_str() {
             "exactly_verified" => "symbolic_residual",
+            "verified_to_order" => "series_coefficients",
             "refuted" => "nonzero_residual",
             "numerically_checked" => "ball_arithmetic_samples",
             _ => "none",
@@ -1449,13 +1450,16 @@ fn solution_dict<'py>(
         alts.append(solution_dict(py, a, pool)?)?;
     }
     d.set_item("alternatives", alts)?;
+    d.set_item("series_order", s.series_order.map(|(n, _)| n))?;
+    d.set_item("residual_order", s.series_order.map(|(n, k)| n + 1 - k))?;
     Ok(d)
 }
 
 /// Private: `pdsolve` / `pdsolve_all` on a validated problem; a list of
 /// solution dicts.
 #[pyfunction]
-#[pyo3(signature = (equations, unknowns, conditions=None, hint=None, prefix="F", all=false))]
+#[pyo3(signature = (equations, unknowns, conditions=None, hint=None, prefix="F", all=false, series_order=None))]
+#[allow(clippy::too_many_arguments)]
 fn _pde_solve<'py>(
     py: Python<'py>,
     equations: &Bound<'_, PyAny>,
@@ -1464,6 +1468,7 @@ fn _pde_solve<'py>(
     hint: Option<String>,
     prefix: &str,
     all: bool,
+    series_order: Option<u32>,
 ) -> PyResult<Bound<'py, PyList>> {
     let pool = first_pool(unknowns)?;
     let eqs = exprs_in(equations, &pool, "pdsolve")?;
@@ -1475,6 +1480,9 @@ fn _pde_solve<'py>(
     let mut opts = PdsolveOptions::default().with_function_prefix(prefix);
     if let Some(h) = hint {
         opts = opts.with_hint(h);
+    }
+    if let Some(n) = series_order {
+        opts = opts.with_series_order(n);
     }
     let sols = {
         let p = pool.borrow(py);
