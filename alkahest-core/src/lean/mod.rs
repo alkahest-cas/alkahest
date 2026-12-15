@@ -4708,7 +4708,9 @@ mod tests {
                     let rest = rest.strip_prefix("name:").unwrap_or(rest).trim_start();
                     if let Some(lit) = rest.strip_prefix('"') {
                         let end = lit.find('"').unwrap();
-                        names.insert(Box::leak(lit[..end].to_string().into_boxed_str()));
+                        // `src` is `include_str!` text, so the slice is already `'static`:
+                        // no allocation, and nothing for LeakSanitizer to report.
+                        names.insert(&lit[..end]);
                     }
                 }
             }
