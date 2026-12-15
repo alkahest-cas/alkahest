@@ -4628,6 +4628,16 @@ fn definite_via_ftc_once(
     )?;
     let f = antideriv.value;
 
+    // The antiderivative may hold only away from a parameter value the
+    // declarations still allow (`a⁻¹·atan(x/a)` needs `a ≠ 0`, and `a` was
+    // declared `NonNegative`, or not at all). Where the integral itself is
+    // improper at that value, `F(b) − F(a)` is not its value there.
+    if let Some(reason) =
+        excluded_parameter_divergence(&antideriv.log, expr, var, lower, upper, pool)
+    {
+        return Err(declined(reason));
+    }
+
     // An antiderivative carrying `f64`-derived constants (`…/2⁵²` rationals,
     // what the numeric elliptic reduction emits when it cannot recognise a
     // closed form) is only *numerically* an antiderivative: its derivative
@@ -5090,6 +5100,131 @@ fn numeric_interior_singularity_at(
             hi,
             peak,
         ));
+    }
+    None
+}
+
+/// A side condition `p ≠ 0` of the antiderivative that the declarations do
+/// not establish, at which the *integral* is improper — the reason to decline.
+///
+/// `∫₀¹ dx/(x² + a²)` came back as `a⁻¹·atan(a⁻¹)` for an `a` declared
+/// `NonNegative` (or not declared at all): the arctangent antiderivative was
+/// found with the stated side condition `a ≠ 0`, and the definite value was
+/// returned as though it held for every admissible `a`. At `a = 0` the
+/// integrand is `x⁻²` and the integral diverges; the value is not a value of
+/// the integral there, merely undefined. This is the parameter analogue of
+/// `∫₀¹ xⁿ dx` with the sign of `n + 1` not established (see [`eval_bound`]):
+/// the caller must say `a > 0` (declare it `Positive`, or `NonZero`, or assume
+/// it), and then the side condition is discharged and this never fires.
+///
+/// Only conditions whose zero set is one symbol at `0` are judged: `p` a
+/// symbol `s`, or a product of a nonzero literal and positive integer powers
+/// of `s` (`a²`, `2a`). The integrand at `s = 0` is improper on the interval
+/// when it is not finite at an endpoint, or has a pole inside (the exact and
+/// numeric scans of [`definite_via_ftc_once`]). An integral that stays proper
+/// at `s = 0` (`∫₀¹ a/(x² + a²) dx`: the integrand is `0` there) is left as
+/// before, its side condition stated.
+fn excluded_parameter_divergence(
+    log: &crate::deriv::log::DerivationLog,
+    integrand: ExprId,
+    var: ExprId,
+    lower: ExprId,
+    upper: ExprId,
+    pool: &ExprPool,
+) -> Option<String> {
+    use crate::deriv::log::SideCondition;
+    /// The symbol `s` when `p = c·s^k` (`c` a nonzero literal, `k ≥ 1`).
+    fn zero_symbol(p: ExprId, pool: &ExprPool) -> Option<ExprId> {
+        let factors = match pool.get(p) {
+            ExprData::Mul(xs) => xs,
+            _ => vec![p],
+        };
+        let mut sym = None;
+        for f in factors {
+            let s = match pool.get(f) {
+                ExprData::Integer(n) if n.0 != 0 => continue,
+                ExprData::Rational(r) if r.0 != 0 => continue,
+                ExprData::Symbol { .. } => f,
+                ExprData::Pow { base, exp }
+                    if matches!(pool.get(exp), ExprData::Integer(n) if n.0 > 0)
+                        && matches!(pool.get(base), ExprData::Symbol { .. }) =>
+                {
+                    base
+                }
+                _ => return None,
+            };
+            match sym {
+                None => sym = Some(s),
+                Some(t) if t == s => {}
+                Some(_) => return None,
+            }
+        }
+        sym
+    }
+    let mut seen = Vec::new();
+    for step in log.steps() {
+        for cond in &step.side_conditions {
+            let SideCondition::NonZero(p) = cond else {
+                continue;
+            };
+            if mentions_var(*p, var, pool) {
+                continue;
+            }
+            let Some(s) = zero_symbol(*p, pool) else {
+                continue;
+            };
+            if seen.contains(&s) || mentions_var(s, var, pool) {
+                continue;
+            }
+            seen.push(s);
+            // Established non-zero: the condition holds for every admissible
+            // value, and nothing is excluded.
+            if matches!(
+                pool.get(s),
+                ExprData::Symbol {
+                    domain: crate::kernel::Domain::Positive | crate::kernel::Domain::NonZero,
+                    ..
+                }
+            ) || matches!(
+                crate::simplify::assumed_sign(s, pool),
+                Some(crate::simplify::Sign::Positive | crate::simplify::Sign::Negative)
+            ) {
+                continue;
+            }
+            if crate::eval::symbols::constant_value_f64(&match pool.get(s) {
+                ExprData::Symbol { name, .. } => name,
+                _ => continue,
+            })
+            .is_some()
+            {
+                continue;
+            }
+            let at_zero = simplify(subs_var(integrand, s, pool.integer(0_i32), pool), pool).value;
+            let endpoint = [lower, upper].into_iter().find(|&b| {
+                b != pool.pos_infinity()
+                    && !is_negative_infinity(b, pool)
+                    && expr_is_non_finite(simplify(subs_var(at_zero, var, b, pool), pool).value, pool)
+            });
+            let interior = interior_singularity(at_zero, var, lower, upper, pool)
+                .or_else(|| numeric_interior_singularity(at_zero, var, lower, upper, pool));
+            let where_ = match (endpoint, interior) {
+                (Some(b), _) => format!("at the endpoint {} = {}", pool.display(var), pool.display(b)),
+                (None, Some(_)) => "inside the interval".to_string(),
+                (None, None) => continue,
+            };
+            return Some(format!(
+                "the antiderivative holds only for {} ≠ 0, which is not established, and at {} = 0 \
+                 the integrand {} is singular {} — the integral is improper there, so F(b) - F(a) \
+                 is not its value for every admissible {}; declare {} Positive or NonZero, or \
+                 assume it",
+                pool.display(s),
+                pool.display(s),
+                pool.display(at_zero),
+                where_,
+                pool.display(s),
+                pool.display(s),
+            ));
+        }
     }
     None
 }
