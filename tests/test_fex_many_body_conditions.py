@@ -151,3 +151,32 @@ def test_pooled_check_agrees_with_expanded_check_at_small_n():
     out = _cal(6, 2.0, -0.25, prob=prob, verify=False)
     assert verify_pooled(out, prob)["status"] == "unverified"
     assert verify_log_form(out["expr"], prob, None)["status"] != "exactly_verified"
+
+
+def test_default_tolerance_is_relative_and_selects_the_physical_branch():
+    # D6 G11: at N = 80 the physical solution's round-off loss (~4e-19) is
+    # above the old absolute 1e-20 while the singular λ = −1 branch (~3e-20,
+    # smaller energies) was the only "exact" one; the relative default sees
+    # all four exact branches and selects E = 6360.
+    from alkahest._fex_many_body import default_target_loss, select_physical
+
+    n = 80
+    prob = calogero(n)
+    tpl = fex.Template.many_body("B(P,R2)", n, 1)
+    rng = np.random.default_rng(5080)
+    pts = fex.sample_particles(300, n, 1, scale=4.0, min_distance=0.005, rng=rng)
+    ev = fex.Evaluator(tpl, prob, pts)
+    e = [U.index("log"), 0, U.index("id")]
+    tol = default_target_loss(prob, pts)
+    assert tol > 1e-20
+    phys = np.array([2.0, 0.0, -0.5, 0.0])
+    assert 1e-20 < ev.loss(e, phys) <= tol / 10
+    start = np.array([-1.0, 0.0, -0.5, 0.0])
+    sel = select_physical(ev, e, start, target_loss=tol, restarts=2, rng=rng)
+    assert sel["physical"]
+    assert abs(sel["energy"] - 6360) < 1e-6 * 6360
+    energies = sorted(round(s["energy"]) for s in sel["solutions"])
+    assert energies == [-6360, -3120, 3120, 6360]
+    # the old absolute tolerance: only the lower-energy branches count as exact
+    old = select_physical(ev, e, start, target_loss=1e-20, restarts=2, rng=rng)
+    assert not old["physical"]

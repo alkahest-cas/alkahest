@@ -357,11 +357,18 @@ def finalize_many_body(
        candidate is kept only if its loss stays within the gate
        (``max(1e-20, 100·loss₀)`` unless ``loss_gate`` is given).
     3. The energy (the mean local energy) is snapped the same way.
-    4. With ``verify``, the residual ``−½(Δv + |∇v|²) + V − E`` is formed
-       exactly at the fitted ``N`` and decided by Alkahest's zero test
-       (``status``: ``exactly_verified``, ``refuted`` or ``unverified``;
-       nothing is sampled). Expressions with more than
-       ``verify_max_terms`` terms after expansion are not attempted.
+    4. With ``verify``, ``−½(Δv + |∇v|²) + V`` is proved to be the
+       constant ``E`` exactly at the fitted ``N`` (nothing is sampled):
+       first on the pooled representation (:func:`verify_pooled`, a cost
+       independent of ``N``), else by expansion (:func:`verify_log_form`;
+       more than ``verify_max_terms`` pieces → ``not_attempted``).
+    5. A proved identity holds away from particle coincidences. The
+       ``coincidence`` and ``boundary`` conditions
+       (:mod:`alkahest._fex_many_body_conditions`) are then attached as
+       ``verification["conditions"]``; ``status`` is ``exactly_verified``
+       only when both are proved (``ψ`` is a square-integrable
+       eigenfunction), else ``identity_verified`` with ``missing`` naming
+       what is not proved (e.g. the singular ``λ → 1 − λ`` branch).
 
     Returns ``{"exact", "expr", "energy", "energy_float", "loss",
     "loss_initial", "params", "leaves", "verification", "log",
@@ -1215,12 +1222,30 @@ def select_physical(
     }
 
 
+def default_target_loss(problem: Any, points: Any) -> float:
+    """``max(10⁻²⁰, (3·10⁻¹⁴·⟨|V|⟩)²)`` with ``⟨|V|⟩`` the mean absolute
+    potential on ``points``. An exact solution's centred loss is round-off,
+    ``(1…5·10⁻¹⁵·⟨|V|⟩)²`` for Calogero–Moser at N = 10…120 (so about 45×
+    below this tolerance), while the floor keeps small problems at the
+    previous absolute 10⁻²⁰. Only *selects* candidates: exactness is
+    decided by :func:`finalize_many_body`."""
+    try:
+        pts = np.asarray(points, dtype=np.float64)
+        vals = _potential_values(problem, pts.reshape(pts.shape[0], -1))
+        scale = float(np.mean(np.abs(vals[np.isfinite(vals)])))
+    except Exception:
+        return 1e-20
+    if not math.isfinite(scale):
+        return 1e-20
+    return max(1e-20, (3e-14 * scale) ** 2)
+
+
 def solve_many_body(
     template: Any,
     problem: Any,
     points: Any,
     *,
-    target_loss: float = 1e-20,
+    target_loss: float | None = None,
     max_param: float = 1e4,
     exhaustive_limit: int = 20_000,
     rng: Any = None,
@@ -1231,6 +1256,13 @@ def solve_many_body(
     :class:`~alkahest.fex.SearchResult` with ``theta`` / ``loss`` replaced by
     the physical solution and ``attempts`` holding the selection record.
 
+    ``target_loss`` (the loss below which a fit counts as exact) defaults to
+    :func:`default_target_loss`, relative to the potential's scale on the
+    points: the round-off floor of the centred loss grows with the energy
+    scale (about ``N⁴`` for pair potentials), and an absolute tolerance
+    would admit the lower-energy singular branches while rejecting the
+    physical one.
+
     Candidates with a parameter above ``max_param`` are not accepted as
     exact: with parameters of order 10¹⁵ the centred loss can cancel to 0 in
     floating point. If the search found nothing else, every canonical
@@ -1240,6 +1272,10 @@ def solve_many_body(
 
     rng = rng if rng is not None else np.random.default_rng(0)
     t0 = time.perf_counter()
+    if target_loss is None and points is not None:
+        target_loss = default_target_loss(problem, points)
+    elif target_loss is None:
+        target_loss = 1e-20
     res = _fex.search(template, problem, points, target_loss=target_loss, rng=rng, **search_kw)
     # A candidate with enormous parameters can reach a "zero" centred loss
     # by cancellation in floating point (e.g. a constant times 10¹⁵): take
@@ -1264,7 +1300,7 @@ def solve_many_body(
         res.e = [int(v) for v in best.e]
         res.theta = np.asarray(sel["theta"])
         res.loss = float(sel["loss"])
-        res.attempts = [{"selection": sel}]
+        res.attempts = [{"selection": sel, "target_loss": target_loss}]
     elif res.loss <= target_loss:
         res.loss = float("inf")
         res.attempts = [{"selection": None, "note": f"every exact candidate has |θ| > {max_param}"}]

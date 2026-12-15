@@ -192,7 +192,11 @@ example, Calogero–Moser with `λ → 1 − λ` gives a solution that is singul
 at coincidences. `fex.solve_many_body` therefore refits the best skeleton
 from sign-flipped starts and keeps the lowest-energy solution that decays
 outwards and is not singular at coincidences. That choice is a heuristic
-on sample points, not a proof of normalisability.
+on sample points, not a proof of normalisability. A fit counts as exact when
+its loss is below `target_loss`, which by default is relative to the
+potential on the points (`max(10⁻²⁰, (3·10⁻¹⁴·⟨|V|⟩)²)`): the round-off
+floor of an exact solution grows with the energy scale, and an absolute
+tolerance once admitted only the lower-energy singular branch at `N = 80`.
 
 `fex.finalize_many_body` snaps the parameters to exact constants
 (rationals, the constants of `snap_candidates`, and quadratic surds
@@ -210,6 +214,40 @@ constant times the denominator (anything else stays undecided, never
 refuted). This is how Hooke's atom `log(1 + r₁₂/2) − (r₁² + r₂²)/4` is proved
 with `E = 2`. This is an exact proof at the fitted `N`; nothing is sampled.
 
+When the skeleton is a sum of pooled leaves (`P`, `P2`, `R`, `R2`) and the
+potential is one-body plus pair, the identity is decided first on the
+**pooled representation**: `ψ` and `V` are written with particle sums and
+products over a symbolic `N`, the symbolic-`N` verifier returns `Hψ/ψ` in
+canonical body-sum form (valid for every `N`), and that form is evaluated at
+the fitted `N` — every particle-sum summand must vanish there, and the
+coordinate-free rest is `E`. The cost no longer grows with `N` (`N = 120`
+in about 2 s instead of 100 s); `verification["method"]` is
+`"pooled_symbolic_n"`. Anything else falls back to the expanded check, which
+stops at `verify_max_terms` pieces with status `not_attempted`.
+
+**Conditions.** The identity holds where `v` is smooth, i.e. away from
+particle coincidences, and is also satisfied by non-eigenfunctions (the
+singular branch above has an exact energy too). `verification["conditions"]`
+states two more items, read from the template tree and the exact
+parameters:
+
+- `coincidence` — whether `Hψ = Eψ` extends across coincidences as a
+  distributional identity on all of `R^{ND}`: in one dimension when
+  `ψ = (smooth, positive)·∏|x_i − x_j|^e` with `e > 1`, in `D ≥ 2` when every
+  factor is locally Lipschitz (Jastrow exponent `0` or `≥ 1`, distances,
+  logarithms of positive affine forms in them). `sectors_only` for a kink or
+  `e ≤ 1` in one dimension.
+- `boundary` — square-integrability: the quadratic part
+  `a Σ|x_m|² + b Σ r_ij²` of `log ψ` has the eigenvalues `a` and `a + bN`,
+  decided exactly (also for quadratic surds); `proved` when both are negative
+  and the rest grows at most linearly, `refuted` for a positive eigenvalue or
+  a Jastrow exponent with `2e + D ≤ 0`.
+
+`status` is `exactly_verified` only when the identity **and** both items are
+proved. Otherwise it is `identity_verified`, `missing` names the items that
+are not proved, and `identity` keeps the verdict on the equation alone. The
+energy is still exact.
+
 <!-- doc-check: needs numpy -->
 ```python
 import numpy as np
@@ -225,6 +263,8 @@ res = fex.solve_many_body(tpl, prob, pts, epochs=30, batch=32, rng=rng)
 out = fex.finalize_many_body(res, prob, template=tpl, points=pts)
 out["energy"]                     # 45/2  (= ωN/2 + ωλN(N−1)/2)
 out["verification"]["status"]     # 'exactly_verified'
+out["verification"]["method"]     # 'pooled_symbolic_n'
+[c["status"] for c in out["verification"]["conditions"]]   # ['proved', 'proved']
 ```
 
 The pair-leaf Jastrow form and the energy formula are those of F. Calogero,
