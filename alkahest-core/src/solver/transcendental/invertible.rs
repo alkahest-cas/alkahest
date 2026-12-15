@@ -532,7 +532,16 @@ pub(crate) fn solve_with_invertible_kernels(
     report.absorb_status(&inner_report);
     let set = match inner {
         Err(e) => return Some(Err(e)),
-        Ok(SolutionSet::NoSolution) => return Some(Ok(SolutionSet::NoSolution)),
+        Ok(SolutionSet::NoSolution) => {
+            // "No solution" for generic parameters rests on what the nested
+            // solve assumed — `a ≠ 0` for `{u − 1, a·u}` — and is false where
+            // that fails (`a = 0`: `exp(x) = 1` has `x = 0`). The hypothesis
+            // is the caller's too.
+            for c in inner_report.take_conditions() {
+                report.record(c);
+            }
+            return Some(Ok(SolutionSet::NoSolution));
+        }
         Ok(SolutionSet::Parametric(_)) => {
             return refuse("the solution set is not finite".into());
         }

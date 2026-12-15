@@ -400,6 +400,26 @@ mod tests {
         );
     }
 
+    /// The owning route's nested integration can be stopped by the step
+    /// budget, and the route then declines: for every step limit the answer
+    /// is the antiderivative or a budget error, never "no method" (review of
+    /// #636).
+    #[test]
+    fn a_budget_stop_inside_the_owning_route_is_not_reported_as_no_method() {
+        use crate::budget::{self, Budget};
+        use crate::errors::AlkahestError;
+        let (pool, t, f) = setup();
+        let f1 = derivative_of(f, &[1], &pool).unwrap();
+        let e = simplify(pool.mul(vec![f1, pool.func("cos", vec![f])]), &pool).value;
+        assert_eq!(int(e, t, &pool).unwrap(), pool.func("sin", vec![f]));
+        for steps in 1..400 {
+            let _b = budget::enter(Budget::new().with_max_steps(steps));
+            if let Err(err) = int(e, t, &pool) {
+                assert!(err.code().starts_with("E-BUDGET"), "max_steps={steps}: {err}");
+            }
+        }
+    }
+
     #[test]
     fn no_closed_form_is_a_refusal() {
         let (pool, t, f) = setup();

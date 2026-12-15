@@ -1726,7 +1726,7 @@ mod gate_regression {
                 vec![Rational::from(0), Rational::from(0), Rational::from(1)],
             ),
         ];
-        let (_, hole) = refuted_pairs(&pool, x)[1];
+        let (hole, _) = refuted_pairs(&pool, x)[1];
         assert!(
             !verify_bsqrt_derivative(hole, &h, &a, x, &pool),
             "accepted log(x + √(x²)) for 1/|x|"

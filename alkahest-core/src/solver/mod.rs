@@ -2842,6 +2842,28 @@ mod tests {
     /// under the generic-parameter reading and indefensible unstated, and a
     /// parametric tuple is returned unverified, so the hypothesis is the only
     /// signal the caller gets.
+    /// `{exp(x) − 1, a·exp(x)}` has no solution for `a ≠ 0` and `x = 0` at
+    /// `a = 0`: solved through the invertible kernel `exp(x) = u`, the nested
+    /// solve's `a ≠ 0` must reach the answer (review of #634).
+    #[test]
+    fn no_solution_through_an_invertible_kernel_keeps_its_hypothesis() {
+        let pool = ExprPool::new();
+        let x = pool.symbol("x", Domain::Real);
+        let a = pool.symbol("a", Domain::Real);
+        let ex = pool.func("exp", vec![x]);
+        let eqs = vec![
+            pool.add(vec![ex, pool.integer(-1_i32)]),
+            pool.mul(vec![a, ex]),
+        ];
+        let out = solve_polynomial_system(eqs, vec![x], &pool).unwrap();
+        assert!(matches!(out, SolutionSet::NoSolution), "{out:?}");
+        let conds = take_solve_side_conditions();
+        assert!(
+            conds.contains(&crate::deriv::log::SideCondition::NonZero(a)),
+            "unconditional NoSolution, but x = 0 solves both at a = 0: {conds:?}"
+        );
+    }
+
     #[test]
     fn a_parametric_division_states_its_non_vanishing_hypothesis() {
         let pool = ExprPool::new();

@@ -229,6 +229,34 @@ fn divergent(v: ExprId, pool: &ExprPool) -> IntegrationError {
     ))
 }
 
+/// A divergence verdict about `∫ c·g` holds only where `c ≠ 0`: over
+/// `[0, ∞)`, `c·x⁻¹·e⁻ˣ` diverges for every `c` but `0`, where the integral is
+/// `0`. So `claim` (a proved divergence of `g`) is returned only when every
+/// factor of the coefficient is proved non-zero; otherwise the route declines
+/// without a verdict.
+pub(super) fn divergence_of_coefficient(
+    coeff: &[ExprId],
+    claim: IntegrationError,
+    pool: &ExprPool,
+) -> IntegrationError {
+    let nonzero = coeff.iter().all(|&c| {
+        matches!(
+            sign_of(simp(c, pool), pool),
+            Some(Sign::Positive | Sign::Negative)
+        )
+    });
+    if nonzero {
+        claim
+    } else {
+        IntegrationError::NotImplemented(
+            "the integrand fails a convergence condition, but its coefficient is not proved \
+             non-zero (where it vanishes the integral is 0), so no divergence is claimed; \
+             declining"
+                .into(),
+        )
+    }
+}
+
 /// Collect the convergence conditions; `Err` is the divergence refusal.
 fn conditions(vs: &[ExprId], pool: &ExprPool) -> Result<Vec<SideCondition>, IntegrationError> {
     let mut out = Vec::new();
@@ -341,7 +369,7 @@ fn beta_interval(expr: ExprId, var: ExprId, lo: ExprId, hi: ExprId, pool: &ExprP
     let b1 = pool.add(vec![q, one]);
     let conds = match conditions(&[a1, b1], pool) {
         Ok(c) => c,
-        Err(e) => return Some(Err(e)),
+        Err(e) => return Some(Err(divergence_of_coefficient(&coeff, e, pool))),
     };
     let width = powr(h, pool.add(vec![p, q, one]), pool);
     coeff.push(width);
@@ -392,7 +420,7 @@ fn beta_half_line(expr: ExprId, var: ExprId, lo: ExprId, hi: ExprId, pool: &Expr
     let b1 = simp(sub(r, a1, pool), pool);
     let conds = match conditions(&[a1, b1], pool) {
         Ok(c) => c,
-        Err(e) => return Some(Err(e)),
+        Err(e) => return Some(Err(divergence_of_coefficient(&coeff, e, pool))),
     };
     coeff.push(powr(c, simp(sub(a1, r, pool), pool), pool));
     coeff.push(powr(d, simp(neg(a1, pool), pool), pool));
@@ -446,7 +474,7 @@ fn beta_trig(expr: ExprId, var: ExprId, lo: ExprId, hi: ExprId, pool: &ExprPool)
     let b1 = pool.add(vec![q, one]);
     let conds = match conditions(&[a1, b1], pool) {
         Ok(c) => c,
-        Err(e) => return Some(Err(e)),
+        Err(e) => return Some(Err(divergence_of_coefficient(&coeff, e, pool))),
     };
     let half = pool.rational(1, 2);
     coeff.push(half);
@@ -587,7 +615,13 @@ fn incomplete_gamma(expr: ExprId, var: ExprId, lo: ExprId, hi: ExprId, pool: &Ex
                 // claim, and without handing the sum to the FTC path, whose
                 // termwise `Γ(0, …)`/`Ei(0)` endpoint values cancel to a
                 // wrong finite number.
-                Err(bad) if single => return Some(Err(divergent(bad, pool))),
+                Err(bad) if single => {
+                    return Some(Err(divergence_of_coefficient(
+                        &t.coeff,
+                        divergent(bad, pool),
+                        pool,
+                    )))
+                }
                 Err(bad) => {
                     return Some(Err(IntegrationError::NotImplemented(format!(
                         "a term of this sum fails the convergence condition {} > 0 at 0, \
@@ -809,6 +843,44 @@ mod tests {
         ]);
         let r = try_definite(f, x, p.integer(0_i32), one, &p).unwrap();
         assert!(r.is_err());
+    }
+
+    /// `∫₀^∞ c·x⁻¹·e⁻ˣ dx` and `∫₀¹ c·x^{−3/2}·√(1−x) dx` are `0` at `c = 0`:
+    /// no divergence verdict for a coefficient not proved non-zero (review of
+    /// #637). The near miss, a non-zero constant coefficient, is still proved
+    /// divergent.
+    #[test]
+    fn a_coefficient_that_may_vanish_gets_no_divergence_verdict() {
+        let p = ExprPool::new();
+        let x = p.symbol("x", Domain::Real);
+        let c = p.symbol("c", Domain::Real);
+        let one = p.integer(1_i32);
+        let gamma = |k: ExprId| {
+            p.mul(vec![
+                k,
+                p.pow(x, p.integer(-1_i32)),
+                p.func("exp", vec![neg(x, &p)]),
+            ])
+        };
+        let beta = |k: ExprId| {
+            p.mul(vec![
+                k,
+                p.pow(x, p.rational(-3, 2)),
+                p.pow(p.add(vec![one, neg(x, &p)]), p.rational(1, 2)),
+            ])
+        };
+        let zero = p.integer(0_i32);
+        for (f, hi) in [(gamma(c), p.pos_infinity()), (beta(c), one)] {
+            let e = try_definite(f, x, zero, hi, &p).unwrap().unwrap_err();
+            assert!(!e.is_divergent(), "{e}");
+        }
+        for (f, hi) in [
+            (gamma(p.integer(2_i32)), p.pos_infinity()),
+            (beta(p.integer(2_i32)), one),
+        ] {
+            let e = try_definite(f, x, zero, hi, &p).unwrap().unwrap_err();
+            assert!(e.is_divergent(), "{e}");
+        }
     }
 
     #[test]

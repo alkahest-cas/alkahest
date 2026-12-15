@@ -422,7 +422,14 @@ pub(crate) fn try_definite(
             };
             match (kind, sign_of(q_vertex, pool)) {
                 (_, Some(Sign::Positive)) => (def(Branch::Atan), vec![Branch::Atan]),
-                (Kind::Recip(_), Some(_)) if inside => return divergent(),
+                (Kind::Recip(_), Some(_)) if inside => {
+                    // `c/Q` with `Q` vanishing inside is `0` at `c = 0`.
+                    return divergent().map(|r| {
+                        r.map_err(|e| {
+                            super::beta_family::divergence_of_coefficient(&coeff, e, pool)
+                        })
+                    });
+                }
                 (_, Some(Sign::Zero)) => (def(Branch::Double), vec![Branch::Double]),
                 (_, Some(_)) => (def(neg_branch), vec![neg_branch]),
                 (Kind::Recip(_), None) if inside => {
@@ -649,6 +656,32 @@ mod tests {
                 p,
             ),
         ])
+    }
+
+    /// `c/(x² − 2x + 3/4)` over `[0, 2]`: the quadratic vanishes inside, so
+    /// the integral diverges — unless `c = 0`, where it is `0` (review of
+    /// #637). No verdict for a real `c`; the verdict stands for a positive one.
+    #[test]
+    fn a_coefficient_that_may_vanish_gets_no_divergence_verdict() {
+        let p = ExprPool::new();
+        let x = p.symbol("x", Domain::Real);
+        let q = p.add(vec![
+            p.pow(x, p.integer(2_i32)),
+            p.mul(vec![p.integer(-2_i32), x]),
+            p.rational(3, 4),
+        ]);
+        let over = |c: ExprId| p.mul(vec![c, p.pow(q, p.integer(-1_i32))]);
+        let (lo, hi) = (p.integer(0_i32), p.integer(2_i32));
+        let real = p.symbol("c", Domain::Real);
+        let e = try_definite(over(real), x, lo, hi, &p)
+            .expect("route applies")
+            .unwrap_err();
+        assert!(!e.is_divergent(), "{e}");
+        let positive = p.symbol("d", Domain::Positive);
+        let e = try_definite(over(positive), x, lo, hi, &p)
+            .expect("route applies")
+            .unwrap_err();
+        assert!(e.is_divergent(), "{e}");
     }
 
     #[test]

@@ -3761,7 +3761,12 @@ fn integrate_dispatch(
         crate::budget::check()?;
         match (route.run)(ctx, &mut d) {
             RouteOutcome::Declined(msg) if owner => {
-                return Err(IntegrationError::NotImplemented(msg))
+                // As after the loop: an owner that declined because a nested
+                // integration was stopped by the budget (`chain_rule` turns
+                // any nested error into a decline) must report the budget,
+                // not `E-INT-001`.
+                crate::budget::check()?;
+                return Err(IntegrationError::NotImplemented(msg));
             }
             RouteOutcome::Declined(_) => {}
             done => return done.into_result(),

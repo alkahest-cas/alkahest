@@ -1412,19 +1412,12 @@ fn canonical_radical(n: i64, m: u32) -> Option<CanonicalRadical> {
     if s == 1 {
         return None;
     }
-    // Capelli: no prime p | m2 divides every exponent of s.
-    let mut q = m2;
-    let mut prime = 2;
-    while q > 1 {
-        if q % prime == 0 {
-            if s_exps.iter().all(|&e| e % prime == 0) {
-                return None;
-            }
-            while q % prime == 0 {
-                q /= prime;
-            }
-        }
-        prime += 1;
+    // Capelli: no prime p | m2 divides every exponent of s — that is,
+    // gcd(m2, every exponent of s) = 1. One gcd, not a trial division of m2,
+    // which for a prime index near 2³² was a billion-step scan with no
+    // budget checkpoint.
+    if s_exps.iter().fold(m2, |g, &e| gcd(g, e)) > 1 {
+        return None;
     }
     Some(CanonicalRadical { c, s, m: m2 })
 }
@@ -5106,6 +5099,10 @@ mod reducible_field_tests {
         assert_eq!(c(1_000_000_007_i64 * 1_000_000_009, 2), None);
         // A large prime below the certified range is fine.
         assert_eq!(c(1_000_003, 2), Some((1, 1_000_003, 2)));
+        // A prime root index: one gcd, not a trial division up to 10⁹ (review
+        // of #623 — this took about a billion steps and had no checkpoint).
+        assert_eq!(c(3, 1_000_000_007), Some((1, 3, 1_000_000_007)));
+        assert_eq!(c(36, 8), Some((1, 6, 4)));
     }
 
     #[test]
