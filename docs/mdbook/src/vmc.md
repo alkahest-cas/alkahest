@@ -205,7 +205,7 @@ configurations per estimate, three moves apart, after 300 burn-in moves):
 | Calogero–Moser, `N = 4` | found by `loss="vmc"` search (2.1 s) | `14` | `14.000000 ± 0`; `finalize_many_body`: `exactly_verified`, `E = 14` | `5·10⁻³⁰` |
 | Moshinsky, `N = 2`, `k = 4` (3D) | `B(R2,P2)`, SR from a perturbed start | `6` (exact) | `6.000000 ± 0`, weights `−½, −½` (exact) | `1·10⁻²⁷` |
 | coupled oscillators, `N = 8`, `k = 1` | same | `33` (exact) | `33.000000 ± 0`, weights `−½, −⅛` (exact) | `2·10⁻²⁷` |
-| Hooke's atom, `k = ¼` | found by `loss="vmc"` search over `B(U(P),R2)` (2.6 s) | `2` (exact) | `2.000000 ± 0` | `2·10⁻³²` |
+| Hooke's atom, `k = ¼` | found by `loss="vmc"` search over `B(U(P),R2)` (2.6 s) | `2` (exact) | `2.000000 ± 0`; `finalize_many_body`: `exactly_verified`, `E = 2` | `2·10⁻³²` |
 | Hooke's atom | Gaussian × cusp-fixed Padé–Jastrow, SR | `2` | `2.000102 ± 0.000037` | `1.5·10⁻⁴` |
 | helium | `e^{−27/16 (r₁+r₂)}` (cusps violated) | `−2.84765625` (exact for this trial) | `−2.8462 ± 0.0021` | `0.87` |
 | helium | `e^{−2(r₁+r₂)}` (e–n cusp only) | `−2.75` (exact for this trial) | `−2.7497 ± 0.0013` | `1.07` |
@@ -221,11 +221,12 @@ are closed forms (Calogero 1971; Moshinsky 1968 and its `N`-particle normal
 modes; Hooke's atom at `k = ¼`: Kais, Herschbach & Levine 1989, Taut 1993,
 `ψ = (1 + r₁₂/2) e^{−(r₁² + r₂²)/4}`). The search recovers Hooke's closed
 form exactly, `log(1 + r₁₂/2) − (r₁² + r₂²)/4`, and `cusp_conditions` proves
-its electron–electron cusp; `finalize_many_body`'s grouped zero test of the
-log-form residual leaves that one `unverified` (a rational function of the
-square root `r₁₂` that the grouping does not reduce), so for Hooke's atom the
-exact energy `2` is the literature's, confirmed — statistically — by the
-zero variance.
+its electron–electron cusp; `finalize_many_body` then **proves**
+`Hψ = 2ψ` exactly: the pair group of the log-form residual is a rational
+function of `x` and the distance `r₁₂ = √Q`, which is put over one
+denominator, reduced modulo `(√Q)² = Q`, and cleared of `√Q` in the
+denominator by its conjugate; what remains is the constant `2` (status
+`exactly_verified`, the energy derived, not taken from the literature).
 
 **The cusps and the variance.** Without the electron–electron cusp the
 local energy has a `1/r₁₂` spike: on samples with `r₁₂ < 0.1` the variance of
