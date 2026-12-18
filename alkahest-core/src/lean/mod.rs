@@ -196,7 +196,10 @@ fn rule_kind_entry(rule_name: &str) -> Option<RuleKind> {
         | "pow_of_product_cancel"
         | "sqrt_literal_product"
         | "exp_product_cancel"
-        | "odd_even_symmetry" => Withheld(WITHHELD_NO_TACTIC),
+        | "odd_even_symmetry"
+        // `b^p · b^q = b^(p+q)` for a symbolic exponent: Mathlib's
+        // `Real.rpow_add` needs `0 < b`, which the rule does not record.
+        | "merge_symbolic_powers" => Withheld(WITHHELD_NO_TACTIC),
         // Identities `simplify_trig`, `simplify_log_exp` and the
         // `simplify_full` domain passes apply, for which the generic
         // `ring_nf; simp` fallback was checked against Lean 4 / Mathlib and

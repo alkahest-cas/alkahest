@@ -1550,6 +1550,164 @@ impl RewriteRule for DivSelf {
 }
 
 // ---------------------------------------------------------------------------
+// MergeSymbolicPowers: b^p · b^q → b^(p+q) when an exponent is symbolic
+// ---------------------------------------------------------------------------
+
+/// `b^p · b^q → b^(p+q)` in a commutative product where at least one of the
+/// exponents is not a numeric literal: `x · x^(x−1) → x^x`.
+///
+/// [`DivSelf`] sums integer exponents only, so a symbolic one (`x^(x−1)`, the
+/// derivative of `x^x`) never met its base's other factors and
+/// `lim_{x→0⁺} (x^x − 1)/x` stalled on `x · x^(x−1)`.
+///
+/// Soundness. On the principal branch `b^p = exp(p·Log b)` for `b ≠ 0`, so
+/// `b^p · b^q = exp((p+q)·Log b) = b^(p+q)` for **every** `p`, `q` — real or
+/// complex, integer or not — and every nonzero `b`, real or complex. The
+/// excluded points are those of [`DivSelf`]: a base that is a literal `0`
+/// (`0^1 · 0^(−1)` is undefined, `0^0` is not) or that may be non-finite
+/// (`∞^a · ∞^(−a)`); both are declined. A symbolic base that happens to be
+/// `0` is merged exactly as `DivSelf` merges `x² · x⁻¹ → x`: the two sides
+/// agree wherever the left one is defined.
+///
+/// Only a base with a factor whose exponent mentions the base's own symbols
+/// is touched (`exponent_mentions_base`); every other product keeps
+/// `DivSelf`'s forms.
+pub struct MergeSymbolicPowers;
+
+/// `(base, exponent)` of a factor: `b^e` itself, anything else as `f^1`.
+fn base_and_exponent(f: ExprId, pool: &ExprPool) -> (ExprId, Option<ExprId>) {
+    pool.with(f, |d| match d {
+        ExprData::Pow { base, exp } => (*base, Some(*exp)),
+        _ => (f, None),
+    })
+}
+
+/// An exponent that is not a numeric literal.
+fn is_symbolic_exponent(e: ExprId, pool: &ExprPool) -> bool {
+    !pool.with(e, |d| {
+        matches!(
+            d,
+            ExprData::Integer(_) | ExprData::Rational(_) | ExprData::Float(_)
+        )
+    })
+}
+
+/// Whether exponent `e` mentions a symbol of base `b` — `x^(x−1)`, the shape
+/// the power rule writes for the derivative of a tower `x^x`.
+///
+/// The rule is deliberately limited to these: merging every symbolic power
+/// (`q^n · q → q^(n+1)`, `u^m · u⁻¹ → u^(m−1)`) changed the forms that other
+/// algorithms split on — the q-recurrence certificate reader then saw a
+/// non-integer power of `q`, and the Lie-symmetry classification of
+/// `u_t = (u^m u_x)_x` lost its scaling generator. Those products keep
+/// `DivSelf`'s forms.
+fn exponent_mentions_base(e: ExprId, b: ExprId, pool: &ExprPool) -> bool {
+    let mut base_symbols = Vec::new();
+    let mut stack = vec![b];
+    while let Some(n) = stack.pop() {
+        pool.with(n, |d| match d {
+            ExprData::Symbol { .. } => base_symbols.push(n),
+            ExprData::Add(xs) | ExprData::Mul(xs) | ExprData::Func { args: xs, .. } => {
+                stack.extend_from_slice(xs)
+            }
+            ExprData::Pow { base, exp } => {
+                stack.push(*base);
+                stack.push(*exp);
+            }
+            _ => {}
+        });
+    }
+    base_symbols
+        .iter()
+        .any(|&v| crate::kernel::subs::mentions_var(e, v, pool))
+}
+
+impl RewriteRule for MergeSymbolicPowers {
+    fn node_kinds(&self) -> NodeKinds {
+        NodeKinds::MUL
+    }
+    fn name(&self) -> &'static str {
+        "merge_symbolic_powers"
+    }
+
+    fn apply(&self, expr: ExprId, pool: &ExprPool) -> Option<(ExprId, DerivationLog)> {
+        // Cheap reject: some factor is a power with a symbolic exponent.
+        let args = pool.with(expr, |d| match d {
+            ExprData::Mul(v)
+                if v.len() >= 2
+                    && v.iter().any(|&a| {
+                        matches!(base_and_exponent(a, pool), (_, Some(e)) if is_symbolic_exponent(e, pool))
+                    }) =>
+            {
+                Some(v.clone())
+            }
+            _ => None,
+        })?;
+        if !args
+            .iter()
+            .all(|&a| crate::kernel::expr_props::mult_tree_is_commutative(pool, a))
+        {
+            return None;
+        }
+        let split: Vec<(ExprId, Option<ExprId>)> =
+            args.iter().map(|&a| base_and_exponent(a, pool)).collect();
+        // Bases to merge: a symbolic exponent, a second factor, and a base
+        // that is neither a literal zero nor possibly non-finite.
+        let mut merge: Vec<ExprId> = Vec::new();
+        for (i, &(b, e)) in split.iter().enumerate() {
+            if !e.is_some_and(|e| {
+                is_symbolic_exponent(e, pool) && exponent_mentions_base(e, b, pool)
+            }) || merge.contains(&b)
+            {
+                continue;
+            }
+            let repeated = split
+                .iter()
+                .enumerate()
+                .any(|(j, &(c, _))| j != i && c == b);
+            // `x^(∞·x) · x^(−∞·x)` is not `x^0`: an exponent that may be
+            // non-finite keeps that base's factors apart.
+            let finite_exponents = !split
+                .iter()
+                .any(|&(c, f)| c == b && f.is_some_and(|f| pool.has_non_finite(f)));
+            if repeated && finite_exponents && !is_zero(b, pool) && !pool.has_non_finite(b) {
+                merge.push(b);
+            }
+        }
+        if merge.is_empty() {
+            return None;
+        }
+        let one = pool.integer(1_i32);
+        let mut out: Vec<ExprId> = Vec::with_capacity(args.len());
+        let mut done: Vec<ExprId> = Vec::new();
+        for (k, &(b, _)) in split.iter().enumerate() {
+            if !merge.contains(&b) {
+                out.push(args[k]);
+                continue;
+            }
+            if done.contains(&b) {
+                continue;
+            }
+            done.push(b);
+            let exps: Vec<ExprId> = split
+                .iter()
+                .filter(|&&(c, _)| c == b)
+                .map(|&(_, e)| e.unwrap_or(one))
+                .collect();
+            out.push(pool.pow(b, pool.add(exps)));
+        }
+        let after = match out.len() {
+            1 => out[0],
+            _ => pool.mul(out),
+        };
+        if after == expr {
+            return None;
+        }
+        Some((after, one_step(self.name(), expr, after)))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // FlattenMul/FlattenAdd: flatten nested n-ary nodes
 //   Mul([a, Mul([b, c]), d]) → Mul([a, b, c, d])
 //   Add([a, Add([b, c]), d]) → Add([a, b, c, d])
@@ -3091,6 +3249,61 @@ mod tests {
         let expr = pool.mul(vec![x2, x_inv]);
         let (result, _) = DivSelf.apply(expr, &pool).unwrap();
         assert_eq!(result, x);
+    }
+
+    // --- MergeSymbolicPowers ---
+
+    #[test]
+    fn symbolic_exponents_of_one_base_merge() {
+        let pool = p();
+        let x = pool.symbol("x", Domain::Real);
+        let a = pool.symbol("a", Domain::Real);
+        let xm1 = pool.add(vec![x, pool.integer(-1)]);
+        // x · x^(x−1) → x^(x + (x − 1)·…): the exponents are summed.
+        let e = pool.mul(vec![x, pool.pow(x, xm1)]);
+        let (r, _) = MergeSymbolicPowers.apply(e, &pool).unwrap();
+        assert_eq!(r, pool.pow(x, pool.add(vec![xm1, pool.integer(1)])));
+        // x^x · x^(2x) → x^(3x)-shaped sum; but x^a · x^(−a) with an exponent
+        // free of the base is left to the other rules.
+        let e = pool.mul(vec![
+            pool.integer(3),
+            pool.pow(x, x),
+            pool.pow(x, pool.mul(vec![pool.integer(2), x])),
+        ]);
+        assert!(MergeSymbolicPowers.apply(e, &pool).is_some());
+        let e = pool.mul(vec![
+            pool.integer(3),
+            pool.pow(x, a),
+            pool.pow(x, pool.mul(vec![pool.integer(-1), a])),
+        ]);
+        assert!(MergeSymbolicPowers.apply(e, &pool).is_none());
+        // Declined: all-numeric exponents (DivSelf's business), one factor
+        // per base, a literal zero base and a non-finite base.
+        let x2 = pool.pow(x, pool.integer(2));
+        assert!(MergeSymbolicPowers
+            .apply(pool.mul(vec![x, x2]), &pool)
+            .is_none());
+        let y = pool.symbol("y", Domain::Real);
+        assert!(MergeSymbolicPowers
+            .apply(pool.mul(vec![y, pool.pow(x, a)]), &pool)
+            .is_none());
+        let zero = pool.integer(0);
+        assert!(MergeSymbolicPowers
+            .apply(
+                pool.mul(vec![pool.pow(zero, a), pool.pow(zero, pool.integer(-1))]),
+                &pool
+            )
+            .is_none());
+        let inf = pool.pos_infinity();
+        assert!(MergeSymbolicPowers
+            .apply(pool.mul(vec![pool.pow(inf, a), inf]), &pool)
+            .is_none());
+        // A non-finite exponent: `x^(∞·x) · x^(−∞·x)` stays apart.
+        let ix = pool.mul(vec![inf, x]);
+        let nix = pool.mul(vec![pool.integer(-1), inf, x]);
+        assert!(MergeSymbolicPowers
+            .apply(pool.mul(vec![pool.pow(x, ix), pool.pow(x, nix)]), &pool)
+            .is_none());
     }
 
     // --- CanonicalOrder ---
