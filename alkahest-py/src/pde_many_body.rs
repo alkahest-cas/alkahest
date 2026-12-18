@@ -243,18 +243,101 @@ fn _mb_verify(
     let r = with_pool(py, &pool, |p| {
         mb::verify_many_body(ps, v, e, &sys, &opts, p)
     })?;
+    Ok(verification_dict(py, &r, &pool)?.into_any().unbind())
+}
+
+fn verification_dict<'py>(
+    py: Python<'py>,
+    r: &mb::ManyBodyVerification,
+    pool: &Py<PyExprPool>,
+) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("status", r.status.as_str())?;
     d.set_item("verified", r.status.is_verified())?;
-    d.set_item("residual", wrap(py, r.residual, &pool))?;
+    d.set_item("residual", wrap(py, r.residual, pool))?;
     d.set_item("method", r.method)?;
     d.set_item("domain", r.domain.clone())?;
     let l = PyList::empty(py);
     for c in &r.concrete {
-        l.append(concrete_dict(py, c, &pool)?)?;
+        l.append(concrete_dict(py, c, pool)?)?;
     }
     d.set_item("concrete", l)?;
-    Ok(d.into_any().unbind())
+    Ok(d)
+}
+
+/// Private: `Hψ = Eψ` for every `N` and every dimension `D` (a symbol).
+#[pyfunction]
+#[pyo3(signature = (psi, potential, energy, x, n, d, kinetic=None, concrete=vec![2, 3]))]
+#[allow(clippy::too_many_arguments)]
+fn _mb_verify_symbolic_dim(
+    py: Python<'_>,
+    psi: &Bound<'_, PyAny>,
+    potential: &Bound<'_, PyAny>,
+    energy: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    n: &Bound<'_, PyAny>,
+    d: &Bound<'_, PyAny>,
+    kinetic: Option<&Bound<'_, PyAny>>,
+    concrete: Vec<u32>,
+) -> PyResult<Py<PyAny>> {
+    let pool = first_pool(x)?;
+    let (xx, nn, dd) = (
+        expr_in(x, &pool, "many_body")?,
+        expr_in(n, &pool, "many_body")?,
+        expr_in(d, &pool, "many_body")?,
+    );
+    let (ps, v, e) = parts(psi, potential, energy, &pool)?;
+    let opts = options(kinetic, concrete, &pool)?;
+    let r = with_pool(py, &pool, |p| {
+        alkahest_core::pde::many_body_dim::verify_many_body_symbolic_dim(
+            ps, v, e, xx, nn, dd, &opts, p,
+        )
+    })?;
+    let out = PyDict::new(py);
+    out.set_item("status", r.status.as_str())?;
+    out.set_item("verified", r.status.is_verified())?;
+    out.set_item("dims", r.dims.clone())?;
+    out.set_item("body_points", r.body_points)?;
+    out.set_item("degree_in_d", r.degree_in_d)?;
+    out.set_item("argument", r.argument.clone())?;
+    out.set_item("domain", r.domain.clone())?;
+    let l = PyList::empty(py);
+    for v in &r.per_dim {
+        l.append(verification_dict(py, v, &pool)?)?;
+    }
+    out.set_item("per_dim", l)?;
+    Ok(out.into_any().unbind())
+}
+
+/// Private: the coincidence and boundary conditions of a many-body claim.
+#[pyfunction]
+#[pyo3(signature = (psi, potential, x, n, dim=1))]
+fn _mb_conditions(
+    py: Python<'_>,
+    psi: &Bound<'_, PyAny>,
+    potential: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    n: &Bound<'_, PyAny>,
+    dim: usize,
+) -> PyResult<Py<PyAny>> {
+    let pool = first_pool(x)?;
+    let sys = system(x, n, dim, &pool, py)?;
+    let (ps, v) = (
+        expr_in(psi, &pool, "many_body")?,
+        expr_in(potential, &pool, "many_body")?,
+    );
+    let items = with_pool(py, &pool, |p| {
+        Ok(alkahest_core::pde::many_body_conditions::many_body_conditions(ps, v, &sys, p))
+    })?;
+    let l = PyList::empty(py);
+    for c in items {
+        let d = PyDict::new(py);
+        d.set_item("kind", c.kind)?;
+        d.set_item("status", c.status)?;
+        d.set_item("detail", c.detail)?;
+        l.append(d)?;
+    }
+    Ok(l.into_any().unbind())
 }
 
 /// Private: the exact check of `Hψ = Eψ` at one particle number.
@@ -291,6 +374,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_mb_zero_test, m)?)?;
     m.add_function(wrap_pyfunction!(_mb_verify, m)?)?;
     m.add_function(wrap_pyfunction!(_mb_verify_concrete, m)?)?;
+    m.add_function(wrap_pyfunction!(_mb_verify_symbolic_dim, m)?)?;
+    m.add_function(wrap_pyfunction!(_mb_conditions, m)?)?;
     m.add("PairSumError", m.py().get_type::<PyPairSumError>())?;
     Ok(())
 }
