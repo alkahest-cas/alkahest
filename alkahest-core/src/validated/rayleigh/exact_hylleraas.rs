@@ -15,6 +15,9 @@
 //!   `r₁ = t x, r₂ = t(1 − x)`, so `J_s = t^{s+1} j_s(x)` and
 //!   `I = (p+q+s+2)!/α^{p+q+s+3} · ∫₀¹ x^p (1−x)^q j_s(x) dx`, which lies in
 //!   `Q + Q·ln 2 + Q·π²` (`j_{−1}(x) = −ln|2x − 1|`).
+//! * `α ≠ β`, `p, q, s ≥ −1`: the same substitution with the rational weight
+//!   `(β + (α−β)x)^{−(N+1)}`, by partial fractions; values in
+//!   `Q + Σ Q·ln q + Σ Q·Li₂(z)` (see `y_unequal`).
 
 use super::closed::{Basis, Closed};
 use super::exact_cart::parse_terms;
@@ -210,6 +213,222 @@ fn y_integral(p: i32, q: i32, s: i32) -> Closed {
     out.scale(&f)
 }
 
+// ── unequal exponents with singular powers ───────────────────────────────
+//
+// For `α ≠ β` the same substitution `r₁ = t x, r₂ = t(1 − x)` gives
+// `I = N! ∫₀¹ x^p (1−x)^q j_s(x) c(x)^{−(N+1)} dx` with
+// `c(x) = β + (α − β) x > 0` on `[0, 1]` and `N = p + q + s + 2`. With
+// `y = 2x − 1` the integrand is a rational function of `y` with poles at
+// `y = ±1` (simple, from `p` or `q = −1`) and at `y₀ = −(α+β)/(α−β)`,
+// `|y₀| > 1`, times `j(|y|)`. Folding `[−1, 0]` onto `[0, 1]` and expanding
+// in partial fractions reduces everything to
+//
+// * `∫₀¹ u^k j(u) du` — rational;
+// * `∫₀¹ (u − r)^{−k} j(u) du` — for `s ≥ 0` rationals and `ln|(1−r)/r|`;
+//   for `s = −1` (`j = −ln u`) also `Li₂(1/r)` (`Li₂(±1)` for `r = ±1`).
+//
+// So the values lie in `Q + Σ Q·ln(q) + Σ Q·Li₂(z)` with rational `q > 0`,
+// `|z| < 1`, each enclosed by Arb.
+
+/// Taylor coefficients of `num(u)` at `u = r`: `num(r + h) = Σ c_i h^i`.
+fn utaylor(num: &UPoly, r: &Rational) -> UPoly {
+    // repeated synthetic division
+    let mut rem = num.clone();
+    let mut out = Vec::with_capacity(num.len());
+    while !rem.is_empty() {
+        out.push(ueval(&rem, r));
+        rem = udiv_lin(&rem, r);
+    }
+    out
+}
+
+fn umul(a: &UPoly, b: &UPoly) -> UPoly {
+    if a.is_empty() || b.is_empty() {
+        return vec![];
+    }
+    let mut r = vec![Rational::new(); a.len() + b.len() - 1];
+    for (i, x) in a.iter().enumerate() {
+        for (j, y) in b.iter().enumerate() {
+            r[i + j] += Rational::from(x * y);
+        }
+    }
+    r
+}
+
+/// Quotient of `num` by the monic `den` (the remainder is discarded).
+fn udiv_quot(num: &UPoly, den: &UPoly) -> UPoly {
+    let dn = den.len() - 1;
+    if num.len() <= dn {
+        return vec![];
+    }
+    let mut rem = num.clone();
+    let mut q = vec![Rational::new(); num.len() - dn];
+    for k in (0..q.len()).rev() {
+        let c = rem[k + dn].clone() / &den[dn];
+        for (i, d) in den.iter().enumerate() {
+            rem[k + i] -= Rational::from(&c * d);
+        }
+        q[k] = c;
+    }
+    q
+}
+
+/// Partial fractions of `num / Π (u − r)^m` over distinct rational roots:
+/// a polynomial part and terms `(r, k, c)` meaning `c/(u − r)^k`.
+fn partial_fractions(
+    num: &UPoly,
+    roots: &[(Rational, u32)],
+) -> (UPoly, Vec<(Rational, u32, Rational)>) {
+    let mut den: UPoly = vec![Rational::from(1)];
+    for (r, m) in roots {
+        for _ in 0..*m {
+            den = umul(&den, &vec![-r.clone(), Rational::from(1)]);
+        }
+    }
+    let poly = udiv_quot(num, &den);
+    let mut parts = Vec::new();
+    for (idx, (r, m)) in roots.iter().enumerate() {
+        let m = *m as usize;
+        // Taylor of num at r, truncated to order m − 1
+        let mut g: UPoly = utaylor(num, r);
+        g.truncate(m);
+        g.resize(m, Rational::new());
+        for (jdx, (r2, m2)) in roots.iter().enumerate() {
+            if jdx == idx {
+                continue;
+            }
+            // 1/(d + h)^{m2} = d^{−m2} Σ_i (−1)^i C(m2+i−1, i) h^i / d^i
+            let d = Rational::from(r - r2);
+            let mut ser = vec![Rational::new(); m];
+            let dm = rpow(&d, *m2).recip();
+            for (i, si) in ser.iter_mut().enumerate() {
+                let c = binom(*m2 + i as u32 - 1, i as u32) * sign(i as u32);
+                *si = c * &dm / rpow(&d, i as u32);
+            }
+            let mut prod = umul(&g, &ser);
+            prod.truncate(m);
+            g = prod;
+        }
+        for k in 1..=m {
+            let c = g[m - k].clone();
+            if c != 0 {
+                parts.push((r.clone(), k as u32, c));
+            }
+        }
+    }
+    (poly, parts)
+}
+
+/// `∫₀¹ (u − r)^e du` for an integer `e`, `r ∉ (0, 1)`, and `r ≠ 0, 1`
+/// when `e ≤ −1`.
+fn prim(acc: &mut Closed, r: &Rational, e: i32, w: &Rational) {
+    if e == -1 {
+        // ln|(1 − r)/(−r)|
+        let x = (Rational::from(1) - r) / Rational::from(-r);
+        acc.add_ln(&Rational::from(x.abs_ref()), w.clone());
+        return;
+    }
+    let one_minus = Rational::from(1) - r;
+    let minus_r = Rational::from(-r);
+    let f = e + 1;
+    let pw = |b: &Rational| -> Rational {
+        if f >= 0 {
+            rpow(b, f as u32)
+        } else {
+            rpow(b, (-f) as u32).recip()
+        }
+    };
+    let v = (pw(&one_minus) - pw(&minus_r)) / Rational::from(f);
+    acc.add_term(Basis::One, v * w);
+}
+
+/// `∫₀¹ (u − r)^{−k} j(u) du`, times `w`, for the radial kernel `j` of
+/// order `s` (`j = (1 − u^n)/n` with `n = s + 1`, or `−ln u` for `s = −1`).
+fn pole_integral(acc: &mut Closed, r: &Rational, k: u32, s: i32, w: &Rational) {
+    let k = k as i32;
+    if s >= 0 {
+        let n = (s + 1) as u32;
+        let inv_n = Rational::from((1, n));
+        // 1 − u^n = (1 − r^n) − Σ_{i≥1} C(n,i) r^{n−i} (u − r)^i
+        let c0 = Rational::from(1) - rpow(r, n);
+        if c0 != 0 {
+            prim(acc, r, -k, &(c0 * &inv_n * w));
+        }
+        for i in 1..=n {
+            let c = binom(n, i) * rpow(r, n - i) * &inv_n * w;
+            prim(acc, r, i as i32 - k, &(-c));
+        }
+    } else if k == 1 {
+        // −∫ ln u/(u − r) du = −Li₂(1/r)
+        let z = r.clone().recip();
+        acc.add_li2(&z, -w.clone());
+    } else {
+        // integrate by parts: (1/m) Σ_{i<m} (−r)^{−1−i} ∫ (u − r)^{i−m}, m = k − 1
+        let m = (k - 1) as u32;
+        let minus_r = Rational::from(-r);
+        for i in 0..m {
+            let c = rpow(&minus_r, i + 1).recip() / Rational::from(m) * w;
+            prim(acc, r, i as i32 - m as i32, &c);
+        }
+    }
+}
+
+/// `∫₀¹ u^k j(u) du`.
+fn mono_integral(k: u32, s: i32) -> Rational {
+    if s >= 0 {
+        let n = (s + 1) as u32;
+        (Rational::from((1, k + 1)) - Rational::from((1, k + n + 1))) / Rational::from(n)
+    } else {
+        Rational::from((1, (k + 1) * (k + 1)))
+    }
+}
+
+/// `K = ∫₀¹ (1+u)^a (1−u)^b (u − w)^{−m} j(u) du`, `a, b ≥ −1`, `|w| > 1`.
+fn k_fold(a: i32, b: i32, m: u32, w: &Rational, s: i32) -> Closed {
+    // (1−u)^b = (−1)^b (u − 1)^b
+    let mut num = umul(
+        &upow_lin(1, 1, a.max(0) as u32),
+        &upow_lin(-1, 1, b.max(0) as u32),
+    );
+    if b.rem_euclid(2) == 1 {
+        num = num.into_iter().map(|v| -v).collect();
+    }
+    let mut roots = vec![(w.clone(), m)];
+    if a < 0 {
+        roots.push((Rational::from(-1), 1));
+    }
+    if b < 0 {
+        roots.push((Rational::from(1), 1));
+    }
+    let (poly, parts) = partial_fractions(&num, &roots);
+    let mut out = Closed::zero();
+    for (k, c) in poly.iter().enumerate() {
+        out.add_term(Basis::One, Rational::from(c * &mono_integral(k as u32, s)));
+    }
+    for (r, k, c) in &parts {
+        pole_integral(&mut out, r, *k, s, c);
+    }
+    out
+}
+
+/// `∫₀¹ x^p (1−x)^q j_s(x) (β + (α−β)x)^{−(N+1)} dx`, `N = p + q + s + 2`,
+/// for `α ≠ β` (both positive) and `p, q, s ≥ −1`.
+fn y_unequal(p: i32, q: i32, s: i32, alpha: &Rational, beta: &Rational) -> Closed {
+    let m = (p + q + s + 3) as u32;
+    let kappa = Rational::from(alpha - beta) / 2u32;
+    let y0 = -Rational::from(alpha + beta) / Rational::from(alpha - beta);
+    let first = k_fold(p, q, m, &y0, s);
+    let second = k_fold(q, p, m, &Rational::from(-&y0), s);
+    let total = first.add(&second.scale(&sign(m)));
+    let e2 = p + q + 1;
+    let f2 = if e2 >= 0 {
+        Rational::from((1, Integer::from(Integer::u_pow_u(2, e2 as u32))))
+    } else {
+        Rational::from(Integer::from(Integer::u_pow_u(2, (-e2) as u32)))
+    };
+    total.scale(&(f2 / rpow(&kappa, m)))
+}
+
 #[derive(Clone, Copy)]
 enum Which {
     Form,
@@ -244,12 +463,12 @@ fn integrate(
                 },
             });
         }
-        if a != b {
-            return Err(nif(
-                "a singular term of ||H psi||^2 with unequal exponents in r1 and r2 has no closed form here (log terms); <H> alone is still exact",
-            ));
-        }
         let nn = (pe + qe + se + 2) as u32;
+        if a != b {
+            let y = y_unequal(pe, qe, se, a, b);
+            *acc = acc.add(&y.scale(&(coef * fact(nn))));
+            continue;
+        }
         let scale = coef * fact(nn) / rpow(a, nn + 1);
         let y = y_integral(pe, qe, se);
         *acc = acc.add(&y.scale(&scale));
@@ -395,9 +614,55 @@ pub(crate) fn hylleraas(
     })
 }
 
+/// `∫ p e^{−α r₁ − β r₂} r₁ r₂ r₁₂ dr₁ dr₂ dr₁₂` over the triangle (the
+/// `8π²` dropped) for a polynomial `p` with non-negative exponents and
+/// `α, β > 0`: an exact rational.
+pub(crate) fn triangle_integral(p: &Poly, a: &Rational, b: &Rational) -> Option<Rational> {
+    if *a <= 0 || *b <= 0 || p.terms.keys().any(|m| m.iter().any(|&e| e < 0)) {
+        return None;
+    }
+    let mut acc = Closed::zero();
+    integrate(&mut acc, p, a, b, &Rational::from(1), Which::Form).ok()?;
+    if acc.0.keys().any(|k| *k != Basis::One) {
+        return None;
+    }
+    Some(acc.0.get(&Basis::One).cloned().unwrap_or_default())
+}
+
+/// Whether `ψ(r₁, r₂, r₁₂) = ψ(r₂, r₁, r₁₂)` identically, decided on the
+/// parsed `Σ P_k e^{−a_k r₁ − b_k r₂}` form (exact: the parse is canonical).
+pub(crate) fn exchange_symmetric(pool: &ExprPool, psi: ExprId, vars: &[ExprId]) -> Option<bool> {
+    let terms = parse_terms(pool, psi, vars, 1).ok()?;
+    let swap = |p: &Poly| -> Poly {
+        let mut out = Poly::zero(p.n);
+        for (m, q) in &p.terms {
+            let mut m2 = m.clone();
+            m2.swap(0, 1);
+            out.add_term(m2, q.clone());
+        }
+        out
+    };
+    let mut a: std::collections::BTreeMap<Poly, Poly> = std::collections::BTreeMap::new();
+    let mut b: std::collections::BTreeMap<Poly, Poly> = std::collections::BTreeMap::new();
+    for t in &terms {
+        let e = a.entry(t.l.clone()).or_insert_with(|| Poly::zero(3));
+        *e = e.add(&t.p);
+        let e = b.entry(swap(&t.l)).or_insert_with(|| Poly::zero(3));
+        *e = e.add(&swap(&t.p));
+    }
+    a.retain(|_, v| !v.is_zero());
+    b.retain(|_, v| !v.is_zero());
+    Some(a == b)
+}
+
 #[cfg(test)]
 pub(crate) fn test_i_region(p: u32, q: u32, s: u32, a: &Rational, b: &Rational) -> Rational {
     i_region(p, q, s, a, b)
+}
+
+#[cfg(test)]
+pub(crate) fn test_y_unequal(p: i32, q: i32, s: i32, a: &Rational, b: &Rational) -> Closed {
+    y_unequal(p, q, s, a, b)
 }
 
 #[cfg(test)]

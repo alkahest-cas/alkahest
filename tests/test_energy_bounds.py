@@ -98,7 +98,11 @@ def test_helium_screened_hydrogenic_27_16():
     assert b.upper == pytest.approx(-2.84765625)
     t = temple_bound(psi, [r1, r2, r12], v, coords="hylleraas")
     assert t.lower <= HE_EXACT <= t.upper
-    assert t.e1_lower[0] == -2.5
+    # the trial is exchange-symmetric, so eps1 comes from Bazley's
+    # intermediate problem: above the comparison value -5/2, below the true
+    # 2^1S level -2.145974
+    assert -2.5 < t.e1_lower[0] <= -2.145974
+    assert t.lower > -4.2  # was -5.43 with eps1 = -5/2
 
 
 def test_helium_hylleraas_correlated_trial_improves():
@@ -261,3 +265,74 @@ def test_certificate_dict():
     for k in ["kind", "lower", "upper", "tier", "rigorous", "assumptions", "log", "e1_source"]:
         assert k in d
     assert d["tier"] == "exact"
+
+
+def _helium_hylleraas(pool):
+    r1, r2, r12 = pool.symbol("r1"), pool.symbol("r2"), pool.symbol("r12")
+    return r1, r2, r12, -2 * r1**-1 - 2 * r2**-1 + r12**-1
+
+
+def test_eckart_open_shell_temple():
+    # Eckart's trial: <H^2> needs log and dilogarithm terms (unequal exponents)
+    pool = ak.ExprPool()
+    r1, r2, r12, v = _helium_hylleraas(pool)
+    a, b = pool.rational(109, 50), pool.rational(119, 100)
+    psi = ak.exp(-a * r1 - b * r2) + ak.exp(-b * r1 - a * r2)
+    m = energy_moments(psi, [r1, r2, r12], v, coords="hylleraas", tier="exact")
+    lo, hi = m.h2_mean
+    assert hi - lo < 1e-12
+    assert "Li2" in m.closed_form or "ln" in m.closed_form
+    t = temple_bound(psi, [r1, r2, r12], v, coords="hylleraas")
+    assert t.rigorous
+    assert t.tier == "exact"
+    assert t.lower <= HE_EXACT <= t.upper
+    assert t.upper == pytest.approx(-2.8756583, abs=1e-6)
+    assert t.lower > -3.6
+
+
+def test_derive_e1_lower_bazley_needs_symmetric_trial():
+    pool = ak.ExprPool()
+    r1, r2, r12, v = _helium_hylleraas(pool)
+    sym = ak.exp(-2 * (r1 + r2))
+    d = derive_e1_lower(v, [r1, r2, r12], coords="hylleraas", psi=sym)
+    assert -2.5 < d["lower"] <= -2.145974
+    assert "Bazley" in d["source"]
+    asym = ak.exp(-2 * r1 - r2)
+    d2 = derive_e1_lower(v, [r1, r2, r12], coords="hylleraas", psi=asym)
+    assert d2["exact"] == "-5/2"
+
+
+def test_cartesian_gaussian_coulomb_boys():
+    # psi = exp(-a (r1^2 + r2^2)) for helium in 6 Cartesian coordinates:
+    # E(a) = 3a - 4Z sqrt(2a/pi) + 2 sqrt(a/pi)
+    pool = ak.ExprPool()
+    x1, y1, z1, x2, y2, z2 = (pool.symbol(n) for n in ("x1", "y1", "z1", "x2", "y2", "z2"))
+    a = pool.rational(3, 5)
+    psi = ak.exp(-a * (x1**2 + y1**2 + z1**2 + x2**2 + y2**2 + z2**2))
+    v = (
+        -2 / ak.sqrt(x1**2 + y1**2 + z1**2)
+        - 2 / ak.sqrt(x2**2 + y2**2 + z2**2)
+        + 1 / ak.sqrt((x1 - x2) ** 2 + (y1 - y2) ** 2 + (z1 - z2) ** 2)
+    )
+    b = rayleigh_bound(psi, [x1, y1, z1, x2, y2, z2], v)
+    af = 0.6
+    want = 3 * af - 8 * math.sqrt(2 * af / math.pi) + 2 * math.sqrt(af / math.pi)
+    assert b.tier == "exact"
+    assert b.rigorous
+    assert want <= b.upper < want + 1e-14
+    assert "F_" in b.moments.closed_form
+    with pytest.raises(ak.ValidatedError) as ei:
+        temple_bound(psi, [x1, y1, z1, x2, y2, z2], v, e1_lower=Fraction(-2), tier="exact")
+    assert ei.value.code == "E-MB-200"  # <H^2> with Coulomb terms: refused, not guessed
+
+
+def test_quadrature_3d_rotation_invariant_is_fast_and_tight():
+    pool = ak.ExprPool()
+    x, y, z = pool.symbol("x"), pool.symbol("y"), pool.symbol("z")
+    s = x**2 + y**2 + z**2
+    b = rayleigh_bound(
+        ak.exp(-pool.rational(2, 5) * s), [x, y, z], _half(pool) * s, tier="quadrature"
+    )
+    assert b.tier == "validated_quadrature"
+    assert 1.5 <= b.upper < 1.5376
+    assert any("rotation invariant" in line for line in b.log)
