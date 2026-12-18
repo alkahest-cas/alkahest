@@ -20,8 +20,8 @@ use alkahest_core::{ExprId, ExprPool};
 
 use crate::{
     build_dist, capture_prob_side_conditions, coerce_substituent, guard_depth, guard_depth_all,
-    reset_prob_side_conditions,
-    pool_mismatch_err, prob_error_to_py, PyDistribution, PyExpr, PyExprPool, PyMatrix,
+    pool_mismatch_err, prob_error_to_py, reset_prob_side_conditions, PyDistribution, PyExpr,
+    PyExprPool, PyMatrix,
 };
 
 type CoreResult = Result<alkahest_core::deriv::DerivedExpr<ExprId>, alkahest_core::prob::ProbError>;

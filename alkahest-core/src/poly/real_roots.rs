@@ -1479,12 +1479,18 @@ mod tests {
             let e = try_real_roots(&p).unwrap_err();
             assert!(matches!(e, TryRealRootsError::Budget(_)), "{e:?}");
         }
-        assert!(budget::take_trip().is_none(), "the trip was also left out of band");
+        assert!(
+            budget::take_trip().is_none(),
+            "the trip was also left out of band"
+        );
         {
             let _b = budget::enter(Budget::new().with_max_steps(1));
             let outer = budget::arm();
             assert!(try_real_roots(&p).is_err());
-            assert!(outer.trip().is_some(), "the outer armed block lost the stop");
+            assert!(
+                outer.trip().is_some(),
+                "the outer armed block lost the stop"
+            );
         }
         budget::clear_trip();
     }
