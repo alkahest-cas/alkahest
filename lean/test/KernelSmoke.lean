@@ -84,8 +84,46 @@ theorem t6 (x : ℝ) (h1 : 0 < x) :
       [[([(1, 2), (2, 1)], 1, 1), ([(1, 1)], 1, 1)]]⟩)
     (by decide +kernel) [] x ⟨h1, trivial⟩
 
+-- Congruence: `sin (√2² · x) = sin (2x)`. The two arguments are different atoms' arguments;
+-- `congr` joins them, its argument equality `√2²·x - 2x = x · (√2² - 2)` certified by the
+-- `sqrt` relation after it.
+theorem t7 (x : ℝ) : Real.sin (Real.sqrt (2 : ℝ) ^ 2 * x) = Real.sin ((2 : ℝ) * x) :=
+  checkEq_sound (H := [])
+    (lhs := .app .sin (.mul (.pow (.app .sqrt (.lit 2)) 2) (.var 0)))
+    (rhs := .app .sin (.mul (.lit 2) (.var 0)))
+    (w := ⟨[⟨.var 0, .zero⟩, ⟨.fn .sqrt, .lit 2⟩,
+      ⟨.fn .sin, .mul (.pow (.app .sqrt (.lit 2)) 2) (.var 0)⟩, ⟨.fn .sin, .mul (.lit 2) (.var 0)⟩],
+      [.congr .sin (.mul (.pow (.app .sqrt (.lit 2)) 2) (.var 0)) (.mul (.lit 2) (.var 0))
+        [[([(0, 1)], 1, 1)]],
+       .sqrt (.lit 2)],
+      [[([], 1, 1)], []]⟩)
+    (by decide +kernel) [x] trivial
+
+-- A congruence whose argument equality is not certified is rejected: the cofactor is wrong …
+example : checkEq [] (.app .sin (.mul (.pow (.app .sqrt (.lit 2)) 2) (.var 0)))
+    (.app .sin (.mul (.lit 2) (.var 0)))
+    ⟨[⟨.var 0, .zero⟩, ⟨.fn .sqrt, .lit 2⟩,
+      ⟨.fn .sin, .mul (.pow (.app .sqrt (.lit 2)) 2) (.var 0)⟩, ⟨.fn .sin, .mul (.lit 2) (.var 0)⟩],
+      [.congr .sin (.mul (.pow (.app .sqrt (.lit 2)) 2) (.var 0)) (.mul (.lit 2) (.var 0))
+        [[([(0, 1)], 1, 2)]],
+       .sqrt (.lit 2)],
+      [[([], 1, 1)], []]⟩ = false := by
+  decide +kernel
+
+-- … and it cannot use a relation listed before it (the certified equalities are well founded).
+example : checkEq [] (.app .sin (.mul (.pow (.app .sqrt (.lit 2)) 2) (.var 0)))
+    (.app .sin (.mul (.lit 2) (.var 0)))
+    ⟨[⟨.var 0, .zero⟩, ⟨.fn .sqrt, .lit 2⟩,
+      ⟨.fn .sin, .mul (.pow (.app .sqrt (.lit 2)) 2) (.var 0)⟩, ⟨.fn .sin, .mul (.lit 2) (.var 0)⟩],
+      [.sqrt (.lit 2),
+       .congr .sin (.mul (.pow (.app .sqrt (.lit 2)) 2) (.var 0)) (.mul (.lit 2) (.var 0))
+        [[([(0, 1)], 1, 1)]]],
+      [[], [([], 1, 1)]]⟩ = false := by
+  decide +kernel
+
 #print axioms t5
 #print axioms t6
+#print axioms t7
 
 -- Definite integrals (`Alkahest.Kernel.DefInt`).
 

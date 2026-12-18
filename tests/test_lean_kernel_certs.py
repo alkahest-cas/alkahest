@@ -82,12 +82,29 @@ def test_special_functions_and_roots_take_the_kernel_path(src, name):
         assert token not in r.certificate
 
 
-def test_special_function_falls_back_to_tactic():
-    # ∫ sin(x²) is a Fresnel integral at a rescaled argument: the kernel's
-    # atoms cannot see through the √(2/π) scaling, so it withholds.
-    r = _integrate("sin(x^2)")
+CONSTANT_ARGUMENT_INTEGRANDS = [
+    # Fresnel S/C at √(2/π)·x: sin(π/2·(√(2/π)x)²) is sin(x²) only modulo
+    # √(2/π)² = 2/π — a congruence inside the argument
+    ("sin(x^2)", "Alkahest.Kernel.fresnelS ("),
+    ("cos(x^2)", "Alkahest.Kernel.fresnelC ("),
+    # √(π/4) = ½·√π and √½ = ½·√2: canonical square roots of constants
+    ("exp(-4*x^2)", "Alkahest.Kernel.erf ("),
+    ("exp(-x^2/2)", "Alkahest.Kernel.erf ("),
+]
+
+
+@pytest.mark.parametrize(("src", "name"), CONSTANT_ARGUMENT_INTEGRANDS)
+def test_constants_inside_arguments_take_the_kernel_path(src, name):
+    r = _integrate(src)
     st = r.certificate_status
-    assert st["kernel_detail"] is not None
+    assert st["path"] == "kernel", st
+    assert st["kernel_detail"] is None
+    assert name in r.certificate
+    for token in ("sorry", "admit", "axiom", "native_decide"):
+        assert token not in r.certificate
+
+
+def test_tactic_mode_defines_special_functions_itself():
     # tactic mode still defines `erf` in the certificate itself
     ak.set_lean_certificate_mode("tactic")
     r = _integrate("exp(-x^2)")

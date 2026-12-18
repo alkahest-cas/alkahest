@@ -58,8 +58,8 @@ definitional unfolding. A reader checks the statement, not the data.
    `(u^(1/q))^q = u` (needs `0 ≤ u`), `erfc u = 1 - erf u`,
    `sin² + cos² = 1`, `cosh² - sinh² = 1`, the addition formulas for `sin`,
    `cos`, `sinh`, `cosh` and `exp`, `tan = sin/cos`, `tanh = sinh/cosh`,
-   `log (exp a) = a`, and a few more. Their side conditions are also decided
-   from `H`.
+   `log (exp a) = a`, `√(a·b) = √a·√b`, `√(a⁻¹) = (√a)⁻¹`, `√(a²) = a`, and a
+   few more. Their side conditions are also decided from `H`.
 
 Atoms are given by a table in the witness, but the kernel normalises each
 atom's argument against the earlier entries. So `sin (x + 1)` and
@@ -68,6 +68,16 @@ integrand, are the same atom without any trusted matching. Inverses distribute
 over monomials unconditionally (`(c·a²)⁻¹ = c⁻¹·(a⁻¹)²` holds in Lean's ℝ,
 where `0⁻¹ = 0`). Facts that need a nonzero denominator enter only through the
 relation `u·u⁻¹ = 1`, whose condition the checker decides.
+
+A function argument is normalised as a polynomial, so two arguments that are
+equal only through a relation (`π/2·(√(2/π)·x)²` and `x²`, which need
+`√(2/π)² = 2/π` and `π·π⁻¹ = 1`) give two different atoms. The relation
+`congr f a b cs` joins them: it states `f a = f b` and carries cofactors `cs`
+that certify `a - b` as a combination of the relations listed *after* it in
+the witness. `congrsOk` checks each congruence against that suffix, so the
+certified equalities are well founded, and `Rel.sound` uses `a = b` only
+through that check (`congrsOk_sound`). This is how `∫ sin(x²)` (Fresnel `S` at
+`√(2/π)·x`) and `∫ e^(-x²/2)` (`erf` at `x·√½`) are certified.
 
 ## Special functions and roots
 
@@ -218,10 +228,13 @@ What made the difference:
 The Rust emitter (`alkahest-core/src/lean/kernel.rs`) mirrors the Lean checker
 exactly: the same `D`, the same normal form and the same sign rules. It
 computes the atom table, relations and cofactors the checker will accept, and
-re-verifies the identity before emitting. When it cannot encode an answer
+re-verifies the identity before emitting. Its search tries relations between
+atoms first; only when that fails does it add congruences, and then canonical
+square roots of constant factors (`√(π/4) = ½·√π`, `√(2/π) = √2·(√π)⁻¹`, from
+the unconditional `sqrtMul`/`sqrtInv`/`sqrtSq` instances), so certificates
+the first search finds are unchanged. When it cannot encode an answer
 (`RootSum`, special functions outside the table above such as `EllipticF`,
-constants of unproved sign, atoms whose arguments differ only through an
-irrational scaling such as `fresnels(x·√(2/π))`), `integrate`'s certificate
+constants of unproved sign), `integrate`'s certificate
 falls back to the `HasDerivAt` tactic emitter,
 and `certificate_status["kernel_detail"]` gives the reason
 (`withheld_special_function`, `withheld_unsupported_node`, …). A definite
