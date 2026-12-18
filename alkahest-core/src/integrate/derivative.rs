@@ -415,7 +415,10 @@ mod tests {
         for steps in 1..400 {
             let _b = budget::enter(Budget::new().with_max_steps(steps));
             if let Err(err) = int(e, t, &pool) {
-                assert!(err.code().starts_with("E-BUDGET"), "max_steps={steps}: {err}");
+                assert!(
+                    err.code().starts_with("E-BUDGET"),
+                    "max_steps={steps}: {err}"
+                );
             }
         }
     }
