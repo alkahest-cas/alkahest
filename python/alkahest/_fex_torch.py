@@ -133,6 +133,10 @@ class TorchEvaluator:
             raise _err("a non-diagonal second-order form is not supported on the torch evaluator")
         self.leaf_kinds = list(getattr(template, "leaf_kinds", None) or [])
         self.particles = getattr(template, "particles", None)
+        if "Ps" in self.leaf_kinds or "logsin" in list(getattr(template, "unary", [])):
+            raise _err(
+                "scaled pair leaves (Ps) and logsin are not supported on the torch evaluator"
+            )
         if any(k not in (None, "L") for k in self.leaf_kinds) and problem.time is not None:
             raise _err("many-body leaves need a problem without a time coordinate")
         self.template = template

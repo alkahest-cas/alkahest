@@ -316,9 +316,16 @@ def _item(kind: str, status: str, detail: str) -> dict:
     return {"kind": kind, "status": status, "detail": detail}
 
 
-def fixed_n_conditions(out: dict) -> list[dict]:
+def fixed_n_conditions(out: dict, symbolic: list | None = None) -> list[dict]:
     """The ``coincidence`` and ``boundary`` items for the ``ψ = e^v`` of a
-    ``finalize_many_body`` result (see the module docstring)."""
+    ``finalize_many_body`` result (see the module docstring).
+
+    A scaled pair leaf ``Ps`` (``Σ φ(c·r_ij)``, e.g. the Sutherland factor
+    ``log|sin(c r_ij)|``) makes ``ψ`` periodic rather than decaying; its
+    items are ``symbolic``, the ones :func:`alkahest.experimental.verify_many_body`
+    states for the same ``ψ`` and ``V`` written over a symbolic ``N``
+    (periodicity of ``ψ`` and ``V`` decided exactly), which hold at every
+    ``N`` and so at this one. Without them such a ``ψ`` is not analysed."""
     n, dd = out["particles"]
     try:
         v, logs = _read_v(out)
@@ -331,6 +338,11 @@ def fixed_n_conditions(out: dict) -> list[dict]:
             "sums, and logarithms of positive affine forms in them)"
         )
     if v is None:
+        return [_item("coincidence", "not_analysed", why), _item("boundary", "unknown", why)]
+    if any(key[0] == "sum" and key[1] == "Ps" for key in v["terms"]):
+        if symbolic:
+            return [dict(c) for c in symbolic]
+        why = "a scaled pair leaf Ps: only the symbolic-N conditions apply, and none are available"
         return [_item("coincidence", "not_analysed", why), _item("boundary", "unknown", why)]
     jastrow = _Num(0)
     quad = {"a": _Num(0), "b": _Num(0)}

@@ -347,11 +347,11 @@ def _root_leaves(shape: str, e: list[int], binary: list[str]) -> list[tuple[int,
     return out if go(root, 1) else None
 
 
-def leaf_signature(out: dict) -> tuple[tuple, list]:
+def leaf_signature(out: dict) -> tuple[tuple, list, list]:
     """The pooled leaves ``((kind, phi), …)`` of a ``finalize_many_body``
     result whose skeleton is a ``+``/``−`` tree of leaves, sorted, with their
-    exact signed weights (constant leaves dropped). Raises ``E-FEX-009``
-    otherwise."""
+    exact signed weights and inner scales (``None`` except for ``Ps``;
+    constant leaves dropped). Raises ``E-FEX-009`` otherwise."""
     from .fex import Template
 
     n_p, dd_p = out["particles"]
@@ -361,6 +361,7 @@ def leaf_signature(out: dict) -> tuple[tuple, list]:
         raise _err("the skeleton is not a sum of leaves")
     sig = []
     weights = []
+    scales = []
     for slot, sign in lv:
         kind = t.leaf_kinds[slot]
         phi = out["unary"][out["e"][slot]]
@@ -371,16 +372,36 @@ def leaf_signature(out: dict) -> tuple[tuple, list]:
         w = out["params_exact"][t.param_offsets[slot]]
         if w is None:
             raise _err("a leaf weight is not exact")
+        c = None
+        if kind == "Ps":
+            c = out["params_exact"][t.param_offsets[slot] + 2]
+            if c is None:
+                raise _err("a leaf scale is not exact")
         sig.append((kind, phi))
         weights.append(w if sign > 0 else _negate(w))
+        scales.append(c)
     order = sorted(range(len(sig)), key=lambda k: sig[k])
-    return tuple(sig[k] for k in order), [weights[k] for k in order]
+    return (
+        tuple(sig[k] for k in order),
+        [weights[k] for k in order],
+        [scales[k] for k in order],
+    )
 
 
-def symbolic_system(signature: tuple, weights: list, prob: Any, x: Any, N: Any, dd: int) -> tuple:
+def symbolic_system(
+    signature: tuple,
+    weights: list,
+    prob: Any,
+    x: Any,
+    N: Any,
+    dd: int,
+    scales: list | None = None,
+) -> tuple:
     """``(ψ, V)`` in symbolic-``N`` form: ``ψ`` the product over the pooled
     leaves ``signature`` with the given weight expressions (a Jastrow
-    product for ``P[log]``, ``exp(w Σ φ)`` otherwise), ``V`` from the
+    product for ``P[log]`` and, in one dimension, ``Ps[logsin]`` —
+    ``∏|sin(c(x_i − x_j))|^w`` —, ``exp(w Σ φ)`` otherwise; ``scales`` are
+    the ``Ps`` leaves' inner scales as expressions), ``V`` from the
     problem's one-body and pair functions of ``r``."""
     from . import experimental as akx
     from ._fex_finalize import _unary
@@ -403,13 +424,21 @@ def symbolic_system(signature: tuple, weights: list, prob: Any, x: Any, N: Any, 
         return s if squared else _ak.sqrt(s)
 
     psi = None
-    for (kind, phi), w in zip(signature, weights):
-        pair = kind in ("P", "P2")
+    scales = scales if scales is not None else [None] * len(signature)
+    for (kind, phi), w, c in zip(signature, weights, scales):
+        pair = kind in ("P", "P2", "Ps")
         sq = kind in ("R2", "P2")
-        if pair and phi == "log":
+        if pair and phi == "log" and kind != "Ps":
             factor = akx.pair_product(dist(i, j, sq) ** w, i, j, N)
+        elif kind == "Ps" and phi == "logsin":
+            if dd != 1:
+                raise _err("Ps[logsin] lifts in one dimension only")
+            g = _ak.sin(c * (coord(i, 0) - coord(j, 0)))
+            factor = akx.pair_product(_ak.abs(g) ** w, i, j, N)
         else:
             arg = dist(i, j, sq) if pair else dist(m, None, sq)
+            if kind == "Ps":
+                arg = c * arg
             body = _unary(phi, arg, pool)
             total = akx.pair_sum(body, i, j, N) if pair else akx.Sum(body, m, 1, N)
             factor = _ak.exp(w * total)
@@ -462,12 +491,12 @@ def lift_many_body(results: list[tuple[Any, dict]], *, concrete: tuple = (2, 3, 
         if not out.get("exact") or out.get("energy") is None:
             raise _err("a result is not exact (finalize_many_body did not prove it)")
         n_p, dd_p = out["particles"]
-        sig, weights = leaf_signature(out)
+        sig, weights, scales = leaf_signature(out)
         if signature is None:
             signature = sig
         elif sig != signature:
             raise _err("the results use different skeletons")
-        per_n[n_p] = {"prob": prob, "out": out, "weights": weights, "D": dd_p}
+        per_n[n_p] = {"prob": prob, "out": out, "weights": weights, "scales": scales, "D": dd_p}
     dims = {v["D"] for v in per_n.values()}
     if len(dims) != 1:
         raise _err("the results have different particle dimensions D")
@@ -481,6 +510,15 @@ def lift_many_body(results: list[tuple[Any, dict]], *, concrete: tuple = (2, 3, 
     def fam_of(name: str, vals: dict[int, Any]) -> Any:
         f = guess_family(vals)
         if f is None:
+            # a common transcendental factor (π for a ring scale π/L, π² in
+            # its energy): fit the rational cofactor
+            split = _common_monomial(vals)
+            if split is not None:
+                mono, rest = split
+                f = guess_family(rest)
+                if f is not None:
+                    families[name] = {**f, "factor": str(mono)}
+                    return family_expr(f, N, pool, sorted(vals)) * mono.to_expr(pool)
             raise _err(f"no family in N fits {name} at N = {sorted(vals)}")
         families[name] = f
         return family_expr(f, N, pool, sorted(vals))
@@ -489,7 +527,13 @@ def lift_many_body(results: list[tuple[Any, dict]], *, concrete: tuple = (2, 3, 
         fam_of(f"{kind}[{phi}] weight", {n: v["weights"][k] for n, v in per_n.items()})
         for k, (kind, phi) in enumerate(signature or ())
     ]
-    psi, V = symbolic_system(signature or (), weights, prob0, x, N, dd)
+    scales = []
+    for k, (kind, phi) in enumerate(signature or ()):
+        if kind != "Ps":
+            scales.append(None)
+            continue
+        scales.append(fam_of(f"{kind}[{phi}] scale", {n: v["scales"][k] for n, v in per_n.items()}))
+    psi, V = symbolic_system(signature or (), weights, prob0, x, N, dd, scales)
     from ._fex_many_body import _snap
 
     energy = fam_of("energy", {n: _snap_back(v["out"]["energy"], _snap) for n, v in per_n.items()})
@@ -516,6 +560,25 @@ def lift_many_body(results: list[tuple[Any, dict]], *, concrete: tuple = (2, 3, 
         "fitted_n": sorted(per_n),
         "symbols": {"x": x, "N": N, "dim": dd},
     }
+
+
+def _common_monomial(vals: dict[int, Any]) -> tuple[Any, dict[int, Any]] | None:
+    """``(M, {n: r_n})`` when every value is a rational ``r_n`` times one
+    common basis monomial ``M`` (a ``Const`` such as ``π`` or ``π²``)."""
+    from ._fex_finalize import Const
+
+    mono = None
+    rest: dict[int, Any] = {}
+    for n, c in vals.items():
+        terms = getattr(c, "terms", None)
+        if not isinstance(c, Const) or terms is None or len(terms) != 1:
+            return None
+        r, m = terms[0]
+        if not m or (mono is not None and m != mono):
+            return None
+        mono = m
+        rest[n] = Const.rational(r)
+    return (Const(((Fraction(1), mono),)), rest) if mono is not None else None
 
 
 def _snap_back(expr: Any, snap: Any) -> Any:

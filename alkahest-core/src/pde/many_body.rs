@@ -2809,28 +2809,141 @@ pub fn verify_many_body_concrete(
     ]);
     let residual = simplify(residual, pool).value;
     let residual = simplify(canon_atoms(residual, pool, &mut HashMap::new()), pool).value;
-    let decided = match trig_plan(&[residual], &coords, pool) {
-        Some(p) => apply_trig_plan(&p, residual, pool),
-        None => residual,
+    let decide = |residual: ExprId| -> (ZeroStatus, &'static str) {
+        let decided = match trig_plan(&[residual], &coords, pool) {
+            Some(p) => apply_trig_plan(&p, residual, pool),
+            None => residual,
+        };
+        let zt = zero_test(decided, pool, None);
+        match zt.status {
+            ZeroStatus::ProvedZero | ZeroStatus::ProvedNonzero => (zt.status, zt.method),
+            // The zero test's normal form has a size cap that these residuals
+            // (a common denominator ∏ (x_i − x_j)² at N ≥ 4) exceed; clear the
+            // factored denominators instead.
+            _ => match rational_zero(simplify(decided, pool).value, pool) {
+                Some(true) => (ZeroStatus::ProvedZero, "factored_common_denominator"),
+                Some(false) => (ZeroStatus::ProvedNonzero, "factored_common_denominator"),
+                None => (zt.status, zt.method),
+            },
+        }
     };
-    let zt = zero_test(decided, pool, None);
-    let (status, method) = match zt.status {
-        ZeroStatus::ProvedZero | ZeroStatus::ProvedNonzero => (zt.status, zt.method),
-        // The zero test's normal form has a size cap that these residuals
-        // (a common denominator ∏ (x_i − x_j)² at N ≥ 4) exceed; clear the
-        // factored denominators instead.
-        _ => match rational_zero(simplify(decided, pool).value, pool) {
-            Some(true) => (ZeroStatus::ProvedZero, "factored_common_denominator"),
-            Some(false) => (ZeroStatus::ProvedNonzero, "factored_common_denominator"),
-            None => (zt.status, zt.method),
-        },
-    };
+    let (mut status, mut method) = decide(residual);
+    if !matches!(status, ZeroStatus::ProvedZero | ZeroStatus::ProvedNonzero) {
+        let ys: Vec<ExprId> = coords.iter().map(|p| p.0).collect();
+        if let Some(st) = decide_by_parameter_values(residual, &ys, pool, &decide) {
+            status = st;
+            method = "parameter_interpolation";
+        }
+    }
     Ok(ConcreteCheck {
         n,
         status,
         method,
         residual: crate::kernel::subs::subs(residual, &back, pool),
     })
+}
+
+/// Bound on the degree of `e` as a polynomial in the symbol `p`: `None`
+/// when `p` occurs other than through sums, products and non-negative
+/// integer powers (inside a function, a denominator or an exponent).
+fn parameter_degree(e: ExprId, p: ExprId, pool: &ExprPool) -> Option<u32> {
+    if e == p {
+        return Some(1);
+    }
+    if !mentions(e, p, pool) {
+        return Some(0);
+    }
+    let node = pool.with(e, |d| match d {
+        ExprData::Add(a) => Some((0u8, a.clone())),
+        ExprData::Mul(a) => Some((1u8, a.clone())),
+        ExprData::Pow { base, exp } => Some((2u8, vec![*base, *exp])),
+        _ => None,
+    })?;
+    match node {
+        (0, args) => args
+            .iter()
+            .try_fold(0u32, |m, &a| Some(m.max(parameter_degree(a, p, pool)?))),
+        (1, args) => args
+            .iter()
+            .try_fold(0u32, |m, &a| m.checked_add(parameter_degree(a, p, pool)?)),
+        (_, args) => {
+            if mentions(args[1], p, pool) {
+                return None;
+            }
+            let k = u32::try_from(int_literal(args[1], pool)?).ok()?;
+            parameter_degree(args[0], p, pool)?.checked_mul(k)
+        }
+    }
+}
+
+/// Most evaluations [`decide_by_parameter_values`] spends on one residual.
+const MAX_PARAMETER_EVALUATIONS: u32 = 16;
+
+/// Decide `residual` (a function of the coordinates `ys` and of parameter
+/// symbols) by evaluating it at integer parameter values.
+///
+/// A parameter `p` that enters the residual polynomially with degree at most
+/// `d` (bounded structurally by [`parameter_degree`]) is replaced by
+/// `0, 1, …, d`: a polynomial in `p` of degree ≤ `d` whose `d + 1` values
+/// all vanish identically in the coordinates is zero (Vandermonde), and one
+/// value that is not identically zero makes the residual non-zero. Several
+/// such parameters are eliminated one after another. Every evaluation is
+/// decided by `decide`; `None` when some evaluation is undecided, no
+/// parameter qualifies, or more than [`MAX_PARAMETER_EVALUATIONS`] would be
+/// needed.
+fn decide_by_parameter_values(
+    residual: ExprId,
+    ys: &[ExprId],
+    pool: &ExprPool,
+    decide: &dyn Fn(ExprId) -> (ZeroStatus, &'static str),
+) -> Option<ZeroStatus> {
+    let mut params = Vec::new();
+    let mut evaluations = 1u32;
+    for v in super::jet::symbols_of(residual, pool) {
+        if ys.contains(&v) {
+            continue;
+        }
+        let constant = pool.with(v, |d| {
+            matches!(d, ExprData::Symbol { name, .. }
+                if matches!(name.as_str(), "pi" | "I" | "i" | "E" | "e"))
+        });
+        if constant {
+            continue;
+        }
+        if let Some(d) = parameter_degree(residual, v, pool) {
+            if d >= 1 {
+                evaluations = evaluations.checked_mul(d + 1)?;
+                params.push((v, d));
+            }
+        }
+    }
+    if params.is_empty() || evaluations > MAX_PARAMETER_EVALUATIONS {
+        return None;
+    }
+    let mut points: Vec<HashMap<ExprId, ExprId>> = vec![HashMap::new()];
+    for &(v, d) in &params {
+        let mut next = Vec::new();
+        for pt in &points {
+            // Highest value first: a near miss that agrees at small values is
+            // refuted without evaluating those.
+            for k in (0..=d).rev() {
+                let mut q = pt.clone();
+                q.insert(v, pool.integer(k));
+                next.push(q);
+            }
+        }
+        points = next;
+    }
+    let mut all_zero = true;
+    for pt in points {
+        let e = simplify(crate::kernel::subs::subs(residual, &pt, pool), pool).value;
+        match decide(e).0 {
+            ZeroStatus::ProvedZero => {}
+            ZeroStatus::ProvedNonzero => return Some(ZeroStatus::ProvedNonzero),
+            _ => all_zero = false,
+        }
+    }
+    all_zero.then_some(ZeroStatus::ProvedZero)
 }
 
 #[cfg(test)]

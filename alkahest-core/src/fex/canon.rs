@@ -165,7 +165,9 @@ fn sum(terms: Vec<Term>) -> Term {
             out.push(t);
             continue;
         }
-        if matches!(t, Term::Leaf(..)) && out.contains(&t) {
+        // two leaves of one kind and φ are one leaf (linear in α, β) —
+        // not for a scaled leaf, nonlinear in its scale
+        if matches!(t, Term::Leaf(k, _) if !k.has_scale()) && out.contains(&t) {
             continue;
         }
         out.push(t);
@@ -273,6 +275,23 @@ pub fn redundant_params(t: &Template, e: &[usize]) -> Result<Vec<Option<f64>>, F
                     for i in 0..n.nw {
                         fixed[n.poff + i] = Some(0.0);
                     }
+                }
+                if n.leaf.has_scale()
+                    && (phi.is_constant()
+                        || matches!(
+                            phi,
+                            UnaryOp::Id
+                                | UnaryOp::Sq
+                                | UnaryOp::Cube
+                                | UnaryOp::Quartic
+                                | UnaryOp::Abs
+                                | UnaryOp::Log
+                        ))
+                {
+                    // φ(c·r) = c^k φ(r) (absorbed by α), log(c·r) =
+                    // log c + log r (absorbed by β), or no φ at all: the
+                    // scale is pinned to 1
+                    fixed[n.poff + n.nw + 1] = Some(1.0);
                 }
             }
             SlotKind::Unary => {

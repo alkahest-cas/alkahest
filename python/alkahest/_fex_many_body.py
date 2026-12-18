@@ -510,7 +510,7 @@ def _with_conditions(ver: dict, out: dict) -> dict:
     ``missing`` names what is not proved."""
     from ._fex_many_body_conditions import fixed_n_conditions
 
-    conds = fixed_n_conditions(out)
+    conds = fixed_n_conditions(out, ver.get("symbolic_conditions"))
     missing = [
         f"{c['kind']}: {c['status']}"
         for c in conds
@@ -528,6 +528,14 @@ def _with_conditions(ver: dict, out: dict) -> dict:
             "(particle coincidences); psi is not proved to be an eigenfunction ("
             + "; ".join(missing)
             + ")"
+        )
+    elif any(
+        c["kind"] == "boundary" and str(c.get("detail", "")).startswith("periodic") for c in conds
+    ):
+        ver["domain"] = (
+            "H psi = E psi as a distributional identity, with psi and V periodic in every "
+            "coordinate (see the boundary item): an eigenfunction on the ring of that "
+            "length, not a square-integrable state on R^(ND)"
         )
     else:
         ver["domain"] = (
@@ -914,10 +922,18 @@ def verify_pooled(out: dict, problem: Any) -> dict:
         from . import experimental as akx
         from ._fex_many_body_lift import leaf_signature, symbolic_system
 
-        sig, weights = leaf_signature(out)
+        sig, weights, scales = leaf_signature(out)
         pool = problem.jet.pool
         x, N = pool.symbol("x"), pool.symbol("N")
-        psi, V = symbolic_system(sig, [w.to_expr(pool) for w in weights], problem, x, N, mb["D"])
+        psi, V = symbolic_system(
+            sig,
+            [w.to_expr(pool) for w in weights],
+            problem,
+            x,
+            N,
+            mb["D"],
+            [c.to_expr(pool) if c is not None else None for c in scales],
+        )
     except Exception as exc:
         return {**base, "status": "not_applicable", "verified": False, "note": str(exc)}
     try:
@@ -939,6 +955,7 @@ def verify_pooled(out: dict, problem: Any) -> dict:
         "verified": ok,
         "energy": energy,
         "note": why,
+        "symbolic_conditions": ver.get("conditions"),
         "seconds": time.perf_counter() - t0,
     }
 
@@ -1117,12 +1134,22 @@ def physical_check(evaluator: Any, e: Any, theta: Any, points: Any = None) -> di
     (Calogero–Moser with ``λ → 1 − λ``, the sign-flipped modes of coupled
     oscillators), all with zero residual. This check only *selects* among
     exact solutions; it is a heuristic on sample points, not a proof of
-    normalisability."""
+    normalisability.
+
+    A skeleton whose only non-constant leaves are ``Ps[logsin]`` (the
+    Sutherland factor ``Σ log|sin(c r_ij)|``) is periodic in every
+    coordinate: a state on a ring, which does not decay, so only the
+    coincidence test applies to it."""
     tpl = evaluator.template
     n, dd = tpl.particles
     pts = evaluator.points if points is None else np.asarray(points, dtype=np.float64)
     pts = pts[:32].reshape(-1, tpl.dim)
     v0 = evaluator.jets(e, theta, pts)[0]
+    if _periodic_skeleton(tpl, e):
+        regular = bool(np.all(np.isfinite(v0)))
+        if regular and n > 1:
+            regular = _coincidence_regular(evaluator, e, theta, pts, n, dd)
+        return {"physical": regular, "decays": None, "regular": regular, "periodic": True}
     # Outwards along the sample points, and the collective translation of
     # every particle (x_m → x_m + t·u): a growing centre-of-mass mode is
     # invisible along generic directions.
@@ -1138,23 +1165,42 @@ def physical_check(evaluator: Any, e: Any, theta: Any, points: Any = None) -> di
             and np.all(v2 < v1)
             and np.all(v1 < v0)
         )
-    regular = True
-    if n > 1:
-        series = []
-        for eps in (1e-2, 1e-4, 1e-6):
-            q = pts.reshape(-1, n, dd).copy()
-            unit = np.zeros(dd)
-            unit[0] = 1.0
-            q[:, 1, :] = q[:, 0, :] + eps * unit
-            series.append(evaluator.jets(e, theta, q.reshape(len(pts), -1))[0])
-        s = np.array(series)
-        # Growing without bound towards the coincidence (log ψ rising by a
-        # similar amount per factor 100 in r, as for r^{-α}) is singular; a
-        # smooth or vanishing ψ changes ever less, or falls.
-        d1, d2 = s[1] - s[0], s[2] - s[1]
-        grows = (d2 > 1e-6) & (d2 >= 0.5 * np.abs(d1))
-        regular = bool(np.all(np.isfinite(s)) and not np.any(grows))
+    regular = _coincidence_regular(evaluator, e, theta, pts, n, dd) if n > 1 else True
     return {"physical": decays and regular, "decays": decays, "regular": regular}
+
+
+def _coincidence_regular(evaluator: Any, e: Any, theta: Any, pts: Any, n: int, dd: int) -> bool:
+    series = []
+    for eps in (1e-2, 1e-4, 1e-6):
+        q = pts.reshape(-1, n, dd).copy()
+        unit = np.zeros(dd)
+        unit[0] = 1.0
+        q[:, 1, :] = q[:, 0, :] + eps * unit
+        series.append(evaluator.jets(e, theta, q.reshape(len(pts), -1))[0])
+    s = np.array(series)
+    # Growing without bound towards the coincidence (log ψ rising by a
+    # similar amount per factor 100 in r, as for r^{-α}) is singular; a
+    # smooth or vanishing ψ changes ever less, or falls.
+    d1, d2 = s[1] - s[0], s[2] - s[1]
+    grows = (d2 > 1e-6) & (d2 >= 0.5 * np.abs(d1))
+    return bool(np.all(np.isfinite(s)) and not np.any(grows))
+
+
+def _periodic_skeleton(template: Any, e: Any) -> bool:
+    """Every leaf of ``e`` is constant or ``Ps[logsin]``, and one is not
+    constant."""
+    kinds = template.leaf_kinds
+    periodic = False
+    for slot, kind in enumerate(template.slot_kinds):
+        if kind != "leaf":
+            continue
+        name = template.unary[int(e[slot])]
+        if name == "0":
+            continue
+        if kinds[slot] != "Ps" or name != "logsin":
+            return False
+        periodic = True
+    return periodic
 
 
 def select_physical(

@@ -158,7 +158,7 @@ every `d`.
 
 For `N` particles in `D` dimensions (`d = N·D` coordinates, particle-major:
 `x[m·D + a]` is coordinate `a` of particle `m`), a template built with
-`particles=(N, D)` may also use four pooled leaves. One weight is shared by
+`particles=(N, D)` may also use five pooled leaves. One weight is shared by
 every particle or pair, so each leaf is invariant under permutations of the
 particles and under rotations and reflections:
 
@@ -168,6 +168,15 @@ particles and under rotations and reflections:
 | `R2` | `α Σ_m φ(\|x_m\|²) + β` | `α, β` |
 | `P` | `α Σ_{i<j} φ(r_ij) + β`, `r_ij = \|x_i − x_j\|` | `α, β` |
 | `P2` | `α Σ_{i<j} φ(r_ij²) + β` | `α, β` |
+| `Ps` | `α Σ_{i<j} φ(c·r_ij) + β`, inner scale `c` fitted | `α, β, c` |
+
+`Ps` with the unary `logsin` (`log|sin s|`, not in the default many-body
+table: pass `unary=[*fex.MANY_BODY_UNARY, "logsin"]`) is the
+Calogero–Sutherland factor `Σ_{i<j} log|sin(c r_ij)|`, so FEX can find
+`ψ = ∏|sin(π r_ij/L)|^λ` on a ring of length `L` itself, with `λ` and
+`c = π/L` both fitted. A skeleton whose only leaves are `Ps[logsin]` is
+periodic, so the selection below does not ask it to decay outwards.
+`fex.TorchEvaluator` refuses `Ps` and `logsin`.
 
 Trees combine them as usual: `B(P,R2)` with `+` under `u = e^v` is the
 Jastrow form `ψ = exp(Σ_{i<j} u(r_ij) + Σ_m w(|x_m|))`, `B(U(P),U(R2))`
@@ -214,7 +223,7 @@ constant times the denominator (anything else stays undecided, never
 refuted). This is how Hooke's atom `log(1 + r₁₂/2) − (r₁² + r₂²)/4` is proved
 with `E = 2`. This is an exact proof at the fitted `N`; nothing is sampled.
 
-When the skeleton is a sum of pooled leaves (`P`, `P2`, `R`, `R2`) and the
+When the skeleton is a sum of pooled leaves (`P`, `P2`, `R`, `R2`, `Ps`) and the
 potential is one-body plus pair, the identity is decided first on the
 **pooled representation**: `ψ` and `V` are written with particle sums and
 products over a symbolic `N`, the symbolic-`N` verifier returns `Hψ/ψ` in
@@ -242,6 +251,10 @@ parameters:
   decided exactly (also for quadratic surds); `proved` when both are negative
   and the rest grows at most linearly, `refuted` for a positive eigenvalue or
   a Jastrow exponent with `2e + D ≤ 0`.
+
+With a `Ps` leaf both items come from the symbolic verifier on the pooled
+form instead (for the Sutherland product: periodicity of `ψ` and `V` decided
+exactly, the periodic boundary condition of the ring).
 
 `status` is `exactly_verified` only when the identity **and** both items are
 proved. Otherwise it is `identity_verified`, `missing` names the items that
@@ -291,7 +304,10 @@ from `finalize_many_body`, and proves the solution for **every** `N`.
    checked on more `N` than it has unknowns, so it is never just an
    interpolation of every point. It is a hypothesis until step 3.
 2. **Wave function.** A `P[log]` leaf with weight `λ` becomes the Jastrow
-   product `∏_{i<j} r_ij^λ`. Every other pooled leaf becomes `exp(α Σ φ)`.
+   product `∏_{i<j} r_ij^λ`, a `Ps[logsin]` leaf (one dimension) the
+   Sutherland product `∏_{i<j} |sin(c(x_i − x_j))|^λ` (its scale `c` is a
+   family like the weights; a common factor such as `π` is kept exact).
+   Every other pooled leaf becomes `exp(α Σ φ)`.
 3. **Proof.** The wave function, the lifted potential and the energy family
    go to `alkahest.experimental.verify_many_body`, the symbolic-`N`
    pair-sum verifier ([many-body systems](./many-body.md)). Only a symbolic

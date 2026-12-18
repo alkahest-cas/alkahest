@@ -582,3 +582,88 @@ fn parallel_jets_at_matches_one_point_at_a_time() {
         assert_eq!(&all.grad[p * d..(p + 1) * d], &one.grad[..]);
     }
 }
+
+#[test]
+fn log_abs_sin_derivatives_match_finite_differences() {
+    let op = UnaryOp::LogAbsSin;
+    assert_eq!(UnaryOp::parse("logsin").unwrap(), op);
+    assert_eq!(op.name(), "logsin");
+    let h = 1e-6;
+    for &s in &[0.3, 1.1, 2.0, -0.7, 4.0] {
+        let [f, f1, f2, f3] = op.eval4(s);
+        assert!(close(f, s.sin().abs().ln(), 1e-14));
+        let [fp, f1p, f2p, _] = op.eval4(s + h);
+        let [fm, f1m, f2m, _] = op.eval4(s - h);
+        assert!(close(f1, (fp - fm) / (2.0 * h), 1e-7), "f' at {s}");
+        assert!(close(f2, (f1p - f1m) / (2.0 * h), 1e-7), "f'' at {s}");
+        assert!(close(f3, (f2p - f2m) / (2.0 * h), 1e-6), "f''' at {s}");
+    }
+    // a zero of sin is not finite (the candidate scores +inf)
+    assert!(op.eval4(0.0)[0].is_nan());
+}
+
+#[test]
+fn scaled_pair_leaf_layout() {
+    let t = Template::many_body("B(Ps,R2)", &SMOOTH_MB, &PAPER_BINARY, 4, 1).unwrap();
+    assert_eq!(t.shape(), "B(Ps,R2)");
+    assert_eq!(t.leaf_kind(0), Some(LeafKind::PairScaled));
+    // α, β, c for Ps; α, β for R2
+    assert_eq!(t.n_params(), 3 + 2);
+    assert_eq!(t.slots()[2].param_offset, 3);
+    assert_eq!(LeafKind::parse("ps"), Some(LeafKind::PairScaled));
+    assert_eq!(LeafKind::PairScaled.token(), "Ps");
+    assert!(LeafKind::PairScaled.is_pair() && LeafKind::PairScaled.has_scale());
+    let t2 = Template::many_body("u(b(ps,p))", &SMOOTH_MB, &PAPER_BINARY, 3, 2).unwrap();
+    assert_eq!(t2.shape(), "U(B(Ps,P))");
+    // the scale is pinned where it is redundant (φ = id, log), free for sin
+    let id = SMOOTH_MB.iter().position(|&u| u == UnaryOp::Id).unwrap();
+    let sn = SMOOTH_MB.iter().position(|&u| u == UnaryOp::Sin).unwrap();
+    let t1 = Template::many_body("Ps", &SMOOTH_MB, &PAPER_BINARY, 3, 1).unwrap();
+    assert_eq!(t1.redundant_params(&[id]).unwrap()[2], Some(1.0));
+    assert_eq!(t1.redundant_params(&[sn]).unwrap()[2], None);
+}
+
+#[test]
+fn scaled_pair_leaf_matches_symbolic_diff() {
+    let ops = [
+        UnaryOp::Zero,
+        UnaryOp::Id,
+        UnaryOp::Sq,
+        UnaryOp::Exp,
+        UnaryOp::Sin,
+        UnaryOp::Log,
+        UnaryOp::Tanh,
+        UnaryOp::LogAbsSin,
+    ];
+    let mut rng = Rng(0x5ca1_ed00_7777_0001);
+    for &(np, pd) in &[(2usize, 1usize), (3, 1), (3, 2), (2, 3)] {
+        for shape in ["Ps", "B(Ps,R2)", "U(B(Ps,L))", "B(Ps,P)"] {
+            let t = Template::many_body(shape, &ops, &PAPER_BINARY, np, pd).unwrap();
+            let x = separated(&mut rng, 1, np, pd);
+            for _ in 0..6 {
+                let e: Vec<usize> = t.slot_arities().iter().map(|&k| rng.below(k)).collect();
+                let mut th: Vec<f64> = (0..t.n_params()).map(|_| rng.unif(-0.6, 0.6)).collect();
+                th[2] = rng.unif(0.3, 1.2); // the scale of the first Ps leaf
+                let ev = Evaluator::new(&t, &blank(t.dim()), &x, &[]).unwrap();
+                let jets = ev.jets_at(&e, &th, &x).unwrap();
+                if !(jets.u[0].is_finite() && jets.lap[0].is_finite()) {
+                    continue;
+                }
+                check_against_symbolic(&t, &e, &th, &x);
+            }
+        }
+    }
+}
+
+#[test]
+fn scaled_pair_leaf_residual_jacobian_matches_finite_differences() {
+    // the Sutherland Jastrow leaf λ Σ log|sin(c r_ij)| under a Poisson
+    // residual: the c-column of the Jacobian against finite differences
+    let (np, lam, c) = (3usize, 2.0f64, 0.5f64);
+    let ops = [UnaryOp::Zero, UnaryOp::Id, UnaryOp::LogAbsSin];
+    let t = Template::many_body("Ps", &ops, &PAPER_BINARY, np, 1).unwrap();
+    let mut rng = Rng(5);
+    let x = separated(&mut rng, 40, np, 1);
+    let ev = Evaluator::new(&t, &blank(np), &x, &[]).unwrap();
+    check_jacobian(&ev, &[2], &[lam, 0.1, c]);
+}

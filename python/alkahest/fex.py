@@ -286,7 +286,11 @@ class Template:
     )
     leaf_kinds = property(
         lambda self: self._native.leaf_kinds,
-        doc="Per slot: ``'L'``, ``'R'``, ``'R2'``, ``'P'``, ``'P2'``, or ``None`` (inner slot).",
+        doc=(
+            "Per slot: ``'L'``, ``'R'``, ``'R2'``, ``'P'``, ``'P2'``, ``'Ps'`` (a pair leaf "
+            "``α Σ φ(c·r_ij) + β`` with a fitted inner scale ``c``, parameters ``α, β, c``), "
+            "or ``None`` (inner slot)."
+        ),
     )
 
     def __repr__(self) -> str:
@@ -375,9 +379,16 @@ class Template:
         self, n: int = 1, rng: np.random.Generator | None = None, scale: float = 0.1
     ) -> np.ndarray:
         """``N(0, scale²)`` parameters, shape ``(n, n_params)`` (the reference
-        implementation's ``reset_params``)."""
+        implementation's ``reset_params``). The inner scale ``c`` of a ``Ps``
+        leaf starts log-normal around 1 instead (``c = 0`` makes the leaf
+        constant)."""
         rng = rng if rng is not None else np.random.default_rng()
-        return rng.normal(0.0, scale, size=(n, self.n_params))
+        th = rng.normal(0.0, scale, size=(n, self.n_params))
+        kinds = self.leaf_kinds
+        for slot, kind in enumerate(kinds):
+            if kind == "Ps":
+                th[:, self.param_offsets[slot] + 2] = np.exp(rng.normal(0.0, 0.5, size=n))
+        return th
 
 
 def canonical_key(template: Template, e: Sequence[int]) -> str:
@@ -1191,6 +1202,9 @@ def _shape_tree(shape: str) -> list[dict]:
             if c != "L" and pos < len(shape) and shape[pos] == "2":
                 pos += 1
                 token += "2"
+            elif c == "P" and pos < len(shape) and shape[pos] in "sS":
+                pos += 1
+                token += "s"
             out.append({"kind": "leaf", "leaf": token, "depth": depth, "children": []})
             return len(out) - 1
         pos += 2  # "U(" or "B("

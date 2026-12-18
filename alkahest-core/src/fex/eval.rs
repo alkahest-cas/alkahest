@@ -61,7 +61,7 @@
 use std::sync::OnceLock;
 
 use super::error::FexError;
-use super::ops::{BinaryOp, UnaryOp, ALL_UNARY};
+use super::ops::{BinaryOp, UnaryOp, EVERY_UNARY};
 use super::problem::{LossKind, NonlocalTerm, PdeOperator, Problem, SecondOrderForm};
 use super::template::{LeafKind, SlotKind, Template, ALL_LEAF_KINDS};
 
@@ -80,7 +80,9 @@ pub(crate) enum NodeOp {
 /// `φ, φ′, φ″` (the last masked to spatial coordinates) at every point and
 /// coordinate, row-major `n × d` — or, for a many-body leaf, the jet
 /// `(S, ΔS, ∇S)` of its pooled invariant at every point, row-major
-/// `n × (d + 2)` in `jet` (and `f0, f1, f2` empty).
+/// `n × (d + 2)` in `jet` (and `f0, f1, f2` empty). A scaled leaf (`Ps`)
+/// depends on its fitted scale, so its `jet` holds the points' coordinates
+/// (`n × d`) and the jet is formed per evaluation.
 struct LeafTable {
     f0: Vec<f64>,
     f1: Vec<f64>,
@@ -102,6 +104,64 @@ pub(crate) fn invariant_jet(
     pd: usize,
     out: &mut [f64],
 ) {
+    invariant_jet_with(kind, |a| phi.eval4(a), x, np, pd, out);
+}
+
+/// `φ_c(a) = φ(c·a)` and its derivatives in `a`, `[φ, cφ′, c²φ″, c³φ‴]`.
+#[inline]
+fn scaled4(phi: UnaryOp, c: f64, a: f64) -> [f64; 4] {
+    let f = phi.eval4(c * a);
+    [f[0], c * f[1], c * c * f[2], c * c * c * f[3]]
+}
+
+/// `∂/∂c` of [`scaled4`]: `[aφ′, φ′ + caφ″, 2cφ″ + c²aφ‴, ·]` (the jet uses
+/// the first three).
+#[inline]
+fn scaled4_dc(phi: UnaryOp, c: f64, a: f64) -> [f64; 4] {
+    let f = phi.eval4(c * a);
+    [
+        a * f[1],
+        f[1] + c * a * f[2],
+        2.0 * c * f[2] + c * c * a * f[3],
+        0.0,
+    ]
+}
+
+/// The jet of a scaled pair leaf `Σ φ(c·r_ij)` at one point (`out`) and its
+/// derivative in `c` (`dout`); both `d + 2` entries, zeroed here.
+fn scaled_jet(
+    phi: UnaryOp,
+    c: f64,
+    x: &[f64],
+    np: usize,
+    pd: usize,
+    out: &mut [f64],
+    dout: &mut [f64],
+) {
+    out.fill(0.0);
+    dout.fill(0.0);
+    invariant_jet_with(LeafKind::PairScaled, |a| scaled4(phi, c, a), x, np, pd, out);
+    invariant_jet_with(
+        LeafKind::PairScaled,
+        |a| scaled4_dc(phi, c, a),
+        x,
+        np,
+        pd,
+        dout,
+    );
+}
+
+/// [`invariant_jet`] with `[φ, φ′, φ″, ·]` of the pooled argument given by
+/// `f` (the invariant's geometry does not depend on `φ`; the jet is linear
+/// in `f`'s values).
+fn invariant_jet_with<F: Fn(f64) -> [f64; 4]>(
+    kind: LeafKind,
+    f4: F,
+    x: &[f64],
+    np: usize,
+    pd: usize,
+    out: &mut [f64],
+) {
     let dd = pd as f64;
     let (head, grad) = out.split_at_mut(2);
     match kind {
@@ -110,7 +170,7 @@ pub(crate) fn invariant_jet(
             for m in 0..np {
                 let xm = &x[m * pd..(m + 1) * pd];
                 let s: f64 = xm.iter().map(|v| v * v).sum();
-                let f = phi.eval4(s);
+                let f = f4(s);
                 head[0] += f[0];
                 head[1] += 4.0 * s * f[2] + 2.0 * dd * f[1];
                 let g = 2.0 * f[1];
@@ -123,7 +183,7 @@ pub(crate) fn invariant_jet(
             for m in 0..np {
                 let xm = &x[m * pd..(m + 1) * pd];
                 let rho = xm.iter().map(|v| v * v).sum::<f64>().sqrt();
-                let f = phi.eval4(rho);
+                let f = f4(rho);
                 let inv = 1.0 / rho;
                 head[0] += f[0];
                 head[1] += f[2] + if pd > 1 { (dd - 1.0) * f[1] * inv } else { 0.0 };
@@ -133,7 +193,7 @@ pub(crate) fn invariant_jet(
                 }
             }
         }
-        LeafKind::PairSq | LeafKind::Pair => {
+        LeafKind::PairSq | LeafKind::Pair | LeafKind::PairScaled => {
             let sq = kind == LeafKind::PairSq;
             for i in 0..np {
                 for j in i + 1..np {
@@ -143,11 +203,11 @@ pub(crate) fn invariant_jet(
                         s += d * d;
                     }
                     let (g, lap, f0) = if sq {
-                        let f = phi.eval4(s);
+                        let f = f4(s);
                         (2.0 * f[1], 2.0 * (4.0 * s * f[2] + 2.0 * dd * f[1]), f[0])
                     } else {
                         let r = s.sqrt();
-                        let f = phi.eval4(r);
+                        let f = f4(r);
                         let inv = 1.0 / r;
                         let lap = if pd > 1 {
                             2.0 * (f[2] + (dd - 1.0) * f[1] * inv)
@@ -191,6 +251,15 @@ fn invariant_table(
     parallel: bool,
 ) -> LeafTable {
     let dim = np * pd;
+    if kind.has_scale() {
+        // the jet depends on the fitted scale: keep the coordinates
+        return LeafTable {
+            f0: Vec::new(),
+            f1: Vec::new(),
+            f2: Vec::new(),
+            jet: x[..n * dim].to_vec(),
+        };
+    }
     let st = dim + 2;
     let fill = |p0: usize, p1: usize| -> Vec<f64> {
         let mut out = vec![0.0; (p1 - p0) * st];
@@ -245,15 +314,15 @@ impl Block {
             target,
             pot,
             weight,
-            tables: (0..ALL_UNARY.len()).map(|_| OnceLock::new()).collect(),
-            inv_tables: (0..ALL_UNARY.len() * ALL_LEAF_KINDS.len())
+            tables: (0..EVERY_UNARY.len()).map(|_| OnceLock::new()).collect(),
+            inv_tables: (0..EVERY_UNARY.len() * ALL_LEAF_KINDS.len())
                 .map(|_| OnceLock::new())
                 .collect(),
         }
     }
 
     fn inv_slot(&self, kind: LeafKind, op: UnaryOp) -> &OnceLock<LeafTable> {
-        &self.inv_tables[kind.index() * ALL_UNARY.len() + op.index()]
+        &self.inv_tables[kind.index() * EVERY_UNARY.len() + op.index()]
     }
 
     /// The many-body table of `(kind, op)`, built (sequentially) on first
@@ -344,6 +413,9 @@ struct Scratch {
     opin: Vec<f64>,
     opout: Vec<f64>,
     partials: Vec<f64>,
+    /// A scaled leaf's jet and its `c`-derivative at the current point.
+    sj: Vec<f64>,
+    sd: Vec<f64>,
 }
 
 /// Jets of a candidate at a set of points (see [`Evaluator::jets_at`]).
@@ -585,6 +657,8 @@ impl Evaluator {
             opin: vec![0.0; 2 + 2 * dim],
             opout: vec![0.0; 3 + dim],
             partials: vec![0.0; st],
+            sj: vec![0.0; st],
+            sd: vec![0.0; st],
         }
     }
 
@@ -642,7 +716,14 @@ impl Evaluator {
     ) {
         let dim = self.template.dim();
         let st = self.stride;
-        let Scratch { jets, aux, fc, .. } = s;
+        let Scratch {
+            jets,
+            aux,
+            fc,
+            sj,
+            sd,
+            ..
+        } = s;
         for (k, node) in self.template.plan.iter().enumerate() {
             let (lo, hi) = jets.split_at_mut(k * st);
             let out = &mut hi[..st];
@@ -689,7 +770,15 @@ impl Evaluator {
                         }
                     } else {
                         let t = tabs[k].expect("table resolved for a non-constant leaf");
-                        let row = &t.jet[p * st..(p + 1) * st];
+                        let row = if kind.has_scale() {
+                            let (np, pd) = self.template.particles().unwrap_or((0, 1));
+                            let c = th[node.poff + 2];
+                            let xr = &t.jet[p * dim..(p + 1) * dim];
+                            scaled_jet(phi, c, xr, np, pd, sj, sd);
+                            &sj[..]
+                        } else {
+                            &t.jet[p * st..(p + 1) * st]
+                        };
                         out[0] = w * row[0] + beta;
                         if order >= 1 {
                             for i in 0..dim {
@@ -783,6 +872,8 @@ impl Evaluator {
             aux,
             tmp,
             fc,
+            sj,
+            sd,
             ..
         } = s;
         for (k, node) in self.template.plan.iter().enumerate().rev() {
@@ -836,15 +927,28 @@ impl Evaluator {
                         out[po] += vb * invariant_count(kind, self.np());
                     } else if !phi.is_constant() {
                         let t = tabs[k].expect("table resolved for a non-constant leaf");
-                        let row = &t.jet[p * st..(p + 1) * st];
-                        let mut g = vb * row[0];
-                        if order >= 1 {
-                            g += dot(&ad[2..], &row[2..]);
-                            if order >= 2 {
-                                g += lb * row[1];
+                        // seed · jet for the weight; for `Ps` also
+                        // w · seed · ∂jet/∂c for the scale
+                        let seed_dot = |row: &[f64]| {
+                            let mut g = vb * row[0];
+                            if order >= 1 {
+                                g += dot(&ad[2..], &row[2..]);
+                                if order >= 2 {
+                                    g += lb * row[1];
+                                }
                             }
+                            g
+                        };
+                        if kind.has_scale() {
+                            let (np, pd) = self.template.particles().unwrap_or((0, 1));
+                            let c = th[po + 2];
+                            let xr = &t.jet[p * dim..(p + 1) * dim];
+                            scaled_jet(phi, c, xr, np, pd, sj, sd);
+                            out[po] += seed_dot(sj);
+                            out[po + 2] += th[po] * seed_dot(sd);
+                        } else {
+                            out[po] += seed_dot(&t.jet[p * st..(p + 1) * st]);
                         }
-                        out[po] += g;
                     }
                 }
                 NodeOp::Unary(_) => {

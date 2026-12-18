@@ -51,7 +51,7 @@ pub enum SlotKind {
 /// What a leaf slot pools over (see the module documentation).
 ///
 /// In a shape specification: `L` ([`LeafKind::Coords`]), `R`, `R2`, `P`,
-/// `P2`. The invariant kinds need a particle layout
+/// `P2`, `Ps`. The invariant kinds need a particle layout
 /// ([`Template::many_body`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
@@ -66,19 +66,23 @@ pub enum LeafKind {
     Pair,
     /// `α Σ_{i<j} φ(|x_i − x_j|²) + β` over the pairs (`P2`).
     PairSq,
+    /// `α Σ_{i<j} φ(c·|x_i − x_j|) + β` over the pairs, with a fitted inner
+    /// scale `c` (`Ps`; parameters `α, β, c`).
+    PairScaled,
 }
 
 /// Every leaf kind, in a fixed order (indexes per-kind caches).
-pub(crate) const ALL_LEAF_KINDS: [LeafKind; 5] = [
+pub(crate) const ALL_LEAF_KINDS: [LeafKind; 6] = [
     LeafKind::Coords,
     LeafKind::Radial,
     LeafKind::RadialSq,
     LeafKind::Pair,
     LeafKind::PairSq,
+    LeafKind::PairScaled,
 ];
 
 impl LeafKind {
-    /// The shape-specification token: `L`, `R`, `R2`, `P` or `P2`.
+    /// The shape-specification token: `L`, `R`, `R2`, `P`, `P2` or `Ps`.
     pub fn token(self) -> &'static str {
         match self {
             LeafKind::Coords => "L",
@@ -86,10 +90,11 @@ impl LeafKind {
             LeafKind::RadialSq => "R2",
             LeafKind::Pair => "P",
             LeafKind::PairSq => "P2",
+            LeafKind::PairScaled => "Ps",
         }
     }
 
-    /// Parse a token (`L`, `R`, `R2`, `P`, `P2`, any case).
+    /// Parse a token (`L`, `R`, `R2`, `P`, `P2`, `Ps`, any case).
     pub fn parse(token: &str) -> Option<LeafKind> {
         Some(match token.trim().to_ascii_uppercase().as_str() {
             "L" => LeafKind::Coords,
@@ -97,6 +102,7 @@ impl LeafKind {
             "R2" => LeafKind::RadialSq,
             "P" => LeafKind::Pair,
             "P2" => LeafKind::PairSq,
+            "PS" => LeafKind::PairScaled,
             _ => return None,
         })
     }
@@ -106,9 +112,18 @@ impl LeafKind {
         self != LeafKind::Coords
     }
 
-    /// True for the pair kinds `P`, `P2`.
+    /// True for the pair kinds `P`, `P2`, `Ps`.
     pub fn is_pair(self) -> bool {
-        matches!(self, LeafKind::Pair | LeafKind::PairSq)
+        matches!(
+            self,
+            LeafKind::Pair | LeafKind::PairSq | LeafKind::PairScaled
+        )
+    }
+
+    /// True when the leaf has an inner scale parameter `c` (`Ps`), stored
+    /// after its weight and bias.
+    pub fn has_scale(self) -> bool {
+        self == LeafKind::PairScaled
     }
 
     /// True when `φ` is applied to the squared distance (`R2`, `P2`).
@@ -132,7 +147,7 @@ pub struct SlotInfo {
     pub kind: SlotKind,
     /// Offset of this slot's parameters in `θ`.
     pub param_offset: usize,
-    /// Number of parameters (`d + 1`, `2` or `0`).
+    /// Number of parameters (`d + 1`, `2`, `3` for a scaled leaf, or `0`).
     pub n_params: usize,
 }
 
@@ -151,7 +166,8 @@ pub(crate) struct PlanNode {
     /// What a leaf pools over (`Coords` for non-leaves).
     pub(crate) leaf: LeafKind,
     /// Number of leaf weights before the bias: `d` for `Coords`, `1` for
-    /// the invariant kinds (`0` for non-leaves).
+    /// the invariant kinds (`0` for non-leaves). A scaled leaf's inner
+    /// scale follows the bias, at `poff + nw + 1`.
     pub(crate) nw: usize,
 }
 
@@ -232,6 +248,13 @@ impl ShapeParser<'_> {
                 if sq {
                     self.i += 1;
                 }
+                let scaled = c.to_ascii_uppercase() == b'P'
+                    && !sq
+                    && matches!(self.s.get(self.i), Some(b's' | b'S'));
+                if scaled {
+                    self.i += 1;
+                    return Ok(ShapeNode::Leaf(LeafKind::PairScaled));
+                }
                 Ok(ShapeNode::Leaf(match (c.to_ascii_uppercase(), sq) {
                     (b'R', false) => LeafKind::Radial,
                     (b'R', true) => LeafKind::RadialSq,
@@ -255,7 +278,7 @@ impl ShapeParser<'_> {
             }
             other => Err(FexError::Shape {
                 detail: format!(
-                    "unexpected '{}' at position {}; use L, R, R2, P, P2, U(..) or B(..,..)",
+                    "unexpected '{}' at position {}; use L, R, R2, P, P2, Ps, U(..) or B(..,..)",
                     other as char,
                     self.i - 1
                 ),
@@ -409,7 +432,7 @@ impl Template {
         scan(&root, &mut has_binary, &mut has_invariant);
         if has_invariant && particles.is_none() {
             return Err(FexError::Shape {
-                detail: "the invariant leaves R, R2, P, P2 need a particle layout; build the template with many_body (particles = (N, D))".into(),
+                detail: "the invariant leaves R, R2, P, P2, Ps need a particle layout; build the template with many_body (particles = (N, D))".into(),
             });
         }
         if has_binary && binary.is_empty() {
@@ -450,7 +473,11 @@ impl Template {
         let mut off = 0;
         for (s, &k) in kinds.iter().enumerate() {
             let n = match k {
-                SlotKind::Leaf => n_weights(slot_leaf[s]) + 1,
+                SlotKind::Leaf => {
+                    n_weights(slot_leaf[s])
+                        + 1
+                        + usize::from(slot_leaf[s].is_some_and(|k| k.has_scale()))
+                }
                 SlotKind::Unary => 2,
                 SlotKind::Binary => 0,
             };
@@ -482,7 +509,7 @@ impl Template {
                         b: usize::MAX,
                         poff: slots[slot].param_offset,
                         leaf: *k,
-                        nw: slots[slot].n_params - 1,
+                        nw: slots[slot].n_params - 1 - usize::from(k.has_scale()),
                     });
                     plan.len() - 1
                 }
@@ -776,10 +803,18 @@ impl Template {
                     let phi = self.unary_at(e, n.slot);
                     let mut terms = Vec::with_capacity(2);
                     if let Some(w) = params[n.poff] {
+                        // `Ps`: φ(c·r), the inner scale after the bias
+                        let scale = n.leaf.has_scale().then(|| p(n.poff + 2));
                         let pooled: Vec<ExprId> = self
                             .invariant_args(n.leaf, coords, pool)
                             .into_iter()
-                            .map(|a| phi.apply_expr(a, pool))
+                            .map(|a| {
+                                let a = match scale {
+                                    Some(c) => pool.mul(vec![c, a]),
+                                    None => a,
+                                };
+                                phi.apply_expr(a, pool)
+                            })
                             .collect();
                         let s = match pooled.len() {
                             0 => zero,
@@ -870,7 +905,7 @@ impl Template {
                     out.push(finish(sq_norm(coords[m * pd..(m + 1) * pd].to_vec())));
                 }
             }
-            LeafKind::Pair | LeafKind::PairSq => {
+            LeafKind::Pair | LeafKind::PairSq | LeafKind::PairScaled => {
                 let neg = pool.integer(-1);
                 for i in 0..np {
                     for j in i + 1..np {

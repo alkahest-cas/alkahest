@@ -37,6 +37,10 @@ pub enum UnaryOp {
     Abs,
     /// `tanh(s)` (in the committor FEX paper's table, Song–Cameron–Yang).
     Tanh,
+    /// `log|sin(s)|` (`logsin`): with a scaled pair leaf `Ps`, the
+    /// Calogero–Sutherland Jastrow factor `Σ_{i<j} log|sin(c·r_ij)|`; a zero
+    /// of `sin` scores the candidate `+∞`.
+    LogAbsSin,
 }
 
 /// A binary operator in the FEX table 𝔹.
@@ -69,6 +73,24 @@ pub const ALL_UNARY: [UnaryOp; 12] = [
     UnaryOp::Tanh,
 ];
 
+/// Every unary operator, [`ALL_UNARY`] followed by the later additions (the
+/// public array keeps its length); indexes the per-operator caches.
+pub(crate) const EVERY_UNARY: [UnaryOp; 13] = [
+    UnaryOp::Zero,
+    UnaryOp::One,
+    UnaryOp::Id,
+    UnaryOp::Sq,
+    UnaryOp::Cube,
+    UnaryOp::Quartic,
+    UnaryOp::Exp,
+    UnaryOp::Sin,
+    UnaryOp::Cos,
+    UnaryOp::Log,
+    UnaryOp::Abs,
+    UnaryOp::Tanh,
+    UnaryOp::LogAbsSin,
+];
+
 /// The FEX paper's unary table, in the reference implementation's order:
 /// `0, 1, id, (·)², (·)³, (·)⁴, exp, sin, cos`.
 pub const PAPER_UNARY: [UnaryOp; 9] = [
@@ -89,7 +111,8 @@ pub const PAPER_BINARY: [BinaryOp; 3] = [BinaryOp::Add, BinaryOp::Mul, BinaryOp:
 
 impl UnaryOp {
     /// Parse a table entry: `0`, `1`, `id`, `sq`, `cube`, `quartic`, `exp`,
-    /// `sin`, `cos`, `log`, `abs`, `tanh` (plus a few aliases such as `x^2`).
+    /// `sin`, `cos`, `log`, `abs`, `tanh`, `logsin` (plus a few aliases such
+    /// as `x^2`).
     pub fn parse(name: &str) -> Result<UnaryOp, FexError> {
         let n = name.trim().to_ascii_lowercase();
         Ok(match n.as_str() {
@@ -105,6 +128,7 @@ impl UnaryOp {
             "log" | "ln" => UnaryOp::Log,
             "abs" => UnaryOp::Abs,
             "tanh" => UnaryOp::Tanh,
+            "logsin" | "log|sin|" | "logabssin" => UnaryOp::LogAbsSin,
             _ => {
                 return Err(FexError::UnknownOperator {
                     name: name.to_string(),
@@ -129,15 +153,16 @@ impl UnaryOp {
             UnaryOp::Log => "log",
             UnaryOp::Abs => "abs",
             UnaryOp::Tanh => "tanh",
+            UnaryOp::LogAbsSin => "logsin",
         }
     }
 
-    /// Position in [`ALL_UNARY`].
+    /// Position in `EVERY_UNARY`.
     pub(crate) fn index(self) -> usize {
-        ALL_UNARY
+        EVERY_UNARY
             .iter()
             .position(|&u| u == self)
-            .expect("every UnaryOp is in ALL_UNARY")
+            .expect("every UnaryOp is in EVERY_UNARY")
     }
 
     /// True for the two constant operators `0` and `1`.
@@ -185,6 +210,17 @@ impl UnaryOp {
                 let q = 1.0 - t * t;
                 [t, q, -2.0 * t * q, q * (6.0 * t * t - 2.0)]
             }
+            UnaryOp::LogAbsSin => {
+                // log|sin s|: cot s, −csc² s, 2 csc² s cot s.
+                let (sn, cs) = s.sin_cos();
+                if sn != 0.0 && sn.is_finite() {
+                    let ct = cs / sn;
+                    let c2 = 1.0 / (sn * sn);
+                    [sn.abs().ln(), ct, -c2, 2.0 * c2 * ct]
+                } else {
+                    [f64::NAN; 4]
+                }
+            }
         }
     }
 
@@ -203,6 +239,10 @@ impl UnaryOp {
             UnaryOp::Log => pool.func("log", vec![arg]),
             UnaryOp::Abs => pool.func("abs", vec![arg]),
             UnaryOp::Tanh => pool.func("tanh", vec![arg]),
+            UnaryOp::LogAbsSin => pool.func(
+                "log",
+                vec![pool.func("abs", vec![pool.func("sin", vec![arg])])],
+            ),
         }
     }
 }

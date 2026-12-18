@@ -126,6 +126,14 @@ The status values are:
   residual non-zero. This is the only way a refutation is reported.
 * `"unverified"`: neither of the above.
 
+The concrete check (`verify_many_body_concrete`) expands the residual at the
+given `N`. When that is too large to decide with a parameter left symbolic
+(Calogero–Sutherland at `N = 5` with symbolic `λ`), a parameter that enters
+the residual polynomially, with degree at most `d` read from its structure,
+is replaced by `0, 1, …, d` and each value decided exactly: a polynomial of
+degree `≤ d` that vanishes at `d + 1` points is zero, and one non-zero value
+refutes it (`method == "parameter_interpolation"`).
+
 **Calogero–Moser** (harmonic confinement, `g = λ(λ − 1)`):
 
 ```python

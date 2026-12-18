@@ -503,6 +503,60 @@ fn factored_denominator_decision() {
 }
 
 #[test]
+fn parameter_degree_is_structural() {
+    let s = setup();
+    let p = &s.pool;
+    let lam = p.symbol("lambda", Domain::Real);
+    let a = p.symbol("a", Domain::Real);
+    let lp1 = p.add(vec![lam, s.one()]);
+    let e = p.mul(vec![p.pow(lp1, p.integer(3)), lam, a]);
+    assert_eq!(parameter_degree(e, lam, p), Some(4));
+    assert_eq!(parameter_degree(e, p.symbol("b", Domain::Real), p), Some(0));
+    // near misses: lambda in a denominator, an exponent or a function
+    assert_eq!(parameter_degree(p.pow(lp1, p.integer(-1)), lam, p), None);
+    assert_eq!(parameter_degree(p.pow(a, lam), lam, p), None);
+    let sin = p.func("sin", vec![p.mul(vec![lam, a])]);
+    assert_eq!(parameter_degree(p.add(vec![sin, lam]), lam, p), None);
+}
+
+#[test]
+fn parameter_values_decide_a_polynomial_in_the_parameter() {
+    let s = setup();
+    let p = &s.pool;
+    let lam = p.symbol("lambda", Domain::Real);
+    let (a, b) = (p.symbol("a", Domain::Real), p.symbol("b", Domain::Real));
+    let ys = [a, b];
+    let decide = |e: ExprId| (zero_test(e, p, None).status, "zero_test");
+    let l = |k: i64| p.add(vec![lam, p.integer(-k)]);
+    // lambda^2 ((a+b)^2 - a^2 - 2ab - b^2) + lambda (a - a)
+    let sq = p.pow(p.add(vec![a, b]), p.integer(2));
+    let id = p.add(vec![
+        sq,
+        s.neg(p.pow(a, p.integer(2))),
+        p.mul(vec![p.integer(-2), a, b]),
+        s.neg(p.pow(b, p.integer(2))),
+    ]);
+    let zero = p.mul(vec![p.pow(lam, p.integer(2)), id]);
+    assert_eq!(
+        decide_by_parameter_values(zero, &ys, p, &decide),
+        Some(ZeroStatus::ProvedZero)
+    );
+    // near miss: vanishes at lambda = 0, 1, 2 but not identically; the
+    // structural degree (3) forces the value lambda = 3
+    let miss = p.mul(vec![l(0), l(1), l(2), a]);
+    assert_eq!(
+        decide_by_parameter_values(miss, &ys, p, &decide),
+        Some(ZeroStatus::ProvedNonzero)
+    );
+    // a parameter inside a function is not interpolated
+    let opaque = p.mul(vec![p.func("sin", vec![lam]), a]);
+    assert_eq!(decide_by_parameter_values(opaque, &ys, p, &decide), None);
+    // an undecided evaluation gives no verdict
+    let undecided = |_: ExprId| (ZeroStatus::Unknown, "none");
+    assert_eq!(decide_by_parameter_values(zero, &ys, p, &undecided), None);
+}
+
+#[test]
 fn concrete_checks_at_four_and_five_particles_are_exact() {
     let s = setup();
     let p = &s.pool;
