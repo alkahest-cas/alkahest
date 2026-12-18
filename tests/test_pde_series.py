@@ -28,7 +28,7 @@ def xy():
 
 
 def _equal(a, b):
-    return ak.simplify(ak.expand(a - b)).value == 0
+    return str(ak.simplify(ak.expand(a - b)).value) == "0"
 
 
 def test_series_is_the_last_hint():
