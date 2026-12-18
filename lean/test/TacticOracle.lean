@@ -52,6 +52,21 @@ example (x : ℝ) :
     HasDerivAt (fun y => Real.log (Real.exp y + 1)) (Real.exp x / (Real.exp x + 1)) x := by
   alkahest_check
 
+-- special functions: the relation `erfc = 1 - erf`, and the Fresnel constructor names
+example (x : ℝ) : Alkahest.Kernel.erfc x + Alkahest.Kernel.erf x = 1 := by
+  alkahest_check
+
+example (x : ℝ) (hx : x ≠ 0) :
+    HasDerivAt (fun y => y * Alkahest.Kernel.Si y + Real.cos y) (Alkahest.Kernel.Si x) x := by
+  alkahest_check
+
+example (x : ℝ) :
+    HasDerivAt (fun y => Alkahest.Kernel.fresnelS y * Alkahest.Kernel.fresnelC y
+        + (Real.sin y ^ 2 + Real.cos y ^ 2))
+      (Real.sin (Real.pi * x ^ 2 / 2) * Alkahest.Kernel.fresnelC x
+        + Alkahest.Kernel.fresnelS x * Real.cos (Real.pi * x ^ 2 / 2)) x := by
+  alkahest_check
+
 /-! ## The oracle cannot make a false claim true -/
 
 set_option linter.unusedVariables false

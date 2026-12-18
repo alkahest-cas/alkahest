@@ -8,28 +8,53 @@ file is maintained.
 
 ## Unreleased
 
+## 3.16.0 — 2026-12-05
+
 - **Many-body systems over a symbolic particle number `N` (experimental).**
   `pair_sum`, `pair_product`, `many_body_laplacian` and `verify_many_body`
   prove `Hψ = Eψ` for every `N` (Calogero–Moser, Calogero–Sutherland, coupled
   oscillators), with an exact concrete-`N` cross-check. New error codes
   `E-MB-*`.
-- **Fermionic antisymmetry and Slater determinants.** `exchange_symmetry`,
+- **Fermions and energy bounds.** `exchange_symmetry`,
   `exchange_symmetry_symbolic`, `SlaterDeterminant`, `SlaterJastrow`,
-  `verify_eigenstate`, and a parallel float64 `SlaterJastrowEvaluator`.
-- **Rigorous energy bounds for trial wavefunctions:** `rayleigh_bound`,
-  `temple_bound`, `weinstein_bound` (exact or validated-quadrature tiers;
-  Monte Carlo only on request and labelled as not a bound).
+  `verify_eigenstate` and a parallel float64 `SlaterJastrowEvaluator`;
+  `rayleigh_bound`, `temple_bound` and `weinstein_bound` enclose energies of
+  trial wavefunctions rigorously (Monte Carlo only on request, and labelled as
+  not a bound).
 - **`alkahest.fex` many-body search:** pooled leaves `R`, `R2`, `P`, `P2`,
   `Problem.many_body`, `lift_many_body` (fits at several `N` lifted to a result
   proved for every `N`), variational Monte Carlo (`loss="vmc"`, `vmc_search`)
-  and Kato cusp checks. New error codes `E-MB-150 … E-MB-155`.
+  and Kato cusp checks.
 - **Lean:** the reflective kernel certifies definite integrals
   (`defint_sound`) and special-function / rational-power integrands (`erf`,
-  `Si`, `Ei`, `Li₂`, Fresnel, `x^(1/q)`, …); new `alkahest_check` tactic closes
-  your own Lean goals with Alkahest as witness oracle.
-- **Fixed:** tactic certificates now spell `π` as `Real.pi` (certificates with a
-  `π` endpoint did not compile).
-- **Project:** `CHANGELOG.md` is replaced by this file.
+  `Si`, `Ei`, `Li₂`, Fresnel, `x^(1/q)`, …); the new `alkahest_check` tactic
+  closes your own Lean goals with Alkahest as witness oracle. Tactic
+  certificates now spell `π` as `Real.pi` (those with a `π` endpoint did not
+  compile).
+- **Changed — plan for these:** definite-integral certificates (and indefinite
+  ones using `erf`, `erfi`, `Si` or rational powers) import `Alkahest.Kernel`,
+  so they need `lake build Alkahest`, not Mathlib alone. Nested
+  `alkahest.context()` blocks inherit the outer settings (an inner
+  `context(precision=...)` no longer drops `require_certificate`, the budget or
+  the assumptions). An unknown domain name such as `"postive"` raises
+  `ValueError` instead of meaning `Real`. Acausal models obey Kirchhoff's
+  current law at every node (new `alkahest.ground`; equation counts change).
+- **New refusals instead of wrong answers:** `separation_solve` on incomplete
+  or duplicated initial data (`E-PDE-202`/`E-PDE-203`), `compile_expr` on a
+  `RootSum` or any node it cannot evaluate (`E-JIT-006`, was `NaN`
+  everywhere), `ode_integrate_rk45` at a singularity (`E-ODE-021`); a verdict
+  computed from no checks is `unverified`; Lean certificates need at least one
+  numerically checked sample point.
+- **Fixed wrong answers:** matrix rank, inverse and nullspace treated named
+  constants (`GoldenRatio`, …) as variables; `limit` assumed `exp(z) > 0` for
+  complex `z`; `simplify` folded `log(exp(f))` for complex `f`;
+  `smith_form_poly` returned a non-unimodular `V`; `integrate` reported "no
+  elementary antiderivative" when one algebraic constant was spelled through
+  different radicals (`√2` and `√8`); PARI claimed infinite order for
+  undecided points; `residue` at complex points beyond 2⁶³.
+- **Project:** `CHANGELOG.md` is replaced by this file (history up to 3.15.1:
+  `git show v3.15.1:CHANGELOG.md`); `alkahest.exceptions` exposes all native
+  exception classes (`FexError`, `TensorError`, `UnitError`, …).
 
 ## 3.15.1 — 2026-11-28
 

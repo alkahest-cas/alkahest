@@ -242,15 +242,17 @@ or Lean-checked proof.
 
 ### Lean certificate coverage
 
-`.certificate` is Lean 4 source against Mathlib; alkahest **generates** it but does
-not run Lean, so "certificate available" ≠ "proved". Run `lake build` on it
+`.certificate` is Lean 4 source against Mathlib, and against the repository's
+`Alkahest.Kernel` library when `certificate_status["path"]` is `"kernel"` (the
+default for integrals; `set_lean_certificate_mode("tactic")` needs only Mathlib).
+alkahest **generates** it but does not run Lean, so "certificate available" ≠ "proved". Run `lake build` on it
 yourself if you need the proof checked.
 
 | Operation | Certificate |
 |---|---|
 | `diff` | Yes — chain rule, log/sqrt/tan, quotient |
 | `integrate` (indefinite) | Yes |
-| `integrate` (definite) | Yes, **since 3.8.0** (Mathlib FTC / interval-integral lemmas) |
+| `integrate` (definite) | Yes, **since 3.8.0** (Mathlib FTC / interval-integral lemmas); **since 3.16.0** by the reflective kernel first (`defint_sound`), improper and singular integrals withheld |
 | exp/log identities | Yes, assumption-gated |
 | `diff` of a `Piecewise` | Yes, one `deriv` statement per branch on its open region (conditions `x ⋈ c`) |
 | `resultant` | Yes, `Matrix.det` of the Sylvester matrix, up to 7×7 |
