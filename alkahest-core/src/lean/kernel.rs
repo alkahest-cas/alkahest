@@ -855,6 +855,22 @@ enum Rel {
     /// `f a = f b`, where `a = b` is certified by cofactors over the relations
     /// after it in the witness (kept in [`Solver::congr_cofs`]).
     Congr(KFn, R, R),
+    /// `log (a·b) = log a + log b` for `a ≠ 0`, `b ≠ 0`.
+    LogMul(R, R),
+    /// `log (aⁿ) = n · log a`.
+    LogPow(R, u32),
+    /// `log a⁻¹ = -log a`.
+    LogInv(R),
+    /// `exp (log a) = a` for `0 < a`.
+    ExpLog(R),
+    /// `sinh (a + b) = sinh a cosh b + cosh a sinh b`.
+    SinhAdd(R, R),
+    /// `cosh (a + b) = cosh a cosh b + sinh a sinh b`.
+    CoshAdd(R, R),
+    /// `sinh a = (exp a - exp (-a)) / 2`.
+    SinhExp(R),
+    /// `cosh a = (exp a + exp (-a)) / 2`.
+    CoshExp(R),
 }
 
 impl Rel {
@@ -943,6 +959,53 @@ impl Rel {
             ),
             Rel::SqrtSq(a) => (AE::App(KFn::Sqrt, sq(a.clone())), (**a).clone()),
             Rel::Congr(f, a, b) => (AE::App(*f, a.clone()), AE::App(*f, b.clone())),
+            Rel::LogMul(a, b) => (
+                AE::App(KFn::Log, rc(AE::Mul(a.clone(), b.clone()))),
+                AE::Add(app(KFn::Log, a), app(KFn::Log, b)),
+            ),
+            Rel::LogPow(a, n) => (
+                AE::App(KFn::Log, rc(AE::Pow(a.clone(), *n))),
+                AE::Mul(rc(of_nat(&Integer::from(*n))), app(KFn::Log, a)),
+            ),
+            Rel::LogInv(a) => (
+                AE::App(KFn::Log, rc(AE::Inv(a.clone()))),
+                AE::Neg(app(KFn::Log, a)),
+            ),
+            Rel::ExpLog(a) => (AE::App(KFn::Exp, app(KFn::Log, a)), (**a).clone()),
+            Rel::SinhAdd(a, b) => (
+                AE::App(KFn::Sinh, add(a, b)),
+                AE::Add(
+                    rc(AE::Mul(app(KFn::Sinh, a), app(KFn::Cosh, b))),
+                    rc(AE::Mul(app(KFn::Cosh, a), app(KFn::Sinh, b))),
+                ),
+            ),
+            Rel::SinhExp(a) => (
+                AE::App(KFn::Sinh, a.clone()),
+                AE::Div(
+                    rc(AE::Sub(
+                        app(KFn::Exp, a),
+                        app(KFn::Exp, &rc(AE::Neg(a.clone()))),
+                    )),
+                    rc(AE::Lit(Integer::from(2))),
+                ),
+            ),
+            Rel::CoshExp(a) => (
+                AE::App(KFn::Cosh, a.clone()),
+                AE::Div(
+                    rc(AE::Add(
+                        app(KFn::Exp, a),
+                        app(KFn::Exp, &rc(AE::Neg(a.clone()))),
+                    )),
+                    rc(AE::Lit(Integer::from(2))),
+                ),
+            ),
+            Rel::CoshAdd(a, b) => (
+                AE::App(KFn::Cosh, add(a, b)),
+                AE::Add(
+                    rc(AE::Mul(app(KFn::Cosh, a), app(KFn::Cosh, b))),
+                    rc(AE::Mul(app(KFn::Sinh, a), app(KFn::Sinh, b))),
+                ),
+            ),
         }
     }
     fn conds(&self) -> Vec<Cond> {
@@ -956,6 +1019,8 @@ impl Rel {
             | Rel::SqrtSq(u) => {
                 vec![Cond::Nonneg(u.clone())]
             }
+            Rel::LogMul(a, b) => vec![Cond::Ne(a.clone()), Cond::Ne(b.clone())],
+            Rel::ExpLog(a) => vec![Cond::Pos(a.clone())],
             _ => vec![],
         }
     }
@@ -979,6 +1044,19 @@ impl Rel {
             Rel::SqrtMul(a, b) => ("sqrtMul", vec![a, b]),
             Rel::SqrtInv(a) => ("sqrtInv", vec![a]),
             Rel::SqrtSq(a) => ("sqrtSq", vec![a]),
+            Rel::LogMul(a, b) => ("logMul", vec![a, b]),
+            Rel::LogInv(a) => ("logInv", vec![a]),
+            Rel::ExpLog(a) => ("expLog", vec![a]),
+            Rel::SinhAdd(a, b) => ("sinhAdd", vec![a, b]),
+            Rel::CoshAdd(a, b) => ("coshAdd", vec![a, b]),
+            Rel::SinhExp(a) => ("sinhExp", vec![a]),
+            Rel::CoshExp(a) => ("coshExp", vec![a]),
+            Rel::LogPow(a, n) => {
+                out.push_str("(.logPow ");
+                a.data(out);
+                let _ = write!(out, " (nat_lit {n}))");
+                return;
+            }
             Rel::Congr(f, a, b) => {
                 let _ = write!(out, "(.congr {} ", f.data());
                 a.data(out);
@@ -1467,6 +1545,10 @@ enum Mode {
     /// Also canonical square roots of constant factors (`√(π/4) = √π / 2`,
     /// `√(2/π) = √2 · (√π)⁻¹`), using only unconditional relations.
     Canon,
+    /// Also `log` of products, powers and inverses, `exp (log a) = a`, and
+    /// the `sinh`/`cosh` addition formulas (the first two need `≠ 0` / `0 <`
+    /// side conditions, which become hypotheses or are reported missing).
+    Extra,
 }
 
 struct Solver {
@@ -1567,6 +1649,45 @@ impl Solver {
                 return Ok(());
             }
         }
+    }
+
+    /// `log` of a monomial `c · ∏ aᵢ^eᵢ`: split off the constant or the first
+    /// factor (`logMul`), a power (`logPow`) or an inverse (`logInv`).
+    fn log_split(&mut self, p: &Poly) -> Result<(), IntegrationCertWithheld> {
+        if p.len() != 1 {
+            return Ok(());
+        }
+        let (m, c) =
+            p.0.iter()
+                .next()
+                .map(|(m, c)| (m.clone(), c.clone()))
+                .unwrap();
+        let mono = |m: &[(u32, u32)]| {
+            let mut q = Poly::zero();
+            q.add_term(m.to_vec(), Rational::from(1));
+            q
+        };
+        let rel = if m.is_empty() {
+            return Ok(());
+        } else if c != 1 {
+            Rel::LogMul(rat_ae(&c), self.tbl.poly_expr(&mono(&m)))
+        } else if m.len() >= 2 {
+            Rel::LogMul(
+                self.tbl.poly_expr(&mono(&m[..1])),
+                self.tbl.poly_expr(&mono(&m[1..])),
+            )
+        } else {
+            let (a, e) = m[0];
+            if e >= 2 {
+                Rel::LogPow(self.tbl.atom_expr(a), e)
+            } else if self.tbl.atoms[a as usize].head == Head::Inv {
+                let inner = self.tbl.atoms[a as usize].poly.clone();
+                Rel::LogInv(self.tbl.poly_expr(&inner))
+            } else {
+                return Ok(());
+            }
+        };
+        self.push(rel)
     }
 
     /// The relation that rewrites the square root of the monomial `p`
@@ -1798,7 +1919,7 @@ impl Solver {
                     }
                     Head::Fn(KFn::Sqrt) => {
                         self.push(Rel::Sqrt(arg.clone()))?;
-                        if self.mode == Mode::Canon {
+                        if matches!(self.mode, Mode::Canon | Mode::Extra) {
                             self.sqrt_canon(&poly)?;
                         }
                     }
@@ -1812,6 +1933,24 @@ impl Solver {
                             if inner.head == Head::Fn(KFn::Exp) && poly == Poly::var(v) {
                                 let a = inner.arg.clone();
                                 self.push(Rel::LogExp(a))?;
+                            }
+                        }
+                        if self.mode == Mode::Extra {
+                            self.log_split(&poly)?;
+                        }
+                    }
+                    Head::Fn(KFn::Sinh) if self.mode == Mode::Extra => {
+                        self.push(Rel::SinhExp(arg.clone()))?
+                    }
+                    Head::Fn(KFn::Cosh) if self.mode == Mode::Extra => {
+                        self.push(Rel::CoshExp(arg.clone()))?
+                    }
+                    Head::Fn(KFn::Exp) if self.mode == Mode::Extra => {
+                        if let Some(v) = single_var(&poly) {
+                            let inner = &self.tbl.atoms[v as usize];
+                            if inner.head == Head::Fn(KFn::Log) {
+                                let a = inner.arg.clone();
+                                self.push(Rel::ExpLog(a))?;
                             }
                         }
                     }
@@ -1922,6 +2061,21 @@ impl Solver {
                     self.push(Rel::SqrtRoot(l / 2, arg.clone()))?;
                 } else {
                     self.push(Rel::RootPow(q, l / q, arg.clone()))?;
+                }
+            }
+        }
+        if self.mode == Mode::Extra {
+            let hyp = self.fun_atoms(&[KFn::Sinh, KFn::Cosh]);
+            for (base, ks) in multiple_classes(&hyp)? {
+                if ks.iter().any(|&k| k < 0) {
+                    continue;
+                }
+                let b = self.tbl.poly_expr(&base);
+                let kmax = ks.iter().copied().max().unwrap_or(1);
+                for k in 2..=kmax {
+                    let prev = self.tbl.poly_expr(&base.scale(&Rational::from(k - 1)));
+                    self.push(Rel::SinhAdd(prev.clone(), b.clone()))?;
+                    self.push(Rel::CoshAdd(prev, b.clone()))?;
                 }
             }
         }
@@ -2231,7 +2385,7 @@ fn prove_identity(lhs: &R, rhs: &R) -> Result<Proof, IntegrationCertWithheld> {
         Err(e) if e == WITHHELD_IDENTITY => {}
         r => return r,
     }
-    for mode in [Mode::Congr, Mode::Canon] {
+    for mode in [Mode::Congr, Mode::Canon, Mode::Extra] {
         if let Ok(p) = prove_identity_in(lhs, rhs, mode) {
             return Ok(p);
         }
@@ -3146,6 +3300,23 @@ mod tests {
             (big, gauss(p, x, p.integer(-4)))
         });
         assert!(r.is_err(), "{r:?}");
+    }
+
+    #[test]
+    fn hyperbolic_integrands_with_exponential_answers() {
+        // ∫ sinh x = ½eˣ + ½(eˣ)⁻¹: needs sinh x = (eˣ - e⁻ˣ)/2 and e⁻ˣ = (eˣ)⁻¹.
+        let src = emit(|p, x| {
+            let e = p.func("exp", vec![x]);
+            let big = p.add(vec![
+                p.mul(vec![p.rational(1, 2), e]),
+                p.mul(vec![p.rational(1, 2), p.pow(e, p.integer(-1))]),
+            ]);
+            (big, p.func("sinh", vec![x]))
+        })
+        .expect("sinh certificate");
+        dump("sinh_exp", &src);
+        assert!(src.contains("(.sinhExp "), "{src}");
+        assert!(src.contains("(H := [])"), "{src}");
     }
 
     #[test]

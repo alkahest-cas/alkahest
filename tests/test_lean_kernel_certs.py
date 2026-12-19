@@ -104,6 +104,16 @@ def test_constants_inside_arguments_take_the_kernel_path(src, name):
         assert token not in r.certificate
 
 
+@pytest.mark.parametrize("src", ["sinh(x)", "cosh(x)", "1/cosh(x)", "tanh(x)"])
+def test_hyperbolic_integrands_with_exponential_answers(src):
+    # integrate answers in exponentials; the kernel relates them to sinh/cosh by
+    # `sinhExp`/`coshExp` (`sinh a = (exp a - exp (-a)) / 2`)
+    r = _integrate(src)
+    st = r.certificate_status
+    assert st["path"] == "kernel", st
+    assert st["kernel_detail"] is None
+
+
 def test_tactic_mode_defines_special_functions_itself():
     # tactic mode still defines `erf` in the certificate itself
     ak.set_lean_certificate_mode("tactic")

@@ -194,6 +194,15 @@ def natLit? (e : Expr) : Option Nat :=
       | a => if a.isAppOfArity ``OfNat.ofNat 3 then (a.getArg! 1).rawNatLit? else a.rawNatLit?
     else none
 
+/-- `q ≥ 1` if `e` is `(1 : ℝ) / q` with `q` a numeral (`(q : ℝ)` or `((q : ℕ) : ℝ)`). -/
+def rootIndex? (e : Expr) : Option Nat :=
+  if e.isAppOfArity ``HDiv.hDiv 6 && (e.getArg! 0).isConstOf ``Real &&
+      natLit? (e.getArg! 4) == some 1 then
+    match natLit? (e.getArg! 5) with
+    | some q => if 1 ≤ q then some q else none
+    | none => none
+  else none
+
 /-- Is `e` an arithmetic operation of `α = ℝ`? -/
 def isRealOp (e : Expr) (n : Name) (arity : Nat) : Bool :=
   e.isAppOfArity n arity && (e.getArg! 0).isConstOf ``Real
@@ -216,12 +225,22 @@ partial def reify (e : Expr) : ReifyM AExpr := do
   if isRealOp e ``Inv.inv 3 then return .inv (← reify (e.getArg! 2))
   if isRealOp e ``HPow.hPow 6 && (e.getArg! 1).isConstOf ``Nat then
     if let some n := natLit? (e.getArg! 5) then return .pow (← reify (e.getArg! 4)) n
+  -- `x ^ (1 / q)` (`Real.rpow`) is the kernel's root `x ^ (1/q)` (`Fn.eval (.root q)`); the
+  -- exponent may be spelled `1 / q` or `1 / (q : ℕ)`.
+  if isRealOp e ``HPow.hPow 6 && (e.getArg! 1).isConstOf ``Real then
+    if let some q := rootIndex? (e.getArg! 5) then
+      return .app (.root q) (← reify (e.getArg! 4))
   if e.isAppOfArity ``Real.log 1 && (e.getArg! 0).isAppOfArity ``abs 4 then
     return .app .logabs (← reify ((e.getArg! 0).getArg! 3))
   if let some c := e.getAppFn.constName? then
     if e.getAppNumArgs == 1 then
       if let some (_, f) := fnTable.find? (·.1 == c) then
         return .app f (← reify (e.getArg! 0))
+    -- A definition of the file being checked (a user's `def f (x : ℝ) := …`) is unfolded, so
+    -- goals may be stated about named functions; library constants stay atoms.
+    if (← getEnv).getModuleIdxFor? c |>.isNone then
+      if let some e' ← unfoldDefinition? e then
+        return ← reify e'.headBeta
   return .var (← atomIndex e)
 
 /-- Is `e` the real literal `0`? -/
@@ -470,7 +489,9 @@ def offlineHint (q : Json) : String :=
 
 /-- The tactic's core. `suggest`: report the self-contained replacement. -/
 def run (stx : Syntax) (wStx? : Option Term) (suggest : Bool) : TacticM Unit := do
-  let g ← getMainGoal
+  -- `∀ x, …` / `p → …` goals: introduce the binders (hypotheses become side conditions).
+  let (_, g) ← (← getMainGoal).intros
+  replaceMainGoal [g]
   g.withContext do
   let r ← reifyGoal g
   let hs ← r.usableHyps

@@ -75,6 +75,67 @@ def test_inverse_relation_and_its_hypothesis():
     assert r["missing"] == ["((x : ℝ) + (1 : ℝ)) ≠ 0"]
 
 
+LOG_MUL = {
+    # Real.log (x * y) = Real.log x + Real.log y, with 0 < x, 0 < y
+    "version": 1,
+    "kind": "eq",
+    "vars": ["x", "y"],
+    "hyps": ["(.pos (.var 0))", "(.pos (.var 1))"],
+    "lhs": "(.app .log (.mul (.var 0) (.var 1)))",
+    "rhs": "(.add (.app .log (.var 0)) (.app .log (.var 1)))",
+}
+
+
+@pytest.mark.parametrize(
+    ("query", "relation"),
+    [
+        (LOG_MUL, "(.logMul "),
+        (
+            {
+                "kind": "eq",
+                "vars": ["x"],
+                "hyps": [],
+                "lhs": "(.app .log (.pow (.var 0) 3))",
+                "rhs": "(.mul (.lit 3) (.app .log (.var 0)))",
+            },
+            "(.logPow ",
+        ),
+        (
+            {
+                "kind": "eq",
+                "vars": ["x"],
+                "hyps": ["(.pos (.var 0))"],
+                "lhs": "(.app .exp (.app .log (.var 0)))",
+                "rhs": "(.var 0)",
+            },
+            "(.expLog ",
+        ),
+        (
+            {
+                "kind": "eq",
+                "vars": ["x"],
+                "hyps": [],
+                "lhs": "(.app .sqrt (.mul (.lit 4) (.var 0)))",
+                "rhs": "(.mul (.lit 2) (.app .sqrt (.var 0)))",
+            },
+            "(.sqrtMul ",
+        ),
+    ],
+)
+def test_log_exp_and_sqrt_relations(query, relation):
+    r = lean_witness(query)
+    assert r["ok"], r
+    assert relation in r["witness"]
+
+
+def test_log_of_a_product_reports_its_side_conditions():
+    # `logMul` needs both factors nonzero: without hypotheses they are missing.
+    r = lean_witness({**LOG_MUL, "hyps": []})
+    assert not r["ok"]
+    assert r["detail"] == "missing_hypotheses"
+    assert sorted(r["missing"]) == ["(x : ℝ) ≠ 0", "(y : ℝ) ≠ 0"]
+
+
 def test_derivative_query_differentiates_with_the_kernels_D():
     r = lean_witness(TAN_DERIV)
     assert r["ok"], r
