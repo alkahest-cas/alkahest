@@ -23,9 +23,17 @@ def test_rational_matrix_reports_nothing():
     assert ak.matrix_exp_side_conditions() == []
 
 
-def test_putzer_route_unchanged():
+def test_triangular_symbolic_states_its_gap():
     p = ak.ExprPool()
     a, b = p.symbol("a"), p.symbol("b")
-    ak.Matrix([[a, 1], [0, b]]).matrix_exp()
-    # The eigenvalue gap, as before; nothing from an inverse is added.
-    assert ak.matrix_exp_side_conditions() == ["(a + (b * -1)) ≠ 0"]
+    out = ak.Matrix([[a, 1], [0, b]]).matrix_exp()
+    # [[e^a, (e^a - e^b)/(a - b)], [0, e^b]]: the diagonalising route, whose
+    # one hypothesis is `det P != 0`. For this matrix that is the eigenvalue
+    # gap, spelled through the eigenvectors: it vanishes exactly at a = b.
+    conds = ak.matrix_exp_side_conditions()
+    assert len(conds) == 1, (out, conds)
+    assert conds[0].endswith(" ≠ 0"), conds
+    lhs = ak.parse(conds[0][: -len(" ≠ 0")], p, {"a": a, "b": b})
+    assert ak.is_zero(ak.subs(lhs, {b: a})) is True
+    assert ak.is_zero(ak.subs(lhs, {a: p.integer(2), b: p.integer(1)})) is False
+    assert str(out.get(1, 1)) == "exp(b)", out
