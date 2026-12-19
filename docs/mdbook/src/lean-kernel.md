@@ -330,7 +330,11 @@ proved bounds for the elementary functions. `exp` uses `(1 + t/n)ⁿ ≤ eᵗ �
 `√` uses Newton steps (AM–GM) and `π ∈ [3.141592, 3.141593]`. `sin` and `cos`
 use Jordan's inequality on `[0, π/2]`, the reflections `sin (π − t)` and
 `cos (π − t)`, and `1 − t²/2 ≤ cos t` around `0`, `π/2` and `π`; `atan`, `asin`,
-`acos` and `tanh` get their ranges. On intervals in `[0, ∞)`, `erf`, `erfc` and
+`acos` and `tanh` get their ranges. An argument interval far from `0` is first
+shifted by whole turns `2kπ` (with `π`'s rational bounds), so `sin`/`cos`
+conditions are decided on any interval, not only inside `[-π, π]`. `sinh` and
+`cosh` are bounded through `exp` (`cosh` grows with `|t|`), and the increasing
+`arsinh` through `v/(1+v) ≤ arsinh v ≤ 2v` for `v ≥ 0`. On intervals in `[0, ∞)`, `erf`, `erfc` and
 `erfi` are bounded through their defining integrals and monotonicity
 (`2l·e^{-l²}/√π ≤ erf t ≤ 2u/√π`, with `√π ∈ [1.7724, 1.7725]`), and the
 rational-power atom `t^(1/q)` lies between `min t 1` and `max t 1`. The other
@@ -338,7 +342,48 @@ special functions (`Si`, `Ci`, `Ei`, `li`, `Li₂`, Fresnel, …) have no enclos
 so a condition that contains one is refused. All of it is `ℚ` arithmetic, which
 `decide +kernel` evaluates. When `X` is empty (no condition depends on `x`),
 nothing about the interval is needed, so symbolic endpoints work too:
-`∫₀ʸ cos x dx = sin y − sin 0`.
+`∫₀ʸ cos x dx = sin y − sin 0`. A condition the enclosures cannot decide on a
+piece may still follow from the parameter hypotheses `P` and the piece's own
+facts about `x` (`x ≥ 0` on `[0, 1]`) by the sign checker (`condOnH`): that is
+how `x + a ≠ 0` is proved on `[0, 1]` for a parameter `a` declared positive,
+which then becomes the hypothesis `0 < a` of the theorem.
+
+#### Integrable endpoint singularities
+
+`checkDefIntOpen P X F f A B w pts pos` proves the same statement
+(`defint_open_sound`) when the integrand is singular at an endpoint, as in
+`∫₀¹ log x = −1`, `∫₀⁴ √x = 16/3` or `∫₀¹ x^(−1/2) = 2`. It uses Mathlib's FTC
+for an integrand of one sign (`intervalIntegral.integrableOn_deriv_of_nonneg`,
+`integral_eq_sub_of_hasDerivAt_of_le`) and checks:
+
+1. `A ≤ B`, from their enclosures;
+2. `F` is continuous at both endpoints: the continuity conditions `ccond F` (like
+   `dconds`, but `√`, roots, `arcsin`, `arccos` and `a·log a` are continuous
+   everywhere — `Real.continuous_mul_log`) hold at the endpoint;
+3. `F' = f` on the **open** interval: the conditions `X` are decided per piece by
+   the enclosures or, near the singular endpoint, by the sign checker from
+   `A < x < B` (so `x ≠ 0` holds on `(0, 1]` though not on `[0, 1]`);
+4. `f ≥ 0` (`pos`) or `f ≤ 0` on the open interval, which makes `f`
+   integrable. The sign checker gained negativity (`nsignOf`: `log t < 0` for
+   `0 < t < 1`, products and quotients of signed factors) for this.
+
+An integrand that is not integrable at the endpoint (`∫₀¹ 1/x`) is refused:
+its antiderivative `log x` is not continuous at `0`.
+
+#### Improper integrals
+
+`checkDefIntTop P X F f A L w wl pos` proves
+`∫ x in Set.Ioi A, f = L − F A` (`defint_top_sound`, from Mathlib's
+`integral_Ioi_of_hasDerivAt_of_nonneg` / `_of_nonpos`). `F` must be continuous
+at `A`, `F' = f` and `f` of one sign on `(A, ∞)` (decided by the sign checker
+from `A < x`), and `F` must tend to `L` at `+∞`. The limit is computed by the
+kernel's limit rules `limTop` (soundness `limTop_sound`): sums, differences,
+products and quotients of finite and infinite limits (a finite factor needs a
+known sign), `x⁻¹ → 0`, powers, `exp` (`→ ∞`, `→ 0`), `log`, `√` and roots
+(`→ ∞`), `arctan` (`→ ±π/2`), and continuous functions of a finite limit. The
+value the rules produce is matched to `L` by `checkEq` with the witness `wl`.
+So `∫₀^∞ e^(−x) = 1`, `∫₁^∞ x^(−2) = 1` and `∫₀^∞ 1/(1+x²) = π/2` are
+certified; `∫₁^∞ 1/x` is not (`log x` has no finite limit).
 
 ```lean
 theorem alkahest_definite_integral :
@@ -359,20 +404,20 @@ the tactic emitter proves.
 
 What the kernel refuses, with the reason in `certificate_status["kernel_detail"]`:
 
-* an infinite endpoint: `withheld_improper_integral`;
-* a side condition that fails at a point of `[a, b]`, such as a pole or a `log`
-  or `√` argument that reaches `0`: `withheld_interval_singularity`. That
-  includes integrable endpoint singularities such as `∫₀¹ √x`, because `F` must
-  be differentiable on the closed interval;
-* a condition that holds but that the enclosures cannot prove within the budget
-  (`sinh`/`cosh`/`arsinh` or a special function other than `erf`/`erfc`/`erfi`
-  inside a condition, `erf` of an argument that can be negative, `cos x ≠ 0`
-  outside `[-π, π]`): `withheld_interval_undecided`;
-* a condition that mixes `x` with a parameter, or a symbolic endpoint while some
-  condition depends on `x`: `withheld_interval_parametric`.
+* a lower endpoint at `−∞`, or an improper integral whose antiderivative has
+  no limit the rules find: `withheld_improper_integral`;
+* a side condition that fails at a point of `[a, b]` that no checker can
+  avoid, such as an interior pole, or an endpoint singularity where `F` is
+  not continuous or `f` changes sign: `withheld_interval_singularity`;
+* a condition that holds but that neither the enclosures nor the sign checker
+  can prove within the budget (a special function other than
+  `erf`/`erfc`/`erfi` inside a condition, `erf` of an argument that can be
+  negative): `withheld_interval_undecided`;
+* a symbolic endpoint while some condition depends on `x`:
+  `withheld_interval_parametric`.
 
-The tactic emitter is tried next in each case. Improper integrals and
-integrands with interior singularities are not certified at all.
+The tactic emitter is tried next in each case. Integrands with interior
+singularities are not certified at all.
 
 ### Coverage and cost
 
@@ -480,8 +525,9 @@ at every point of `ℝ^d`; boundary conditions are not part of it.
 ## Next steps
 
 * Derivatives and sums through the kernel; today they use the tactic emitters.
-  Improper definite integrals (a limit at the endpoint) and integrable endpoint
-  singularities for the definite-integral checker.
+  For definite integrals: a lower endpoint at `−∞`, integrands that change sign
+  near a singular endpoint, and limits that need `x·e^(−x) → 0`-style
+  dominance (the limit rules have no such rule yet).
 * PDE certificates for `verify_pde_solution` through `checkPde`, and for
   symbolic `d` (FEX's `Sum` forms), which needs a kernel notion of an
   `n`-fold sum.
