@@ -194,19 +194,7 @@ fn build_chains(
 }
 
 fn collect_symbols(expr: ExprId, pool: &ExprPool, out: &mut HashSet<ExprId>) {
-    let children = pool.with(expr, |data| match data {
-        ExprData::Symbol { .. } => {
-            out.insert(expr);
-            vec![]
-        }
-        ExprData::Add(args) | ExprData::Mul(args) | ExprData::Func { args, .. } => args.clone(),
-        ExprData::Pow { base, exp } => vec![*base, *exp],
-        ExprData::BigO(inner) => vec![*inner],
-        _ => vec![],
-    });
-    for c in children {
-        collect_symbols(c, pool, out);
-    }
+    out.extend(crate::kernel::subs::symbols_in(expr, pool));
 }
 
 /// Signature matrix: `sig[i][j] = Some(k)` when the highest jet of chain `j`

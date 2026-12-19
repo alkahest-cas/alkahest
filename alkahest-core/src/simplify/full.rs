@@ -67,7 +67,7 @@ pub fn expr_size(expr: ExprId, pool: &ExprPool) -> u64 {
         if let Some(&s) = memo.get(&e) {
             return s;
         }
-        let children: Vec<ExprId> = pool.with(e, children_of);
+        let children: Vec<ExprId> = pool.with(e, ExprData::children);
         let mut s: u64 = 1;
         for c in children {
             s = s.saturating_add(go(c, pool, memo));
@@ -76,23 +76,6 @@ pub fn expr_size(expr: ExprId, pool: &ExprPool) -> u64 {
         s
     }
     go(expr, pool, &mut HashMap::new())
-}
-
-fn children_of(d: &ExprData) -> Vec<ExprId> {
-    match d {
-        ExprData::Add(a) | ExprData::Mul(a) => a.clone(),
-        ExprData::Func { args, .. } | ExprData::Predicate { args, .. } => args.clone(),
-        ExprData::Pow { base, exp } => vec![*base, *exp],
-        ExprData::Piecewise { branches, default } => {
-            let mut v: Vec<ExprId> = branches.iter().flat_map(|(c, b)| [*c, *b]).collect();
-            v.push(*default);
-            v
-        }
-        ExprData::Forall { var, body } | ExprData::Exists { var, body } => vec![*var, *body],
-        ExprData::BigO(i) => vec![*i],
-        ExprData::RootSum { poly, var, body } => vec![*poly, *var, *body],
-        _ => vec![],
-    }
 }
 
 /// Which domain passes an expression could benefit from. Each flag is the
@@ -165,9 +148,7 @@ fn symbolic(e: ExprId, pool: &ExprPool, memo: &mut IdMap<bool>) -> bool {
     if let Some(&b) = memo.get(&e) {
         return b;
     }
-    let (is_sym, kids) = pool.with(e, |d| {
-        (matches!(d, ExprData::Symbol { .. }), children_of(d))
-    });
+    let (is_sym, kids) = pool.with(e, |d| (matches!(d, ExprData::Symbol { .. }), d.children()));
     let b = is_sym || kids.into_iter().any(|c| symbolic(c, pool, memo));
     memo.insert(e, b);
     b
@@ -667,7 +648,7 @@ fn denominators(expr: ExprId, pool: &ExprPool) -> Vec<ExprId> {
                 out.push(*base);
             }
         }
-        stack.extend(children_of(&data));
+        stack.extend(data.children());
     }
     out
 }
@@ -724,7 +705,7 @@ fn rational_shape(expr: ExprId, pool: &ExprPool) -> RationalShape {
             }
             _ => {}
         }
-        stack.extend(children_of(&data));
+        stack.extend(data.children());
     }
     let Some(factors) = pool.with(expr, |d| match d {
         ExprData::Mul(a) => Some(a.clone()),
@@ -879,7 +860,7 @@ fn radical_nesting(expr: ExprId, pool: &ExprPool) -> u32 {
                 }
                 _ => false,
             };
-            (radical, children_of(d))
+            (radical, d.children())
         });
         let inner = kids
             .into_iter()
@@ -1110,7 +1091,7 @@ pub fn self_difference_is_zero(a: ExprId, pool: &ExprPool) -> bool {
         if matches!(data, ExprData::BigO(_)) {
             return false;
         }
-        stack.extend(children_of(&data));
+        stack.extend(data.children());
     }
     true
 }

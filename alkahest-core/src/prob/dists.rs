@@ -434,24 +434,14 @@ pub(crate) fn fresh_var(exprs: &[ExprId], pool: &ExprPool) -> ExprId {
             format!("_prob_z{n}")
         };
         let cand = pool.symbol(&name, crate::kernel::Domain::Real);
-        if !exprs.iter().any(|&e| contains(e, cand, pool)) {
+        if !exprs
+            .iter()
+            .any(|&e| crate::kernel::subs::mentions_var(e, cand, pool))
+        {
             return cand;
         }
     }
     pool.symbol("_prob_z63", crate::kernel::Domain::Real)
-}
-
-pub(crate) fn contains(expr: ExprId, target: ExprId, pool: &ExprPool) -> bool {
-    if expr == target {
-        return true;
-    }
-    match pool.get(expr) {
-        ExprData::Add(args) | ExprData::Mul(args) | ExprData::Func { args, .. } => {
-            args.iter().any(|&a| contains(a, target, pool))
-        }
-        ExprData::Pow { base, exp } => contains(base, target, pool) || contains(exp, target, pool),
-        _ => false,
-    }
 }
 
 /// The reduction for a continuous distribution, or `None` for a discrete one.

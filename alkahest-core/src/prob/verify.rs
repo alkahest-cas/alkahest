@@ -1250,7 +1250,7 @@ fn fold_walk(
     if depth > 32 {
         return expr;
     }
-    if !dists::contains(expr, x, pool) {
+    if !crate::kernel::subs::mentions_var(expr, x, pool) {
         // Atoms are already free; folding them would only add a lookup.
         if matches!(
             pool.get(expr),

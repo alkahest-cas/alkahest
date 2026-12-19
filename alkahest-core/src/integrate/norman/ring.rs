@@ -84,12 +84,7 @@ pub(super) const MAX_DEPTH: u32 = 256;
 /// rather than in the number of paths.
 pub(super) fn depth_exceeds(expr: ExprId, pool: &ExprPool, limit: u32) -> bool {
     fn children(e: ExprId, pool: &ExprPool) -> Vec<ExprId> {
-        pool.with(e, |d| match d {
-            ExprData::Add(a) | ExprData::Mul(a) => a.clone(),
-            ExprData::Pow { base, exp } => vec![*base, *exp],
-            ExprData::Func { args, .. } => args.clone(),
-            _ => Vec::new(),
-        })
+        pool.with(e, ExprData::children)
     }
 
     let mut depth: BTreeMap<ExprId, u32> = BTreeMap::new();
